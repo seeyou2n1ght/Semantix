@@ -20,6 +20,59 @@ def candidate(path, semantic, lexical=0, tags=None, links=None):
                               lexical, 0, tags or [], links or [], path)
 
 
+def test_retrieval_highlights_are_lazy_cached_and_independent_of_rank_evidence(monkeypatch):
+    from unittest.mock import Mock
+    import services.retrieval_service as retrieval
+
+    selected = [candidate('shown.md', .7, lexical=5), candidate('hidden.md', .6)]
+    for item in selected:
+        item.snippet = '小宝退烧以后精神恢复了'
+        item.lexical_source = '小宝 退烧 精神'
+    service = RetrievalService(SimpleNamespace(
+        table=object(), _escape_sql_string=lambda value: value,
+        get_vault_stopwords=lambda vault: {'精神'}))
+    monkeypatch.setattr(service, '_recall_documents', lambda *args: [])
+    monkeypatch.setattr(service, '_fuse_and_aggregate', lambda **kwargs: selected)
+    spy = Mock(wraps=highlight_terms)
+    monkeypatch.setattr(retrieval, 'highlight_terms', spy)
+
+    results = service.retrieve_candidates('vault', [1., 0.], '小宝退烧精神',
+                                          custom_stopwords=['退烧'])
+    assert results == selected
+    assert selected[0].lexical_evidence_strength == 1
+    FeatureBuilder.build_features(selected)
+    spy.assert_not_called()
+    displayed = selected[0].matched_terms
+    assert set(displayed) == {'小宝', '精神'}
+    assert selected[0].matched_terms is displayed
+    assert spy.call_count == 1
+    assert '退烧' not in spy.call_args.args[2]
+    # An explicit caller assignment replaces pending display work.
+    selected[1].matched_terms = ['manual']
+    assert selected[1].matched_terms == ['manual']
+    assert spy.call_count == 1
+
+
+def test_candidate_matched_terms_constructor_and_empty_cache(monkeypatch):
+    from unittest.mock import Mock
+    import services.retrieval_service as retrieval
+
+    terms = ['existing']
+    item = RetrievalCandidate('a', 'a', 'unrelated', [], .5, 0, 0, [], [], 'a',
+                              matched_terms=terms)
+    assert item.matched_terms is terms
+    spy = Mock(return_value=[])
+    monkeypatch.setattr(retrieval, 'highlight_terms', spy)
+    item.defer_matched_terms('query', ['query'])
+    assert item.matched_terms == []
+    assert item.matched_terms == []
+    spy.assert_called_once_with('query', 'unrelated', ['query'])
+    assigned = []
+    item.matched_terms = assigned
+    assigned.append('editor override')
+    assert item.matched_terms is assigned
+
+
 def test_diary_degree_words_do_not_drive_lexical_recall_or_highlights():
     query = '小宝退烧了，精神好多了，就是有点粘人。'
     terms = query_terms(query)

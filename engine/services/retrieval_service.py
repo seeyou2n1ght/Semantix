@@ -43,10 +43,30 @@ class RetrievalCandidate:
         self.full_path = full_path
         self.hit_count = hit_count
         self.rrf_score = rrf_score
-        self.matched_terms = matched_terms or []
+        self._matched_terms = matched_terms or []
+        self._matched_terms_factory: Optional[Callable[[], List[str]]] = None
         self.source_text = source_text
         self.lexical_evidence_strength = lexical_evidence_strength
         self.lexical_source = lexical_source
+
+    @property
+    def matched_terms(self) -> List[str]:
+        """Materialize display evidence only when the candidate is read."""
+        if self._matched_terms_factory is not None:
+            self._matched_terms = self._matched_terms_factory()
+            self._matched_terms_factory = None
+        return self._matched_terms
+
+    @matched_terms.setter
+    def matched_terms(self, terms: Optional[List[str]]) -> None:
+        self._matched_terms = terms if terms is not None else []
+        self._matched_terms_factory = None
+
+    def defer_matched_terms(self, query: str, terms: List[str]) -> None:
+        # Capture the selected display passage and effective recall terms;
+        # ranking evidence remains independent of this cached display value.
+        snippet = self.snippet
+        self._matched_terms_factory = lambda: highlight_terms(query, snippet, terms)
 
 
 class RetrievalService:
@@ -215,7 +235,7 @@ class RetrievalService:
                 # score; expanded parent context and UI highlighting do not.
                 candidate.lexical_evidence_strength = lexical_evidence_strength(
                     candidate.lexical_source, terms, frequent_terms)
-                candidate.matched_terms = highlight_terms(query_text or "", candidate.snippet, terms)
+                candidate.defer_matched_terms(query_text or "", terms)
             return candidates
         except Exception as e:
             logger.error("Error during candidate retrieval: %s", e)
