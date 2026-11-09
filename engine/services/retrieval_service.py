@@ -4,6 +4,7 @@ from typing import List, Dict, Any, Optional, Callable
 from utils.vectors import cosine_similarity
 from services.lexical import query_terms, highlight_terms, lexical_evidence_strength
 from storage.lancedb_storage import LanceDBStorage
+from storage.arrow_rows import recall_rows
 from config import ranking_config
 
 logger = logging.getLogger("semantix")
@@ -172,7 +173,7 @@ class RetrievalService:
                     vec_query = self.storage.table.search(query_vector).metric("cosine").limit(limit)
                     if min_similarity > 0:
                         vec_query = vec_query.distance_range(upper_bound=1.0 - min_similarity)
-                    return vec_query.where(scoped_filter).to_list()
+                    return recall_rows(vec_query.where(scoped_filter).to_arrow())
 
                 vector_rows = self._recall_documents(fetch_vector, filter_expr, candidate_limit, warnings, "vector")
             except Exception as e:
@@ -191,7 +192,7 @@ class RetrievalService:
                 try:
                     fts_search_str = " ".join(terms)
                     def fetch_fts(scoped_filter: str, limit: int) -> List[Dict[str, Any]]:
-                        return self.storage.table.search(fts_search_str, query_type="fts").limit(limit).where(scoped_filter).to_list()
+                        return recall_rows(self.storage.table.search(fts_search_str, query_type="fts").limit(limit).where(scoped_filter).to_arrow())
 
                     fts_rows = self._recall_documents(fetch_fts, filter_expr, candidate_limit, warnings, "lexical")
                     fts_succeeded = True

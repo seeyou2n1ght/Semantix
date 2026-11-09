@@ -155,7 +155,8 @@ def test_channel_failure_is_distinct_from_empty_results():
         builder.metric.return_value = builder
         builder.limit.return_value = builder
         builder.where.return_value = builder
-        builder.to_list.return_value = []
+        import pyarrow as pa
+        builder.to_arrow.return_value = pa.table({})
         return builder
 
     storage = SimpleNamespace(table=SimpleNamespace(search=search),
