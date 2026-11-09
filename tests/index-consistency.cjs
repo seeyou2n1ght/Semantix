@@ -46,6 +46,22 @@ function fixture(paths=['a.md']) {
  const matcher = new exclusion.ExclusionMatcher('Private/**\nArchive\none.md');
  assert(matcher.isExcluded('Private/a.md'));assert(matcher.isExcluded('Archive/nested/a.md'));assert(matcher.isExcluded('one.md'));
  assert.deepEqual(Array.from(matcher.expandToPaths(['Private/a.md','ok.md'])),['Private/a.md']);
+ // Empty rules must bypass both matcher creation and Vault/signature/path enumeration.
+ const noRules=fixture();
+ noRules.p.getExclusionMatcher=()=>{throw new Error('unexpected matcher creation');};
+ noRules.p.app.vault.getMarkdownFiles=()=>{throw new Error('unexpected Vault enumeration');};
+ noRules.p.fileSignatures=new Proxy({}, {ownKeys(){throw new Error('unexpected signature enumeration');}});
+ noRules.p.indexedPaths={ [Symbol.iterator](){throw new Error('unexpected indexed path enumeration');} };
+ for(const rules of ['', ' \t\r\n ']) {
+  noRules.p.settings.exclusionRules=rules;
+  assert.equal(noRules.p.getExcludedPathsForQuery().length,0);
+ }
+ // Nonempty rules still expand all known sources to unique concrete paths.
+ const queryExclusions=fixture(['Private/current.md','Archive/current.md','keep.md']);
+ queryExclusions.p.settings.exclusionRules=' \nPrivate/**\nArchive\none.md\n';
+ queryExclusions.p.fileSignatures={'Private/stale.md':{mtime:1,size:10},'one.md':{mtime:1,size:10}};
+ queryExclusions.p.indexedPaths=new Set(['Private/current.md','Private/indexed.md','keep.md']);
+ assert.deepEqual(Array.from(queryExclusions.p.getExcludedPathsForQuery()),['Private/current.md','Archive/current.md','Private/stale.md','one.md','Private/indexed.md']);
  // Persisted records reload under their endpoint, and never leak to a second endpoint.
  const f=fixture();
  f.p.onPathsIndexed([{path:'a.md',text:'old',sourceSignature:{mtime:1,size:10}}]);await f.p.dataSave;

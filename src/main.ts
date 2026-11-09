@@ -808,6 +808,7 @@ export default class SemantixPlugin extends Plugin {
     }
 
     public getExcludedPathsForQuery(): string[] {
+        if (!(this.settings.exclusionRules || '').trim()) return [];
         const matcher = this.getExclusionMatcher();
         const knownPaths = new Set<string>();
         for (const f of this.app.vault.getMarkdownFiles()) {
