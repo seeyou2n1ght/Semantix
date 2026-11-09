@@ -22,7 +22,7 @@ Semantix is a local-first retrieval plugin for Obsidian. As you write, its dual-
 - Obsidian `v1.7.2` or later.
 - Desktop: Python `3.11+` with [`uv`](https://docs.astral.sh/uv/) for running the local engine.
 
-Upgrading to **0.12.0**: update the companion Engine source to the `0.12.0` tag, run `uv sync --locked` in `engine/`, and restart it along with the plugin. The new path-inventory capability is required for complete reconciliation/rebuild; older engines leave that state visibly unverified. Existing embeddings remain valid. The first reconciliation without saved file signatures may queue all eligible notes.
+For **0.13.0** retrieval improvements, update the companion Engine source to the `0.13.0` tag, run `uv sync --locked` in `engine/`, and restart it along with the plugin. The path-inventory capability is required for complete reconciliation/rebuild; older engines leave that state visibly unverified. Existing embeddings remain valid. The first reconciliation without saved file signatures may queue all eligible notes.
 
 ---
 
@@ -145,9 +145,9 @@ Related and Discover share the recalled candidates and, in balanced/high-quality
 
 Semantix 是面向 Obsidian 的本地语义检索与灵感发现插件，在写作过程中提供强相关内容（Related）和跨主题关联（Discover）。
 
-当前版本：`v0.12.0`。正式发布限定桌面端，支持本地 Sidecar 或用户配置的远程引擎；移动端相关代码保留用于后续支持工作，当前不属于已支持的发布能力。
+当前版本：`v0.13.0`。正式发布限定桌面端，支持本地 Sidecar 或用户配置的远程引擎；移动端相关代码保留用于后续支持工作，当前不属于已支持的发布能力。
 
-升级至 **0.12.0** 时，请将配套 Engine 源码同步到 `0.12.0` 标签，在 `engine/` 执行 `uv sync --locked` 后重启 Engine 和插件。完整索引核对/重建需要新的路径清单能力，旧引擎会保留明确的未核对状态。现有嵌入仍有效；首次没有成功文件签名时，可能需要排队索引全部符合规则的笔记。
+要使用 **0.13.0** 的检索优化，请将配套 Engine 源码同步到 `0.13.0` 标签，在 `engine/` 执行 `uv sync --locked` 后重启 Engine 和插件。完整索引核对/重建需要新的路径清单能力，旧引擎会保留明确的未核对状态。现有嵌入仍有效；首次没有成功文件签名时，可能需要排队索引全部符合规则的笔记。
 
 ### 核心能力
 
