@@ -1,7 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 from typing import List, Dict, Any, Optional, Callable
-from utils.vectors import cosine_similarity
+import numpy as np
 from services.lexical import (
     select_weighted_query_terms,
     highlight_terms,
@@ -12,6 +13,7 @@ from storage.arrow_rows import recall_rows
 from config import ranking_config
 
 logger = logging.getLogger("semantix")
+_RECALL_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="semantix-recall")
 
 
 class RetrievalCandidate:
@@ -191,24 +193,7 @@ class RetrievalService:
                 where_clauses.append(f"path NOT IN ({formatted})")
             filter_expr = " AND ".join(where_clauses)
 
-            # 1. 独立向量语义召回 (Vector Recall)
-            vector_rows: List[Dict[str, Any]] = []
-            vector_failed = False
-            try:
-                def fetch_vector(scoped_filter: str, limit: int) -> List[Dict[str, Any]]:
-                    vec_query = self.storage.table.search(query_vector).metric("cosine").limit(limit)
-                    if min_similarity > 0:
-                        vec_query = vec_query.distance_range(upper_bound=1.0 - min_similarity)
-                    return recall_rows(vec_query.where(scoped_filter).to_arrow())
-
-                vector_rows = self._recall_documents(fetch_vector, filter_expr, candidate_limit, warnings, "vector")
-            except Exception as e:
-                logger.warning("Vector retrieval failed (%s)", e)
-                vector_failed = True
-                warnings.append("vector_unavailable")
-
-            # 2. 独立全文检索召回 (FTS/BM25 Recall with Vault-IDF Query Reduction)
-            fts_rows: List[Dict[str, Any]] = []
+            # 准备 FTS 词项（并行执行 Vector 与 FTS 召回，降低双路串行等待）
             stops = set(custom_stopwords or [])
             vault_idf = self.storage.get_vault_idf(vault_id) if hasattr(self.storage, "get_vault_idf") else {}
             terms, display_terms = select_weighted_query_terms(
@@ -221,10 +206,29 @@ class RetrievalService:
             if meta_out is not None:
                 meta_out["query_terms"] = display_terms
 
-            fts_succeeded = False
-            if terms:
+            def _run_vector_channel():
+                local_warnings: List[str] = []
+                try:
+                    def fetch_vector(scoped_filter: str, limit: int) -> List[Dict[str, Any]]:
+                        vec_query = self.storage.table.search(query_vector).metric("cosine").limit(limit)
+                        if min_similarity > 0:
+                            vec_query = vec_query.distance_range(upper_bound=1.0 - min_similarity)
+                        return recall_rows(vec_query.where(scoped_filter).to_arrow())
+
+                    rows = self._recall_documents(fetch_vector, filter_expr, candidate_limit, local_warnings, "vector")
+                    return rows, False, local_warnings
+                except Exception as e:
+                    logger.warning("Vector retrieval failed (%s)", e)
+                    local_warnings.append("vector_unavailable")
+                    return [], True, local_warnings
+
+            def _run_fts_channel():
+                if not terms:
+                    return [], False, []
+                local_warnings: List[str] = []
                 try:
                     fts_search_str = " ".join(terms)
+
                     def fetch_fts(scoped_filter: str, limit: int) -> List[Dict[str, Any]]:
                         return recall_rows(
                             self.storage.table.search(fts_search_str, query_type="fts")
@@ -233,11 +237,24 @@ class RetrievalService:
                             .to_arrow()
                         )
 
-                    fts_rows = self._recall_documents(fetch_fts, filter_expr, candidate_limit, warnings, "lexical")
-                    fts_succeeded = True
+                    rows = self._recall_documents(fetch_fts, filter_expr, candidate_limit, local_warnings, "lexical")
+                    return rows, True, local_warnings
                 except Exception as e:
                     logger.debug("FTS search unavailable or failed (%s), proceeding with vector-only.", e)
-                    warnings.append("lexical_unavailable")
+                    local_warnings.append("lexical_unavailable")
+                    return [], False, local_warnings
+
+            if terms:
+                vec_future = _RECALL_EXECUTOR.submit(_run_vector_channel)
+                fts_future = _RECALL_EXECUTOR.submit(_run_fts_channel)
+                vector_rows, vector_failed, vec_warnings = vec_future.result()
+                fts_rows, fts_succeeded, fts_warnings = fts_future.result()
+            else:
+                vector_rows, vector_failed, vec_warnings = _run_vector_channel()
+                fts_rows, fts_succeeded, fts_warnings = [], False, []
+
+            warnings.extend(vec_warnings)
+            warnings.extend(fts_warnings)
 
             if vector_failed and not fts_succeeded:
                 raise RuntimeError("No retrieval channel is available")
@@ -298,13 +315,22 @@ class RetrievalService:
         doc_map: Dict[str, Dict[str, Any]] = {}
         passages_by_path: Dict[str, List[RetrievalCandidate]] = {}
 
+        query_vec_unit: Optional[np.ndarray] = None
+        if query_vector is not None and len(query_vector) > 0:
+            qv = np.asarray(query_vector, dtype=np.float32)
+            q_norm = float(np.linalg.norm(qv))
+            if q_norm > 0.0:
+                query_vec_unit = qv / q_norm
+
         for key, row in chunk_dict.items():
             path = row["path"]
 
             if "_distance" in row:
                 similarity = max(0.0, 1.0 - float(row["_distance"]))
-            elif query_vector is not None and row.get("vector"):
-                similarity = max(0.0, cosine_similarity(query_vector, row["vector"]))
+            elif query_vec_unit is not None and row.get("vector"):
+                rv = np.asarray(row["vector"], dtype=np.float32)
+                r_norm = float(np.linalg.norm(rv))
+                similarity = max(0.0, float(np.dot(query_vec_unit, rv) / r_norm)) if r_norm > 0.0 else 0.0
             else:
                 similarity = 0.0
 

@@ -3,19 +3,19 @@ import sys
 import logging
 import threading
 import time
-from typing import List, Optional
+from collections import OrderedDict
+from typing import List, Optional, Tuple
 import torch
 from sentence_transformers import SentenceTransformer
 from services.device_service import device_manager
 from config.model_config import (
-    BGE_ZH_QUERY_PREFIX,
     resolve_model_profile,
     embedding_load_options,
 )
 
 logger = logging.getLogger("semantix")
 
-BGE_QUERY_PREFIX = BGE_ZH_QUERY_PREFIX
+QUERY_EMBED_CACHE_MAX = 256
 
 
 class EmbeddingService:
@@ -28,6 +28,7 @@ class EmbeddingService:
     def __init__(self, model_name: Optional[str] = None):
         preferred = device_manager.get_preferred_device()
         self.profile = resolve_model_profile(preferred)
+        self._explicit_model_name = model_name
         self.model_name = model_name or self.profile.embedding_model
         self.profile_name = self.profile.name
         self.profile_version = self.profile.profile_version
@@ -40,6 +41,7 @@ class EmbeddingService:
         self._loading = False
         self._load_error: Optional[Exception] = None
         self._lock = threading.Lock()
+        self._query_cache: OrderedDict[Tuple[str, str, str], List[float]] = OrderedDict()
 
         is_testing = os.getenv("SEMANTIX_TESTING", "").lower() in ("1", "true") or "pytest" in sys.modules
         if not is_testing:
@@ -55,11 +57,12 @@ class EmbeddingService:
             target_device = device_manager.get_preferred_device()
             self.profile = resolve_model_profile(target_device)
             if not self._model:
-                self.model_name = self.profile.embedding_model
+                self.model_name = self._explicit_model_name or self.profile.embedding_model
                 self.profile_name = self.profile.name
                 self.profile_version = self.profile.profile_version
                 self.configured_dim = self.profile.embedding_dim
                 self.query_prefix = self.profile.embedding_query_prefix
+            self._query_cache.clear()
 
             use_fp16 = target_device != "cpu" and self.profile.use_fp16_on_gpu
             logger.info(
@@ -127,41 +130,99 @@ class EmbeddingService:
             time.sleep(0.1)
 
     def encode(self, texts: List[str]) -> List[List[float]]:
-        """通用文本批量向量化，带运行态显存溢出与设备异常自愈回退"""
+        """通用文本批量向量化，带线程安全、无进度条开销与运行态显存溢出自愈回退"""
         if not texts:
             return []
         self._wait_for_load()
-        if self._model is None:
-            raise RuntimeError(f"Model not available: {self._load_error}")
-        try:
-            embeddings = self._model.encode(texts, normalize_embeddings=True)
-            return embeddings.tolist()
-        except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
-            if self.active_device and self.active_device != "cpu":
-                logger.warning(
-                    "Error during embedding encode on %s (%s). Purging cache and falling back to CPU (fp32).",
-                    self.active_device,
-                    e,
+        with self._lock:
+            if self._model is None:
+                raise RuntimeError(f"Model not available: {self._load_error}")
+            batch_size = 64 if (self.active_device and self.active_device != "cpu") else 32
+            try:
+                embeddings = self._model.encode(
+                    texts,
+                    normalize_embeddings=True,
+                    batch_size=batch_size,
+                    show_progress_bar=False,
                 )
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                self._model = self._model.to("cpu")
-                if hasattr(self._model, "float"):
-                    self._model = self._model.float()
-                self.active_device = "cpu"
-                self.precision = "fp32"
-                device_manager.mark_fallback("embedding", f"Runtime inference failure: {e}")
-                embeddings = self._model.encode(texts, normalize_embeddings=True)
                 return embeddings.tolist()
-            raise
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+                if self.active_device and self.active_device != "cpu":
+                    logger.warning(
+                        "Error during embedding encode on %s (%s). Purging cache and falling back to CPU (fp32).",
+                        self.active_device,
+                        e,
+                    )
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    self._model = self._model.to("cpu")
+                    if hasattr(self._model, "float"):
+                        self._model = self._model.float()
+                    self.active_device = "cpu"
+                    self.precision = "fp32"
+                    self._query_cache.clear()
+                    device_manager.mark_fallback("embedding", f"Runtime inference failure: {e}")
+                    embeddings = self._model.encode(
+                        texts,
+                        normalize_embeddings=True,
+                        batch_size=32,
+                        show_progress_bar=False,
+                    )
+                    return embeddings.tolist()
+                raise
+
+    def _format_query(self, query: str) -> str:
+        cleaned = query.strip()
+        return f"{self.query_prefix}{cleaned}" if self.query_prefix else cleaned
 
     def encode_query(self, query: str) -> List[float]:
-        """按当前模型 Profile 要求生成单句查询向量"""
-        cleaned = query.strip()
-        prefix_query = f"{self.query_prefix}{cleaned}" if self.query_prefix else cleaned
-        return self.encode([prefix_query])[0]
+        """按当前模型 Profile 要求生成单句查询向量（带 LRU 缓存）"""
+        prefix_query = self._format_query(query)
+        cache_key = (self.model_name, self.precision, prefix_query)
+        with self._lock:
+            cached = self._query_cache.get(cache_key)
+            if cached is not None:
+                self._query_cache.move_to_end(cache_key)
+                return list(cached)
+        vec = self.encode([prefix_query])[0]
+        with self._lock:
+            final_key = (self.model_name, self.precision, prefix_query)
+            self._query_cache[final_key] = list(vec)
+            self._query_cache.move_to_end(final_key)
+            while len(self._query_cache) > QUERY_EMBED_CACHE_MAX:
+                self._query_cache.popitem(last=False)
+        return vec
+
+    def encode_queries(self, queries: List[str]) -> List[List[float]]:
+        """批量生成查询向量，命中 LRU 缓存的直接复用，未命中项单次合并推理"""
+        if not queries:
+            return []
+        formatted = [self._format_query(q) for q in queries]
+        results: List[Optional[List[float]]] = [None] * len(formatted)
+        missing_indices: List[int] = []
+        missing_texts: List[str] = []
+        with self._lock:
+            for idx, pq in enumerate(formatted):
+                key = (self.model_name, self.precision, pq)
+                cached = self._query_cache.get(key)
+                if cached is not None:
+                    self._query_cache.move_to_end(key)
+                    results[idx] = list(cached)
+                else:
+                    missing_indices.append(idx)
+                    missing_texts.append(pq)
+        if missing_texts:
+            computed = self.encode(missing_texts)
+            with self._lock:
+                for idx, pq, vec in zip(missing_indices, missing_texts, computed):
+                    results[idx] = vec
+                    key = (self.model_name, self.precision, pq)
+                    self._query_cache[key] = list(vec)
+                    self._query_cache.move_to_end(key)
+                    while len(self._query_cache) > QUERY_EMBED_CACHE_MAX:
+                        self._query_cache.popitem(last=False)
+        return [r if r is not None else [] for r in results]
 
 
 # 默认单例
 embedding_service = EmbeddingService()
-EMBEDDING_PROFILE_VERSION = embedding_service.profile_version

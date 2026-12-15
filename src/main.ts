@@ -1,10 +1,11 @@
-import { Plugin, Notice, WorkspaceLeaf, TAbstractFile, TFile, MarkdownView, Platform, Modal, App } from 'obsidian';
+import { Plugin, Notice, WorkspaceLeaf, TAbstractFile, TFile, MarkdownView, Platform } from 'obsidian';
 import { SemantixSettings, DEFAULT_SETTINGS, SemantixSettingTab } from "./settings";
 import { ApiClient, HealthStatus } from './api/client';
 import { IndexDocument } from './api/types';
 import { RadarView, RADAR_VIEW_TYPE } from './ui/radar-view';
 import { SyncManager } from './core/sync';
 import { RadarEngine } from './core/radar';
+import { extractTagsFromMetadata } from './core/context';
 import { ServiceManager } from './core/service-manager';
 import { readIndexDocument, indexBatchWouldOverflow } from './core/index-batch';
 import { ExclusionMatcher } from './core/exclusion';
@@ -23,43 +24,6 @@ export type IndexingState = {
 };
 
 type SearchSettingsRefresh = boolean;
-
-class FullIndexConfirmModal extends Modal {
-    private onConfirm: () => void;
-    private fileCount: number;
-
-    constructor(app: App, fileCount: number, onConfirm: () => void) {
-        super(app);
-        this.fileCount = fileCount;
-        this.onConfirm = onConfirm;
-    }
-
-    onOpen() {
-        const { contentEl } = this;
-        contentEl.empty();
-        contentEl.createEl('h3', { text: 'Semantix' });
-        contentEl.createEl('p', {
-            text: `将索引约 ${this.fileCount} 篇笔记，预计耗时数分钟。`
-        });
-        contentEl.createEl('p', {
-            text: '索引进度不会持久化，关闭窗口或重启将重置进度。是否继续？'
-        });
-
-        const btnContainer = contentEl.createDiv({ cls: 'modal-button-container' });
-        const cancelBtn = btnContainer.createEl('button', { text: '取消' });
-        cancelBtn.addEventListener('click', () => this.close());
-
-        const confirmBtn = btnContainer.createEl('button', { cls: 'mod-cta', text: '开始索引' });
-        confirmBtn.addEventListener('click', () => {
-            this.close();
-            this.onConfirm();
-        });
-    }
-
-    onClose() {
-        this.contentEl.empty();
-    }
-}
 
 export default class SemantixPlugin extends Plugin {
     settings: SemantixSettings;
@@ -91,6 +55,11 @@ export default class SemantixPlugin extends Plugin {
     private signatureSnapshots: Record<string, Record<string, FileSignature>> = {};
     private dataSave: Promise<void> = Promise.resolve();
     private searchSettingsTimer: number | null = null;
+    private cachedExclusionRules: string | null = null;
+    private cachedExclusionMatcher: ExclusionMatcher | null = null;
+    private cachedExcludedPaths: string[] | null = null;
+    private indexedDocCount: number | null = null;
+    private lastRerankerStatus: string | null = null;
     public writeCoordinationState: 'idle' | 'full_rebuild' | 'reconciliation' | 'clear' = 'idle';
 
     async onload() {
@@ -109,17 +78,14 @@ export default class SemantixPlugin extends Plugin {
             // 如果本轮启动已结束，则不再处理后续杂散日志
             if (this.isStartupNoticeCompleted) return;
 
-            // 状态消息映射转换
             let translatedMsg = msg;
             if (msg.includes("正在唤醒后端服务")) translatedMsg = t('STARTUP_WAKING');
-            else if (msg.includes("正在同步后端依赖")) translatedMsg = t('STARTUP_ENV_CHECK');
             else if (msg.includes("正在加载语义引擎")) translatedMsg = t('STARTUP_STILL_WAKING');
-            else if (msg.includes("服务已就绪")) translatedMsg = t('STARTUP_READY');
             else if (msg.includes("启动失败")) translatedMsg = t('STARTUP_FAILED');
-            else if (msg.includes("模型下载中")) translatedMsg = msg; // 保持原始进度显示
+            else if (msg.includes("模型下载中")) translatedMsg = msg;
 
             // 联动：当检测到后端已成功拉起，立即触发一次非阻塞探活，消除 3s 盲等
-            if (msg.includes("Uvicorn running on") || msg.includes("服务已就绪")) {
+            if (msg.includes("Uvicorn running on")) {
                 void this.checkConnection({ silent: true });
             }
 
@@ -172,14 +138,14 @@ export default class SemantixPlugin extends Plugin {
         // 6. 全局命令
         this.addCommand({
             id: 'open-sidebar',
-            name: `${t('PLUGIN_NAME')}: Open sidebar`,
+            name: `${t('PLUGIN_NAME')}: ${t('CMD_OPEN_SIDEBAR')}`,
             callback: () => {
                 void this.activateRadarView();
             }
         });
         this.addCommand({
             id: 'scan-note',
-            name: `${t('PLUGIN_NAME')}: Scan whole note`,
+            name: `${t('PLUGIN_NAME')}: ${t('CMD_SCAN_NOTE')}`,
             callback: () => {
                 void this.activateRadarView();
                 void this.radar.triggerNoteScan();
@@ -198,9 +164,7 @@ export default class SemantixPlugin extends Plugin {
             name: `${t('PLUGIN_NAME')}: ${t('CMD_FOCUS_SEARCH')}`,
             callback: () => {
                 void this.activateRadarView().then(() => {
-                    for (const leaf of this.app.workspace.getLeavesOfType(RADAR_VIEW_TYPE)) {
-                        if (leaf.view instanceof RadarView) leaf.view.focusSearchInput();
-                    }
+                    this.forEachRadarView(view => view.focusSearchInput());
                 });
             }
         });
@@ -222,14 +186,17 @@ export default class SemantixPlugin extends Plugin {
             }));
 
             this.registerEvent(this.app.vault.on('create', (file: TAbstractFile) => {
+                this.invalidateExcludedPathsCache();
                 this.syncManager.queueUpdate(file);
             }));
 
             this.registerEvent(this.app.vault.on('delete', (file: TAbstractFile) => {
+                this.invalidateExcludedPathsCache();
                 this.syncManager.queueDelete(file);
             }));
 
             this.registerEvent(this.app.vault.on('rename', (file: TAbstractFile, oldPath: string) => {
+                this.invalidateExcludedPathsCache();
                 this.syncManager.queueRename(file, oldPath);
             }));
 
@@ -357,8 +324,11 @@ export default class SemantixPlugin extends Plugin {
             this.indexGeneration++;
             this.reconciliationPending = true;
             this.reconciliationStatus = 'unknown';
+            this.lastRerankerStatus = null;
         }
-        this.syncManager.setConnectionReady(health === HealthStatus.READY);
+        const requiresRebuild = health === HealthStatus.READY
+            && Boolean(this.apiClient.lastHealthResponse?.requires_rebuild);
+        this.syncManager.setConnectionReady(health === HealthStatus.READY && !requiresRebuild);
         if (health === HealthStatus.LOADING) {
             this.updateAllViewStatus('syncing');
             this.flushSettingsRefresh();
@@ -371,6 +341,12 @@ export default class SemantixPlugin extends Plugin {
             this.updateAllViewStatus('disconnected');
             this.flushSettingsRefresh();
             return;
+        }
+        const wasConnected = this.lastConnectionStatus === 'connected';
+        const prevRerankerStatus = this.lastRerankerStatus;
+        const currRerankerStatus = this.apiClient.lastHealthResponse?.reranker_status ?? null;
+        if (health === HealthStatus.READY) {
+            this.lastRerankerStatus = currRerankerStatus;
         }
         const isConnected = health === HealthStatus.READY;
         if (isConnected) {
@@ -399,11 +375,14 @@ export default class SemantixPlugin extends Plugin {
                 noticeToClose.hide();
             }
 
-            const status = await this.apiClient.getIndexStatus();
-            if (this.unloaded || checkId !== this.connectionCheckId) return;
-            if (status) {
-                this.updateAllViewIndexStatus(status.total_notes, status.last_updated);
-                this.settingTab?.updateIndexSnapshot(status.total_notes, status.last_updated);
+            // 仅在状态跃迁、手动检查或尚未获取文档计数时查询 /index/status，避免每 30s 静默轮询全表扫描
+            if (!wasConnected || manual || this.indexedDocCount === null) {
+                const status = await this.apiClient.getIndexStatus();
+                if (this.unloaded || checkId !== this.connectionCheckId) return;
+                if (status) {
+                    this.indexedDocCount = status.total_notes;
+                    this.settingTab?.updateIndexSnapshot(status.total_notes, status.last_updated);
+                }
             }
         } else {
             // 连接中断时若符合自愈条件，触发自愈机制
@@ -424,8 +403,18 @@ export default class SemantixPlugin extends Plugin {
 
         // 4. 更新 UI 状态
         this.updateAllViewStatus(nextStatus);
-        if (isConnected && this.reconciliationPending) void this.reconcileVaultIndex();
+        if (isConnected && !requiresRebuild && this.reconciliationPending) void this.reconcileVaultIndex();
+        if (isConnected && !requiresRebuild) {
+            const rerankerJustReady = prevRerankerStatus === 'loading' && currRerankerStatus === 'ready';
+            this.radar?.maybeAutoHydrateOnReady?.(rerankerJustReady);
+        }
         this.flushSettingsRefresh();
+    }
+
+    private forEachRadarView(fn: (view: RadarView) => void) {
+        for (const leaf of this.app.workspace.getLeavesOfType(RADAR_VIEW_TYPE)) {
+            if (leaf.view instanceof RadarView) fn(leaf.view);
+        }
     }
 
     /**
@@ -433,26 +422,11 @@ export default class SemantixPlugin extends Plugin {
      */
     public updateAllViewStatus(status: 'connected' | 'disconnected' | 'syncing' | 'disabled') {
         this.lastConnectionStatus = status; // 同步内部状态标签
-        for (const leaf of this.app.workspace.getLeavesOfType(RADAR_VIEW_TYPE)) {
-            if (leaf.view instanceof RadarView) {
-                (leaf.view).updateStatus(status);
-            }
-        }
+        this.forEachRadarView(view => view.updateStatus(status));
 
         // 同步通知设置面板刷新（如果已打开）
         if (this.settingTab) {
             this.settingTab.refreshStatusDisplay();
-        }
-    }
-
-    /**
-     * 批量更新所有已打开视图的索引状态
-     */
-    private updateAllViewIndexStatus(totalNotes: number, lastUpdated?: string) {
-        for (const leaf of this.app.workspace.getLeavesOfType(RADAR_VIEW_TYPE)) {
-            if (leaf.view instanceof RadarView) {
-                (leaf.view).updateIndexStatus(totalNotes, lastUpdated);
-            }
         }
     }
 
@@ -492,12 +466,24 @@ export default class SemantixPlugin extends Plugin {
         return this.lastConnectionStatus;
     }
 
-    private updateAllViewIndexingProgress(state: IndexingState) {
-        for (const leaf of this.app.workspace.getLeavesOfType(RADAR_VIEW_TYPE)) {
-            if (leaf.view instanceof RadarView) {
-                (leaf.view).updateIndexingProgress(state);
-            }
+    public getIndexedDocCount(): number | null {
+        return this.indexedDocCount;
+    }
+
+    public openSettingsTab(): void {
+        try {
+            const settingManager = (this.app as unknown as {
+                setting?: { open?: () => void; openTabById?: (id: string) => void };
+            }).setting;
+            settingManager?.open?.();
+            settingManager?.openTabById?.(this.manifest?.id || 'semantix');
+        } catch {
+            // ignore
         }
+    }
+
+    private updateAllViewIndexingProgress(state: IndexingState) {
+        this.forEachRadarView(view => view.updateIndexingProgress(state));
     }
 
     public isFullIndexingActive(): boolean {
@@ -506,21 +492,16 @@ export default class SemantixPlugin extends Plugin {
 
     public cancelFullIndexing() {
         if (!this.isFullIndexing) {
-            new Notice("Semantix: 当前没有正在进行的全量索引。");
+            new Notice(t('NOTICE_NO_FULL_INDEX'));
             return;
         }
         this.fullIndexCancelRequested = true;
-        new Notice("Semantix: 已请求取消全量索引，当前批次完成后停止。");
+        new Notice(t('NOTICE_CANCEL_INDEX_REQUESTED'));
     }
 
-    public async startFullIndexing(options?: { skipConfirm?: boolean }) {
+    public async startFullIndexing(options?: { skipConfirm?: boolean; allowSchemaRecreate?: boolean }) {
         if (this.writeCoordinationState !== 'idle') {
-            new Notice('Semantix: 索引操作忙碌，请稍后再试。');
-            return;
-        }
-        if (!options?.skipConfirm) {
-            const count = this.app.vault.getMarkdownFiles().filter(file => !this.syncManager.isExcludedPath(file.path)).length;
-            new FullIndexConfirmModal(this.app, count, () => { void this.startFullIndexing({ skipConfirm: true }); }).open();
+            new Notice(t('NOTICE_INDEX_BUSY'));
             return;
         }
         this.writeCoordinationState = 'full_rebuild';
@@ -533,9 +514,27 @@ export default class SemantixPlugin extends Plugin {
         let completed = false;
         let canceled = false;
         let total = 0;
+        let dirtyPersistCount = 0;
         try {
             await this.syncManager.pause();
             if (!current() || !await this.apiClient.checkHealth()) throw new Error('后端未连接或连接已变更');
+            if (this.apiClient.lastHealthResponse?.requires_rebuild) {
+                if (!options?.allowSchemaRecreate) {
+                    throw new Error(t('REBUILD_SCHEMA_WARNING'));
+                }
+                if (!this.apiClient.supportsSchemaRecreate()) {
+                    throw new Error('当前后端版本不支持表结构重构，请先更新 Engine 后重试');
+                }
+                const recreated = await this.apiClient.recreateSchema();
+                if (!current()) throw new Error('索引连接已变更');
+                if (!recreated) throw new Error('底层向量表重构失败，请检查后端日志');
+                this.fileSignatures = {};
+                this.indexedPaths.clear();
+                this.signatureSnapshots[this.signatureKey] = this.fileSignatures;
+                this.indexedDocCount = 0;
+                this.invalidateExcludedPathsCache();
+                if (!await this.apiClient.checkHealth()) throw new Error('表结构重构后后端健康检查失败');
+            }
             const indexedPaths = await this.apiClient.getIndexedPaths();
             if (!current()) throw new Error('索引连接已变更');
             if (indexedPaths === null) throw new Error('无法获取完整索引路径清单，请更新或检查 Engine 后重试');
@@ -554,7 +553,10 @@ export default class SemantixPlugin extends Plugin {
                 if (!response || response.status !== 'success') throw new Error('批次提交失败');
                 const failed = new Set(response.failed_paths || []);
                 failedPaths.push(...failed);
-                this.onPathsIndexed(eligible.filter(doc => !failed.has(doc.path)));
+                dirtyPersistCount++;
+                const shouldPersistNow = dirtyPersistCount >= 4;
+                if (shouldPersistNow) dirtyPersistCount = 0;
+                this.onPathsIndexed(eligible.filter(doc => !failed.has(doc.path)), !shouldPersistNow);
             };
             for (const file of files) {
                 if (!current()) throw new Error('索引连接已变更');
@@ -604,19 +606,28 @@ export default class SemantixPlugin extends Plugin {
                     if (!ftsReady) throw new Error('全文索引构建失败');
                     completed = true;
                     this.reconciliationPending = false;
+                    if (dirtyPersistCount > 0) {
+                        dirtyPersistCount = 0;
+                        this.persistIndexState();
+                    }
                     await this.dataSave;
+                    this.indexedDocCount = this.indexedPaths.size;
                     this.reconciliationStatus = 'checked';
                 }
             }
             if (completed) new Notice(failedPaths.length
-                ? `Semantix: 全量索引部分完成：失败 ${failedPaths.length} 篇，旧索引保留并排队重试。`
-                : `Semantix: 全量索引完成 ✅ (共 ${total} 篇，旧路径已核对，全文索引已就绪)`);
-            else new Notice('Semantix: 索引已取消；已提交索引保留，完整核对尚未完成。');
+                ? t('NOTICE_INDEX_PARTIAL', { failed: failedPaths.length })
+                : t('NOTICE_INDEX_COMPLETE', { total }));
+            else new Notice(t('NOTICE_INDEX_CANCELLED'));
         } catch (error) {
             this.reconciliationStatus = 'failed';
             console.error('Semantix: Full indexing incomplete.', error);
-            new Notice(`Semantix: 全量索引未完成：${error instanceof Error ? error.message : String(error)}。已有效写入的索引保留。`);
+            new Notice(t('NOTICE_INDEX_INCOMPLETE', { reason: error instanceof Error ? error.message : String(error) }));
         } finally {
+            if (dirtyPersistCount > 0) {
+                dirtyPersistCount = 0;
+                this.persistIndexState();
+            }
             for (const path of failedPaths) {
                 const file = this.app.vault.getAbstractFileByPath(path);
                 if (file instanceof TFile) this.syncManager.queueUpdate(file);
@@ -663,6 +674,18 @@ export default class SemantixPlugin extends Plugin {
                 this.signatureSnapshots[key] = valid;
             }
         }
+        // Windows IPv6 fallback avoidance: normalize local localhost -> 127.0.0.1 while preserving signature snapshots.
+        if (this.settings.backendMode === 'local' && /^http:\/\/localhost(:\d+)?\/?$/i.test(this.settings.backendUrl)) {
+            const oldUrl = this.settings.backendUrl.replace(/\/$/, '');
+            const newUrl = oldUrl.replace(/^http:\/\/localhost/i, 'http://127.0.0.1');
+            const oldKey = ['local', oldUrl, this.vaultId].join('\0');
+            const newKey = ['local', newUrl, this.vaultId].join('\0');
+            if (this.signatureSnapshots[oldKey] && !this.signatureSnapshots[newKey]) {
+                this.signatureSnapshots[newKey] = this.signatureSnapshots[oldKey];
+                delete this.signatureSnapshots[oldKey];
+            }
+            this.settings.backendUrl = newUrl;
+        }
         this.signatureKey = '';
         this.selectSignatureSnapshot();
     }
@@ -682,6 +705,8 @@ export default class SemantixPlugin extends Plugin {
         this.fileSignatures = this.signatureSnapshots[key] || {};
         this.signatureSnapshots[key] = this.fileSignatures;
         this.indexedPaths = new Set();
+        this.indexedDocCount = null;
+        this.invalidateExcludedPathsCache();
         this.reconciliationPending = true;
         this.reconciliationStatus = 'unknown';
         this.indexGeneration++;
@@ -701,7 +726,7 @@ export default class SemantixPlugin extends Plugin {
         void this.savePluginData().catch(error => {
             this.reconciliationStatus = 'failed';
             console.error('Semantix: Could not persist successful index signatures.', error);
-            new Notice('Semantix: 索引同步记录保存失败；下次连接将重新核对。');
+            new Notice(t('NOTICE_SYNC_PERSIST_FAILED'));
         });
     }
 
@@ -745,47 +770,65 @@ export default class SemantixPlugin extends Plugin {
     }
 
 
+    public invalidateExcludedPathsCache(): void {
+        this.cachedExcludedPaths = null;
+    }
+
     public getExclusionMatcher(): ExclusionMatcher {
-        return new ExclusionMatcher(this.settings.exclusionRules || '');
+        const rules = this.settings.exclusionRules || '';
+        if (this.cachedExclusionRules !== rules || !this.cachedExclusionMatcher) {
+            this.cachedExclusionRules = rules;
+            this.cachedExclusionMatcher = new ExclusionMatcher(rules);
+            this.cachedExcludedPaths = null;
+        }
+        return this.cachedExclusionMatcher;
     }
 
     public getExcludedPathsForQuery(): string[] {
         if (!(this.settings.exclusionRules || '').trim()) return [];
         const matcher = this.getExclusionMatcher();
+        if (this.cachedExcludedPaths !== null) return this.cachedExcludedPaths;
         const knownPaths = new Set<string>();
         for (const f of this.app.vault.getMarkdownFiles()) {
             knownPaths.add(f.path);
         }
-        for (const p of new Set([...Object.keys(this.fileSignatures), ...this.indexedPaths])) {
+        for (const p of Object.keys(this.fileSignatures)) {
             knownPaths.add(p);
         }
-        return matcher.expandToPaths(knownPaths);
+        for (const p of this.indexedPaths) {
+            knownPaths.add(p);
+        }
+        this.cachedExcludedPaths = matcher.expandToPaths(knownPaths);
+        return this.cachedExcludedPaths;
     }
 
-    public onPathsIndexed(documents: IndexDocument[]): void {
+    public onPathsIndexed(documents: IndexDocument[], deferPersist: boolean = false): void {
         for (const doc of documents) {
             if (doc.sourceSignature) this.fileSignatures[doc.path] = { ...doc.sourceSignature };
             if (doc.text) this.indexedPaths.add(doc.path);
             else this.indexedPaths.delete(doc.path);
         }
-        this.persistIndexState();
+        this.invalidateExcludedPathsCache();
+        if (this.indexedDocCount !== null) {
+            this.indexedDocCount = Math.max(this.indexedDocCount, this.indexedPaths.size);
+        }
+        if (!deferPersist) this.persistIndexState();
     }
 
-    public onPathsDeleted(paths: string[]): void {
+    public onPathsDeleted(paths: string[], deferPersist: boolean = false): void {
         const deleted = new Set(paths);
         for (const path of paths) {
             delete this.fileSignatures[path];
             this.indexedPaths.delete(path);
         }
-        for (const leaf of this.app.workspace.getLeavesOfType(RADAR_VIEW_TYPE)) {
-            if (leaf.view instanceof RadarView) leaf.view.filterExcludedCards(path => deleted.has(path));
-        }
-        this.persistIndexState();
+        this.invalidateExcludedPathsCache();
+        this.forEachRadarView(view => view.filterExcludedCards(path => deleted.has(path)));
+        if (!deferPersist) this.persistIndexState();
     }
 
     public async clearVaultIndex(): Promise<boolean> {
         if (this.writeCoordinationState !== 'idle') {
-            new Notice('Semantix: 索引操作正在进行中，无法清空。');
+            new Notice(t('NOTICE_CLEAR_BUSY'));
             return false;
         }
         this.writeCoordinationState = 'clear';
@@ -799,16 +842,19 @@ export default class SemantixPlugin extends Plugin {
             this.syncManager.dropWorkBefore(boundary);
             this.fileSignatures = {};
             this.indexedPaths.clear();
+            this.indexedDocCount = 0;
+            this.invalidateExcludedPathsCache();
             this.signatureSnapshots[this.signatureKey] = this.fileSignatures;
             // A deliberate clear stays clear until later file events or explicit rebuild.
             this.reconciliationPending = false;
             this.reconciliationStatus = 'checked';
             this.radar.onFileOpen(null);
+            this.forEachRadarView(view => view.refreshStateBanner?.());
             try { await this.savePluginData(); }
             catch (error) {
                 this.reconciliationStatus = 'failed';
                 console.error('Semantix: Index was cleared but sync record persistence failed.', error);
-                new Notice('Semantix: 索引已清空，但同步记录保存失败。');
+                new Notice(t('NOTICE_CLEAR_PERSIST_FAILED'));
             }
             return true;
         } finally {
@@ -837,6 +883,9 @@ export default class SemantixPlugin extends Plugin {
                 return;
             }
             this.indexedPaths = new Set(paths);
+            this.indexedDocCount = this.indexedPaths.size;
+            this.invalidateExcludedPathsCache();
+            this.forEachRadarView(view => view.refreshStateBanner?.());
             const files = this.app.vault.getMarkdownFiles();
             const validPaths = new Set(files.filter(file => !this.syncManager.isExcludedPath(file.path)).map(file => file.path));
             const deletes = paths.filter(path => !validPaths.has(path));
@@ -864,9 +913,7 @@ export default class SemantixPlugin extends Plugin {
         this.radar.cancelDebounceTimers();
         if (settingKey === 'exclusionRules') {
             const matcher = this.getExclusionMatcher();
-            for (const leaf of this.app.workspace.getLeavesOfType(RADAR_VIEW_TYPE)) {
-                if (leaf.view instanceof RadarView) leaf.view.filterExcludedCards(path => matcher.isExcluded(path));
-            }
+            this.forEachRadarView(view => view.filterExcludedCards(path => matcher.isExcluded(path)));
             this.syncManager.dropNewlyExcludedUpdates();
             this.indexGeneration++;
             this.reconciliationPending = true;
@@ -879,7 +926,7 @@ export default class SemantixPlugin extends Plugin {
             this.queueSettingsRefresh();
             void this.saveSettings().then(() => this.flushSettingsRefresh()).catch(error => {
                 console.error('Semantix: Could not apply search settings.', error);
-                new Notice('Semantix: 搜索设置保存失败，请重试。');
+                new Notice(t('NOTICE_SEARCH_SETTINGS_FAILED'));
             });
         }, 250);
     }
@@ -931,53 +978,36 @@ export default class SemantixPlugin extends Plugin {
      * 核心：提取笔记的元数据上下文 (Tags & Links)
      */
     public getFileContext(file: TAbstractFile): { tags: string[], links: string[] } {
-        const tags: string[] = [];
+        let tags: string[] = [];
         const links: string[] = [];
-        
+
         if (file instanceof TFile) {
             const cache = this.app.metadataCache.getFileCache(file);
             if (cache) {
-                // 1. 提取标签 (Frontmatter + Inline)
-                if (cache.tags) {
-                    cache.tags.forEach(t => tags.push(t.tag.replace(/^#/, '')));
-                }
-                if (cache.frontmatter?.tags) {
-                    const fTags: unknown = cache.frontmatter.tags;
-                    if (Array.isArray(fTags)) {
-                        (fTags as unknown[]).forEach(t => tags.push(String(t).replace(/^#/, '')));
-                    } else if (typeof fTags === 'string') {
-                        fTags.split(',').forEach(t => tags.push(t.trim().replace(/^#/, '')));
-                    }
-                }
-                
-                // 2. 提取出链 (Outlinks)
-                // 优先从 resolvedLinks 获取 Obsidian 核心解析后的规范 vault 路径
+                tags = extractTagsFromMetadata(cache);
+
+                // 提取出链 (Outlinks)：优先从 resolvedLinks 获取规范路径，回退 cache.links
                 const resolved = this.app.metadataCache.resolvedLinks?.[file.path];
                 if (resolved) {
                     Object.keys(resolved).forEach(targetPath => {
                         if (targetPath) links.push(targetPath);
                     });
                 }
-                // 若 resolvedLinks 暂无数据或有遗漏，回退至 cache.links 并尝试解析路径
                 if (cache.links) {
                     cache.links.forEach(l => {
                         const linkPath = l.link.split('#')[0];
                         if (linkPath) {
                             const dest = this.app.metadataCache.getFirstLinkpathDest(linkPath, file.path);
-                            if (dest) {
-                                links.push(dest.path);
-                            } else {
-                                links.push(linkPath);
-                            }
+                            links.push(dest ? dest.path : linkPath);
                         }
                     });
                 }
             }
         }
-        
-        return { 
-            tags: [...new Set(tags)], // 去重
-            links: [...new Set(links)] 
+
+        return {
+            tags,
+            links: [...new Set(links)]
         };
     }
 }

@@ -80,8 +80,8 @@ if (scoreBadge) {
     assert.equal(scoreBadge.attributes['aria-label'], en.SCORE_LEVEL_HIGH);
 }
 assert.equal(insertButton.attributes['aria-label'], en.CARD_INSERT_LINK);
-assert.match(card.attributes['aria-label'], /A long note.*Folder\/A long note.md/);
-assert.match(card.attributes['aria-label'], /Shift\+Click/);
+// Obsidian renders [aria-label] as a global floating black tooltip that overlaps PopoverPreview.
+assert.equal(card.attributes['aria-label'], undefined);
 card.listeners.click({ shiftKey: true });
 assert.equal(opened.shiftKey, true);
 card.listeners.keydown({ key: 'Enter', shiftKey: true, preventDefault() {} });

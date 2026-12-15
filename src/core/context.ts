@@ -22,6 +22,22 @@ export interface ContextSnapshot {
     rawExcerpt?: string;
 }
 
+export function extractTagsFromMetadata(metadata: CachedMetadata | null | undefined): string[] {
+    const tags: string[] = [];
+    if (metadata?.tags) {
+        metadata.tags.forEach((t: TagCache) => tags.push(t.tag.replace(/^#/, '')));
+    }
+    if (metadata?.frontmatter?.tags) {
+        const fTags: unknown = metadata.frontmatter.tags;
+        if (Array.isArray(fTags)) {
+            fTags.forEach((t: unknown) => tags.push(String(t).replace(/^#/, '')));
+        } else if (typeof fTags === 'string') {
+            fTags.split(',').forEach((t: string) => tags.push(t.trim().replace(/^#/, '')));
+        }
+    }
+    return [...new Set(tags)];
+}
+
 export class ContextEngine {
     private lastFilePath: string | null = null;
     private lastHeading: string | null = null;
@@ -64,7 +80,7 @@ export class ContextEngine {
             sourceKind = 'selection';
         } else if (paragraphClean.length >= 3) {
             sourceKind = 'paragraph';
-            cleanedText = this.windowParagraphAroundCursor(editor, cursor.line, paragraphInfo, 260);
+            cleanedText = this.windowParagraphAroundCursor(editor, cursor.line, paragraphInfo, paragraphClean, 260);
         } else {
             sourceKind = 'line';
             cleanedText = currentLineClean;
@@ -106,7 +122,7 @@ export class ContextEngine {
             : `${filePath}#${safeHeading}#P${paragraphInfo.startLine}`;
 
         const metadata = view.app.metadataCache.getFileCache(file);
-        const tags = this.extractTags(metadata);
+        const tags = extractTagsFromMetadata(metadata);
         const resolved = view.app.metadataCache.resolvedLinks[filePath];
         const links = resolved ? Object.keys(resolved) : [];
 
@@ -148,7 +164,7 @@ export class ContextEngine {
         const contextId = `${filePath}#full_note`;
 
         const metadata = view.app.metadataCache.getFileCache(file);
-        const tags = this.extractTags(metadata);
+        const tags = extractTagsFromMetadata(metadata);
         const resolved = view.app.metadataCache.resolvedLinks[filePath];
         const links = resolved ? Object.keys(resolved) : [];
 
@@ -174,25 +190,6 @@ export class ContextEngine {
     }
 
     /**
-     * 统一提取笔记标签（去除 # 前缀，并兼顾 inline 与 frontmatter tags）
-     */
-    private extractTags(metadata: CachedMetadata | null | undefined): string[] {
-        const tags: string[] = [];
-        if (metadata?.tags) {
-            metadata.tags.forEach((t: TagCache) => tags.push(t.tag.replace(/^#/, '')));
-        }
-        if (metadata?.frontmatter?.tags) {
-            const fTags: unknown = metadata.frontmatter.tags;
-            if (Array.isArray(fTags)) {
-                fTags.forEach((t: unknown) => tags.push(String(t).replace(/^#/, '')));
-            } else if (typeof fTags === 'string') {
-                fTags.split(',').forEach((t: string) => tags.push(t.trim().replace(/^#/, '')));
-            }
-        }
-        return [...new Set(tags)];
-    }
-
-    /**
      * 提取光标所在段落（向上向下寻找空行边界）
      */
     private extractParagraph(editor: Editor, cursorLine: number): { text: string; startLine: number; endLine: number } {
@@ -200,7 +197,6 @@ export class ContextEngine {
         let startLine = cursorLine;
         let endLine = cursorLine;
 
-        // 向上寻找段落起始
         let curr = cursorLine - 1;
         while (curr >= 0) {
             const line = editor.getLine(curr);
@@ -210,7 +206,6 @@ export class ContextEngine {
             curr--;
         }
 
-        // 向下寻找段落结束
         curr = cursorLine + 1;
         const total = editor.lineCount();
         while (curr < total) {
@@ -231,9 +226,9 @@ export class ContextEngine {
         editor: Editor,
         cursorLine: number,
         paragraphInfo: { text: string; startLine: number; endLine: number },
+        cleanedFull: string,
         maxLen: number = 260
     ): string {
-        const cleanedFull = cleanMarkdown(paragraphInfo.text).trim();
         if (cleanedFull.length <= maxLen) {
             return cleanedFull;
         }

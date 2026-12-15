@@ -33,6 +33,8 @@ jobs:
       - run: node tests/service-manager.cjs
       - run: node tests/plugin-lifecycle.cjs
       - run: node tests/api-health.cjs
+      - run: node tests/card-hover-hints.cjs
+      - run: node tests/regressions.cjs
       - run: npm run check:release
       - uses: actions/setup-python@v5
         with:

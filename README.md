@@ -1,251 +1,240 @@
 # Semantix
 
-Semantix is a local-first retrieval plugin for Obsidian. As you write, its dual-stream sidebar surfaces directly relevant notes (**Related**) and relevant, less repetitive candidates that may offer further connections (**Discover**).
+**Local-first semantic retrieval and inspiration discovery for Obsidian.**
 
-[English](#english) | [中文说明](#中文说明)
+Semantix runs quietly beside your editor and surfaces two distinct views of your vault—all powered by local models on your own machine:
 
----
+- **Related**: The notes most directly relevant to what you are writing or searching right now.
+- **Discover**: Relevant yet diverse notes from other contexts or folders to spark unexpected connections.
 
-## English
+All notes, indexes, and model inference stay completely local unless you explicitly connect to your own private remote engine.
 
-### Key Features
-
-- **Dual-stream Inspiration**:
-  - **Related**: Combines Vector embeddings and Full-Text Search (FTS) via Reciprocal Rank Fusion (RRF), refined with a Cross-Encoder reranker to surface directly relevant notes.
-  - **Discover**: Relevance-gated candidate pool with duplicate suppression, relationship penalties, and Maximal Marginal Relevance (MMR) diversity to spark cross-topic serendipity.
-- **Real-time Writing Companion**: Context gating, keystroke debouncing, stable card ordering, popover previews, and navigation to a uniquely matched passage in the current note source.
-- **Local-First & Private**: All embeddings, indexing, and reranking run on your local machine. Notes never leave your device unless you explicitly configure a remote private server.
-- **Robust Vault Indexing**: Strict vault isolation, incremental syncing on save, failure-safe index retention, and graceful error recovery.
-
-### Requirements
-
-- Obsidian `v1.7.2` or later.
-- Desktop: Python `3.11+` with [`uv`](https://docs.astral.sh/uv/) for running the local engine.
-
-For **0.13.0** retrieval improvements, update the companion Engine source to the `0.13.0` tag, run `uv sync --locked` in `engine/`, and restart it along with the plugin. The path-inventory capability is required for complete reconciliation/rebuild; older engines leave that state visibly unverified. Existing embeddings remain valid. The first reconciliation without saved file signatures may queue all eligible notes.
+> **Version**: 当前版本：`v0.14.0` · Desktop Obsidian only (`isDesktopOnly: true`) · Companion Python engine included under `engine/`.
+>
+> Looking for Chinese documentation? [跳到中文说明](#中文说明)
 
 ---
 
-### Installation
+## Highlights
 
-#### Method 1: Obsidian Community Plugins (Recommended)
-
-1. Open Obsidian **Settings** > **Community plugins**.
-2. Make sure **Restricted mode** is turned off.
-3. Click **Browse** and search for `Semantix`.
-4. Click **Install**, then click **Enable**.
-
-#### Method 2: Manual Installation
-
-1. Download `main.js`, `manifest.json`, and `styles.css` from the latest [GitHub Releases](https://github.com/seeyou2n1ght/Semantix/releases).
-2. In your vault, navigate to `.obsidian/plugins/` and create a folder named `semantix`.
-3. Copy `main.js`, `manifest.json`, and `styles.css` into `.obsidian/plugins/semantix/`.
-4. Reload Obsidian and enable **Semantix** under **Community plugins**.
+- **Paragraph Focus & Whole-Note Scan**: Automatically follows the paragraph around your cursor (or selected text) while you write, or click **Scan Note** to analyze an entire long note in one pass.
+- **Active Semantic Search**: Type any idea, phrase, or half-remembered concept directly into the sidebar search box. Press `Esc` or clear the box to return immediately to live writing focus.
+- **Interactive Context Chips**: See the exact keywords driving your current results. Click a chip to narrow your search around that term, or click `×` to temporarily mute a noisy word during your session.
+- **One-Click Noise Control**: Dismiss an irrelevant suggestion card right from the sidebar without leaving your note.
+- **Hardware-Adaptive Local Models**:
+  - **CUDA GPU (`gpu_m3`, automatic on NVIDIA GPUs)**: Uses `BAAI/bge-m3` (1024-dim, FP16) + `BAAI/bge-reranker-v2-m3` (FP16) for strong bilingual (Chinese/English), code, and long-context understanding.
+  - **CPU (`cpu_light`, automatic on CPU-only machines)**: Uses `BAAI/bge-small-zh-v1.5` (512-dim, FP32) + `BAAI/bge-reranker-base` (FP32) for lighter memory footprint and faster CPU response.
+  - Switch profiles anytime in **Settings → Advanced & Maintenance → Model profile** (with guided, safe index rebuild when vector dimensions change).
+- **Vault Isolation & Safe Storage**: Multiple Obsidian vaults can share one engine safely—every search, index update, and deletion is strictly scoped to its vault. Built-in storage cleanup reclaims disk space safely without breaking active reads.
 
 ---
 
-### Getting Started
+## Quick Start
 
-#### 1. Start the Local Engine
+### 1. Prepare the Local Companion Engine
 
-Semantix uses a separate Python engine for embedding and retrieval. The three Obsidian release assets contain the plugin only. Obtain the companion source repository first, then run these commands from its root (or use your existing checkout):
+Prerequisites: **Python 3.11+** and **[uv](https://docs.astral.sh/uv/)**.
 
-```powershell
+```bash
 cd engine
 uv sync --locked
-uv run uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-> **Note**: On first run, the engine will automatically download the local embedding model (`BAAI/bge-small-zh-v1.5`) and reranker model (`BAAI/bge-reranker-v2-m3`). No note contents are uploaded.
-> For offline environments, you can pre-download models:
-> ```powershell
-> cd engine
-> uv run python scripts/download_models.py --no-mirror
+> **Optional — Pre-download models (recommended for first run or offline use)**:
+> ```bash
+> uv run python scripts/download_models.py
 > ```
+> By default this uses `hf-mirror.com` for faster downloads in mainland China (pass `--no-mirror` to download directly from Hugging Face, or `--profile gpu_m3` / `--profile cpu_light` to fetch a specific profile).
 
-The pre-downloader uses the same model ID/revision and Hugging Face cache as the service; run it under the same user and cache environment (`HF_HOME`, if customized). The example uses the official endpoint; omit `--no-mirror` to request the mirror. For offline startup after a successful download, set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` before starting the engine. The M3 safetensors weights alone are approximately 2.3 GB, so allow download time, disk space and additional runtime memory.
+If you prefer starting the engine manually instead of letting Obsidian manage it:
 
-The reranker is pinned to official revision `953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`, uses safetensors without remote code, and processes at most 512 tokens per query/passage pair (long pairs are truncated). It changes reranking only: existing embeddings and indexes remain valid, so no index rebuild is needed. M3 needs more memory and inference time than the previous base model; CPU fallback can be substantially slower.
-
-For resource compatibility, explicitly select the previous model **before starting the engine or pre-downloader**:
-
-```powershell
-$env:SEMANTIX_RERANKER_MODEL = "BAAI/bge-reranker-base"
+```bash
+cd engine
+uv run python main.py
 ```
 
-Only these two official model IDs are supported. The legacy base selection retains its original model revision behavior. The engine never silently substitutes base for M3. Download/load/inference failure returns semantic results with `reranker_unavailable`; `/health` reports the selected `reranker_model`, `reranker_revision`, `reranker_status` and `reranker_device`. Top-level `ok` means semantic retrieval is available, and does not guarantee reranker readiness. A permanent reranker failure requires correcting the cause and restarting the engine; the downloader exits unsuccessfully if either model fails.
+By default, the engine listens locally on `http://127.0.0.1:8000`.
 
-You can also enable **Auto-start Local Engine** in the plugin settings on desktop. Set the backend project path to the checkout's `engine` directory and configure the Python/uv executable first. Auto-start is disabled by default.
+### 2. Install the Obsidian Plugin
 
-#### 2. Verify Connection & Build Index
+- **From GitHub Releases**: Download `main.js`, `manifest.json`, and `styles.css` from the latest release into `<YourVault>/.obsidian/plugins/semantix/`, then enable **Semantix** in Obsidian → **Settings → Community plugins**.
+- **From Source**:
+  ```bash
+  npm ci
+  npm run build
+  ```
+  Copy `main.js`, `manifest.json`, and `styles.css` into `<YourVault>/.obsidian/plugins/semantix/`.
 
-1. Go to Obsidian **Settings** > **Semantix**.
-2. Verify that the backend status displays **Connected**.
-3. Under **Index Management**, click **Build Full Index**.
-4. The plugin will index your Markdown vault in batches. Progress is shown in the settings tab and status bar.
+### 3. Connect & Build Your First Index
 
-The current engine exposes `vault_indexed_paths` in health capabilities. Startup/reconnect reconciles local files against that inventory and queues missing, changed, removed or newly excluded notes; the first run without saved signatures may index all notes. Full rebuild replaces current notes before cleaning obsolete paths and preserves the old index of failed notes. An unavailable/older engine leaves consistency unverified; update the companion engine before using the complete rebuild workflow. File mtime/size checks cannot detect edits that preserve both values; use an explicit full rebuild for those cases.
-
-Path exclusions apply to future indexing and immediately hide matching cards. Previously indexed excluded paths are removed through reconciliation. Clear waits for this plugin's pending writes, retains work if the request fails, and preserves later editing events. Clear is not a permanent indexing pause: later edits or a subsequent startup/reconnect may index notes again.
-
-#### 3. Use the Radar Sidebar
-
-1. Click the ribbon icon or run the command `Semantix: Open Radar View` (or `Semantix: Open side view`).
-2. Position the Semantix sidebar where you prefer (e.g., the right sidebar).
-3. Start editing or browsing notes! As your cursor moves and you type, Semantix automatically queries the engine and refreshes:
-   - **Related**: Notes relevant to the captured selection, current line, or fallback paragraph.
-   - **Discover**: Other relevant candidates selected for diversity; results may come from the same folder or topic.
-4. Hover over any card for a quick popover preview, or click to jump directly to the referenced note.
-5. **Scan whole note** shows partial results as sections finish. **Stop scan** stops subsequent sections; an in-flight search may still finish. Failed or stopped scans keep results visibly incomplete. A separate notice identifies degraded retrieval when a search capability is unavailable.
-
-Navigation uses the complete matched text, including Markdown formatting and line breaks. If the passage changed or appears more than once, Semantix opens the note and reports that it cannot locate the match reliably.
-
-Turn off **Update while writing** to stop automatic searches from typing, cursor moves and selections; switching files and explicit scans still work. Search setting changes refresh the current scope after a short input debounce. When the current text is too short, old cards are visibly stale. Hover the source breadcrumb to inspect a short excerpt of the captured query.
-
-Related and Discover share the recalled candidates and, in balanced/high-quality mode, the successful rerank shortlist (up to 16/20 notes). Discover selects from candidates left after Related; it cannot recover useful extensions absent from that shortlist. Its labels describe structural evidence, and lexical highlights show shared terms; neither proves semantic usefulness. Whole-note scans merge per-part results and do not perform a new global semantic MMR pass. Real-Vault Discover usefulness remains to be evaluated independently.
+1. Open **Settings → Semantix**.
+2. In **Advanced & Maintenance → Service Engine & Connectivity**, set **Backend project path** to your local `engine/` folder if you want Semantix to start and stop the engine automatically with Obsidian (default URL: `http://127.0.0.1:8000`).
+3. Once the status indicator turns **Ready**, Semantix automatically reconciles and indexes your vault in the background. You can also click **Rebuild Index** at any time.
 
 ---
 
-### Privacy & Network Security
+## Everyday Workflow
 
-- **Local-first by default**: All note embeddings, indexing (LanceDB), and search run locally on `127.0.0.1`.
-- **Zero telemetry**: Semantix contains no trackers, telemetry, or third-party cloud LLM/AI services.
-- **Desktop process access**: Local mode runs the configured Python/uv executable and stops the plugin-owned process tree. These operations pass arguments directly with shell execution disabled. Remote mode does not start local processes.
-- **Vault and clipboard access**: Full indexing enumerates Markdown notes and applies your exclusion rules before reading them. The Vault ID copy button writes that ID to the clipboard only when clicked; the plugin does not read clipboard contents.
-- **Vault safety**: Indexing and retrieval do not modify, rename, or delete your Markdown notes. The explicit **Insert link** action inserts a link at the editor cursor. Vector and FTS indexes are stored in the engine's external data directory.
-- **Optional Remote Mode**: If you explicitly configure a remote engine URL, note contents will be sent to that address. Remote deployments require setting a `SEMANTIX_API_TOKEN` and managing TLS/network security.
+| Action | What It Does |
+| --- | --- |
+| **Write or move cursor** | Updates **Related** and **Discover** around your current paragraph or text selection. |
+| **Type in sidebar search box** | Switches to **Active Search** mode with a single unified relevance list. Press `Esc` or click clear to return to live writing focus. |
+| **Click a Context Chip** | Immediately searches for that concept across your vault. |
+| **Click `×` on a Context Chip** | Temporarily ignores that keyword for the current session and refreshes results. |
+| **Click `Scan Note`** | Analyzes the full active note in one unified pass, surfacing notes connected to multiple sections plus diverse **Discover** leads. |
+| **Hover a card (`Ctrl/Cmd + Hover`)** | Opens Obsidian's native page preview without blocking the view. |
+| **Click / `Shift + Click` a card** | Opens the note in the current pane or a new tab, scrolling to the matched passage when possible. |
+| **Link icon on a card** | Inserts a Markdown/Wiki link to that note at your editor cursor. |
+| **`×` icon on a card** | Hides that note from future suggestions (managed in Excluded paths). |
 
 ---
 
-### Engine Environment Variables
+## Settings Overview
 
-| Variable | Default | Description |
+Semantix organizes settings into three clear levels so everyday controls stay uncluttered:
+
+1. **Status & Index Overview (Top)**: Live engine health, active model profile, indexed note count, disk usage, **Check connection**, and **Rebuild Index**.
+2. **Daily Settings**:
+   - **Ranking quality**: `Fast` (semantic + lexical, lowest latency), `Balanced` *(recommended)*, or `High Quality` (deeper reranking).
+   - **Update while writing**: Toggle live refresh as you type and adjust the typing pause delay (`200–2000 ms`).
+   - **Results per section**: Number of cards shown per stream (`2–8`).
+   - **Excluded paths**: Folders or glob rules excluded from both indexing and recommendations.
+3. **Advanced & Maintenance (Collapsible)**:
+   - **Engine & Model**: Local sidecar vs. remote engine URL, API token, model profile (`Auto` / `Dual-M3 GPU` / `CPU Light`), auto-start, and process restart controls.
+   - **Algorithm & Filtering**: Discover diversity (`MMR λ`), background sync interval, and custom stopwords (extra words excluded from keyword matching and highlights; continuous Vault IDF weighting always runs automatically).
+   - **Storage Maintenance**:
+     - **History retention days** (default `7` days, minimum `1` day): Controls how long automatic background maintenance keeps previous database versions.
+     - **Optimize storage**: Immediately cleans up obsolete history older than a safe 60-second reader window and compacts fragmented storage—reclaiming disk space right away after rebuilds or bulk edits without risking active reads.
+
+> **Upgrading from `v0.13.x` or switching between GPU / CPU model profiles**:
+> Changing from a 512-dim model (`cpu_light`) to a 1024-dim model (`gpu_m3`) changes the vector format. Semantix **never silently deletes** your existing index. Instead, it displays a clear warning banner in the sidebar and Settings with a two-step **Reset & Rebuild Index** confirmation so you stay in full control.
+
+---
+
+## Engine Environment Variables
+
+Most users never need to touch environment variables—Settings handles daily options. For custom deployments or remote engines, the Python sidecar supports:
+
+| Variable | Default | Purpose |
 | --- | --- | --- |
-| `SEMANTIX_API_TOKEN` | *empty* | When set, all requests must include the matching `X-Semantix-Token` header. Required for remote servers. |
-| `SEMANTIX_RERANKER_MODEL` | `BAAI/bge-reranker-v2-m3` | Explicit compatibility option: `BAAI/bge-reranker-base`; applies to the engine and pre-downloader. |
-| `SEMANTIX_DB_PATH` | `<engine>/semantix_lance` | Directory for LanceDB vector storage, anchored to the engine source directory by default. An explicit relative override resolves from the process working directory. |
-| `SEMANTIX_ALLOWED_ORIGINS` | Localhost & Obsidian origins | Comma-separated CORS allowed origins. |
-| `SEMANTIX_LOG_LEVEL` | `INFO` | Engine logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
-| `SEMANTIX_PARENT_PID` | `0` | Process ID monitored by the local sidecar watchdog. |
-| `SEMANTIX_WATCHDOG_TIMEOUT`| `600` | Inactivity timeout in seconds before auto-exit (`0` to disable). |
-| `SEMANTIX_HOST` | `127.0.0.1` | Binding host when executing `main.py` directly. |
-| `SEMANTIX_PORT` | `8000` | Port when executing `main.py` directly. |
+| `SEMANTIX_MODEL_PROFILE` | `auto` | Model profile: `auto`, `gpu_m3`, or `cpu_light`. |
+| `SEMANTIX_EMBEDDING_MODEL` | *(from profile)* | Override the embedding model ID (e.g. `BAAI/bge-m3`). |
+| `SEMANTIX_RERANKER_MODEL` | *(from profile)* | Override the reranker model ID (e.g. `BAAI/bge-reranker-v2-m3` or `BAAI/bge-reranker-base`). |
+| `SEMANTIX_USE_FP16` | `auto` | Set `1`/`0` to force or disable FP16 precision on CUDA. |
+| `SEMANTIX_HOST` | `127.0.0.1` | Bind address for the FastAPI server (`0.0.0.0` only when explicitly exposing on a trusted LAN). |
+| `SEMANTIX_PORT` | `8000` | HTTP port for the backend server. |
+| `SEMANTIX_DB_PATH` | `engine/semantix_lance` | Directory for the local LanceDB index and lexical stats. |
+| `SEMANTIX_API_TOKEN` | *(empty)* | Shared secret required in the `X-Semantix-Token` header when configured (recommended for remote engines). |
+| `SEMANTIX_ALLOWED_ORIGINS` | `app://obsidian.md,capacitor://localhost,http://localhost` | Comma-separated CORS origins. |
+| `SEMANTIX_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+| `SEMANTIX_PARENT_PID` | *(unset)* | Set automatically by the plugin so the sidecar exits cleanly when Obsidian closes. |
+| `SEMANTIX_WATCHDOG_TIMEOUT` | `1800` | Idle watchdog timeout in seconds when managed as a sidecar. |
 
 ---
 
-### Troubleshooting
+## Troubleshooting & FAQ
 
-- **Engine Not Connected**: Verify the engine is running and accessible at `http://127.0.0.1:8000/health`. Check that the port in plugin settings matches. Automatic local recovery stops after three failed recovery attempts and reports the suspension once. Fix the cause and use **Force Restart Engine**, or start the engine externally; quiet health checks detect recovery. Pending incremental changes wait while offline and resume when connected.
-- **Model downloading takes long**: Check network access to HuggingFace or ModelScope. Pre-run `scripts/download_models.py` if needed.
-- **Port Conflict**: If the configured local port is occupied, the plugin selects a free loopback port and saves the new Engine URL. **Force Restart Engine** only restarts its own process. Disable the older `obsidian-semantix` plugin before enabling this `semantix` plugin: both register the same legacy view type and cannot run together.
+- **First startup takes a while**: On first launch, the engine downloads local model weights to your Hugging Face cache. Run `cd engine && uv run python scripts/download_models.py` once to watch download progress clearly.
+- **Sidebar shows "Index rebuild required"**: Your active model profile uses a different vector dimension than the existing database (for example, upgrading from `0.13.0` to `0.14.0` on a GPU). Open **Settings → Semantix** and click the guided two-step rebuild button.
+- **Disk usage grew after many edits or rebuilds**: Open **Settings → Semantix → Advanced & Maintenance → Storage Maintenance** and click **Optimize storage**. It safely prunes old snapshots older than 60 seconds and reports the exact space reclaimed.
+- **Using a remote engine**: Set `SEMANTIX_API_TOKEN` on the remote server, switch **Backend mode** to **Remote** in Settings, and enter your server URL and token.
 
 ---
 
+## Documentation for Developers
+
+- Architecture & data contracts: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Testing & verification guide: [docs/TESTING.md](docs/TESTING.md)
+- Retrieval benchmark harness: [benchmarks/README.md](benchmarks/README.md)
+- Design decisions (ADRs): [docs/DECISION.md](docs/DECISION.md)
+- Release history & status: [docs/PROGRESS.md](docs/PROGRESS.md)
+
+---
+
+<a id="中文说明"></a>
 ## 中文说明
 
-Semantix 是面向 Obsidian 的本地语义检索与灵感发现插件，在写作过程中提供强相关内容（Related）和跨主题关联（Discover）。
+**Semantix** 是一款专为 Obsidian 打造的**本地优先语义检索与灵感发现插件**。它安静地运行在你的编辑器侧边栏，在你写作或查找资料时提供两条清晰的内容线索：
 
-当前版本：`v0.13.0`。正式发布限定桌面端，支持本地 Sidecar 或用户配置的远程引擎；移动端相关代码保留用于后续支持工作，当前不属于已支持的发布能力。
+- **强相关（Related）**：与你当前段落或搜索意图最直接相关的笔记。
+- **跨界发现（Discover）**：与当前主题有语义联系、但来自不同角度或目录的笔记，用来激发跨主题联想。
 
-要使用 **0.13.0** 的检索优化，请将配套 Engine 源码同步到 `0.13.0` 标签，在 `engine/` 执行 `uv sync --locked` 后重启 Engine 和插件。完整索引核对/重建需要新的路径清单能力，旧引擎会保留明确的未核对状态。现有嵌入仍有效；首次没有成功文件签名时，可能需要排队索引全部符合规则的笔记。
+所有笔记内容、索引数据和模型推理均在你的本地设备完成，不会上传到任何第三方云端。
 
 ### 核心能力
 
-- **Related**：Vector + FTS 双路召回，经可选 Cross-Encoder 精排输出高相关笔记。
-- **Discover**：在相关性门控后排除 Related，通过关系特征和 MMR 提供不重复的跨主题线索。
-- **整篇扫描**：逐段展示并标明部分结果，可停止后续段落；已发送的请求可能继续完成。失败、停止与检索能力降级均有明确提示。
-- **命中定位**：按完整命中正文定位原始 Markdown 行；内容已变化或存在重复时打开笔记并提示，不猜测位置。
-- **实时编辑体验**：上下文门控、迟到响应丢弃、稳定卡片排序、悬浮预览与原文定位。
-- **可靠索引**：Vault 隔离、增量同步、失败文档保留旧索引、FTS 显式重建与有界重试。
+1. **写作实时跟随 + 全文扫描**
+   - 写作或移动光标时，自动围绕当前段落（或选中文本）刷新推荐。
+   - 点击 **扫描全文（Scan Note）**，一次请求完成整篇长文的跨段落共识聚合与全局多样性筛选。
+2. **主动语义搜索**
+   - 侧边栏常驻搜索框，想到什么概念、模糊记忆直接输入即可搜全库；按 `Esc` 或清空搜索框立刻回到写作跟随模式。
+3. **可交互语义关键词（Context Chips）**
+   - 直观展示当前推荐所依赖的核心词条。
+   - **点击词条**：立即以该词为核心进行语义搜索；**点击 `×`**：在当前会话中临时屏蔽干扰词并刷新结果。
+4. **一键忽略干扰笔记**
+   - 卡片右上角支持一键忽略不相关笔记，自动加入排除规则，让推荐越用越准。
+5. **按硬件自动适配本地模型**
+   - **NVIDIA 显卡（`gpu_m3`，自动启用）**：使用 `BAAI/bge-m3`（1024 维 FP16）+ `BAAI/bge-reranker-v2-m3`（FP16），中英双语、代码与长文理解能力大幅提升。
+   - **纯 CPU 设备（`cpu_light`，自动启用）**：使用 `BAAI/bge-small-zh-v1.5`（512 维 FP32）+ `BAAI/bge-reranker-base`（FP32），内存占用更低、响应轻快。
+   - 随时可在 **设置 → 高级与维护 → 模型配置** 中手动切换。
+6. **多库严格隔离与安全存储优化**
+   - 多个 Obsidian 仓库可安全共用同一个本地引擎，索引、检索和清理严格按仓库隔离。
+   - 内置存储维护：定时任务按保留天数清理历史版本；手动点击 **优化存储空间** 时使用 60 秒安全读写保护窗口，立即回收重建或批量编辑产生的旧版本空间，不会中断正在进行的检索。
 
-Related 与 Discover 共用召回候选；balanced/high_quality 模式只在成功精排的前 16/20 个候选中分流。Discover 从 Related 选取后的其余候选中选择，无法找回没有进入该短名单的有用延伸，也不保证一定跨目录或跨主题。徽章表示结构性线索，高亮表示共同词项，均不等于语义有效性的证明。整篇扫描合并分段结果，不会重新执行整篇级的语义 MMR；真实 Vault 中的启发价值仍需独立评价。
+### 快速上手
 
-### 隐私与网络边界
+#### 1. 准备本地计算引擎
 
-- 默认模式仅在本机插件与 `127.0.0.1` Sidecar 之间传输笔记内容；模型推理和索引存储在用户控制的环境中完成。
-- 首次运行可能从模型注册源下载 `BAAI/bge-small-zh-v1.5` 和 `BAAI/bge-reranker-v2-m3`。这不会上传笔记内容。
-- 精排默认固定官方 M3 revision `953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`，使用 safetensors，禁用 remote code，每个 query/passage pair 最多 512 tokens（超长截断）；仅影响精排，无需重建索引。M3 的内存和推理开销更高，资源有限时可在启动前设置 `SEMANTIX_RERANKER_MODEL=BAAI/bge-reranker-base` 显式回选旧模型。不会静默替换模型；下载/加载/推理失败会通过 `reranker_unavailable` 明示语义降级，health 的顶层 `ok` 只保证语义检索可用，新增精排状态字段单独反映就绪情况。
-- 只有用户显式配置私有远程 Engine 时，笔记数据才会发送至该地址。远程部署必须配置 API Token，并由操作者负责 TLS 或可信网络边界。
-- 索引和检索不会修改、重命名或删除 Vault 内的 Markdown 原文；主动点击“插入链接”会在编辑器光标处插入链接。向量和 FTS 索引存储在 Vault 外部的 Engine 数据目录。
-- 项目不包含遥测或第三方笔记处理服务。
-- 桌面本地模式会运行配置的 Python/uv 程序并停止插件自己启动的进程树；这些操作直接传递参数并禁用 shell。远程模式不会启动本地进程。
-- 全量索引会枚举 Markdown 笔记，并在读取前应用排除规则。Vault ID 的复制按钮仅在点击时写入该 ID，插件不读取剪贴板内容。
+前置环境：**Python 3.11+** 与 **[uv](https://docs.astral.sh/uv/)**。
 
-### 架构
-
-```text
-Obsidian Plugin (TypeScript)
-  editor context -> query gate -> HTTP API -> result stabilizer -> sidebar
-                                      |
-                                      v
-Semantix Engine (Python/FastAPI)
-  embedding -> Vector + FTS -> rerank -> Related / Discover -> LanceDB
-```
-
-插件与 Engine 是独立交付物：
-
-- Obsidian 插件：根目录 `manifest.json`、`versions.json`、`package.json`；构建产物：`main.js`、`styles.css`。
-- Engine：Python 3.11+、FastAPI、LanceDB、Sentence Transformers，位于 `engine/` 目录。
-
-详细边界和真实协议来源见 [ARCHITECTURE](docs/ARCHITECTURE.md)。
-
-### 快速开始
-
-#### 1. 启动 Engine
-
-要求 Python 3.11+ 和 `uv`。Obsidian 的三个插件发布文件不包含 Python Engine；请先获取本项目源码，在源码根目录执行：
-
-```powershell
+```bash
 cd engine
 uv sync --locked
-uv run uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-健康检查地址为 `http://127.0.0.1:8000/health`。首次加载模型需要可访问模型注册源；离线环境可提前执行：
+建议首次使用前先预下载模型，便于查看下载进度（默认使用国内 `hf-mirror.com` 镜像加速，海外环境可加 `--no-mirror`）：
 
-```powershell
-cd engine
+```bash
 uv run python scripts/download_models.py
 ```
 
-#### 2. 构建并安装插件
+如需手动启动引擎（默认监听 `http://127.0.0.1:8000`）：
 
-要求 Node.js 22：
-
-```powershell
-npm ci
-npm run build
+```bash
+uv run python main.py
 ```
 
-将根目录 `main.js`、`manifest.json`、`styles.css` 复制到：
+#### 2. 安装并启用插件
 
-```text
-<vault>/.obsidian/plugins/semantix/
-```
+- **通过 GitHub Release 安装**：下载最新版本的 `main.js`、`manifest.json`、`styles.css`，放入 `<你的仓库>/.obsidian/plugins/semantix/`，在 Obsidian 的 **设置 → 第三方插件** 中启用 **Semantix**。
+- **从源码构建**：在项目根目录执行 `npm ci && npm run build`，将生成的 `main.js`、`manifest.json`、`styles.css` 复制到插件目录。
 
-启用插件后配置 Engine 地址。桌面本地模式可选择自动启动；该选项默认关闭，启用前需将后端项目路径指向源码中的 `engine` 目录，并配置 Python/uv 可执行程序。
+#### 3. 首次连接与建库
 
-#### 3. 建立索引
+1. 打开 **设置 → Semantix**。
+2. 展开底部的 **高级与维护**，将 **后端代码路径** 设为本地的 `engine/` 目录，即可开启随 Obsidian 自动启动与关闭（默认地址 `http://127.0.0.1:8000`）。
+3. 顶部状态变为 **就绪（Ready）** 后，插件会自动在后台核对并索引笔记；你也可以随时点击 **重建索引**。
 
-Engine 连接成功后，在设置页启动全量索引。插件按文档数和字符数分批发送，并在批次间让出 UI 执行权。失败文档保留在增量队列中重试。
+### 设置说明（三层结构）
 
-启动、恢复连接和修改排除规则时，插件会通过当前 Engine 的 `vault_indexed_paths` 能力核对索引路径，并结合按 Vault/引擎地址隔离保存的成功文件签名，排队处理离线期间的新增、修改、删除和移动。首次没有成功记录时，可能需要重新索引已有笔记。设置页区分待同步、核对中和未完成核对；连接成功或文档数大于零不代表索引最新。旧 Engine 或清单获取失败时不会据此推断删除；完整重建需要先更新或修复 Engine。外部工具若同时保留文件时间和大小，请显式全量重建。
+- **顶部状态与索引概览**：一眼查看引擎健康状态、当前模型配置、已索引笔记数、磁盘占用，以及 **检查连接** 和 **重建索引**。
+- **日常设置**：
+  - **排序质量**：`极速（Fast）`、`均衡（Balanced，推荐）`、`高质量（High Quality）`。
+  - **写作时自动刷新** 与 **输入防抖延迟**（`200–2000 ms`）。
+  - **每区显示数量**（`2–8` 张卡片）。
+  - **排除路径**：支持目录与通配符规则，同时作用于索引与推荐展示。
+- **高级与维护（默认折叠）**：
+  - 引擎运行模式（本地托管 / 远程引擎）、模型配置切换、自定义停用词（全库连续 IDF 权重已自动生效，无需再手动维护高频词列表）、探索多样性（`MMR λ`）与存储空间优化。
 
-全量重建先逐篇更新，再清理失效或排除路径；当前没有可索引笔记时仍会核对清理。失败笔记保留旧有效索引并排队重试。排除规则会立即隐藏匹配卡片，并阻止尚未提交的匹配笔记继续索引。清空会等待本插件在途写入结束；失败保留队列，成功仅丢弃清空边界之前的任务，之后发生的新编辑仍会同步。清空不等于永久暂停索引，后续编辑或下一次启动/恢复连接可能重新建立索引。
+### 常见问题
 
-关闭“写作实时联想”后，打字、光标或段落移动、选择文字均不再自动检索；切换笔记和主动扫描仍有效。排序模式、数量、探索度、停用词及排除规则变化会使旧请求失效，连续输入合并后刷新当前范围。文字不足以检索时，旧卡片会标为过期；悬停来源栏可查看捕获的查询片段。
+- **从 `0.13.x` 升级到 `0.14.0` 后提示需要重建索引？**
+  如果你使用的是 NVIDIA 显卡，`0.14.0` 默认升级到了更强的 1024 维 `bge-m3` 向量模型，与旧版 512 维索引格式不同。Semantix 绝不会悄悄删库，而是在侧边栏与设置页给出醒目提示，按界面引导完成两步确认即可安全重建索引。
+- **多次编辑或重建后，索引目录占用变大怎么办？**
+  打开 **设置 → Semantix → 高级与维护 → 存储维护**，点击 **优化存储空间**。系统会在保留 60 秒读写安全窗口的前提下立即清理过期历史版本，并显示实际释放的空间大小。
+- **想把引擎部署在另一台电脑或局域网服务器上？**
+  在服务端配置 `SEMANTIX_API_TOKEN`（并在需要时设置 `SEMANTIX_HOST=0.0.0.0`），然后在插件设置中将 **后端模式** 切换为 **远程引擎**，填入地址和 Token 即可。
 
-后端离线时，增量同步暂停提交并保留待处理队列，恢复连接后继续。本地自动恢复最多尝试三次，失败后只提示一次并暂停，不会因等待时间增加而重新循环启动。排除原因后可在设置中手动强制重启，或自行启动后端，由静默健康检查识别恢复。
-
----
-
-### 文档导航
-
-- [ARCHITECTURE](docs/ARCHITECTURE.md)：范围、架构、数据流、协议、检索与不变量。
-- [PROGRESS](docs/PROGRESS.md)：当前状态、版本履历、问题、阻塞和下一步。
-- [DECISION](docs/DECISION.md)：不可变 ADR 与取舍。
-- [TESTING](docs/TESTING.md)：验证层级、命令和行为门。
-
-### License
+## License
 
 MIT

@@ -46,10 +46,23 @@ export interface ClearIndexRequestResponse {
     scope: string;
 }
 
-export interface ClearIndexConfirmResponse {
+export interface RecreateSchemaRequestResponse {
     status: string;
     message: string;
-    cleared_at: string;
+    confirmation_token: string;
+    target_dim: number;
+    affected_vaults: string[];
+    reason: string;
+}
+
+export interface MaintenanceResponse {
+    status: string;
+    message?: string;
+    bytes_before?: number;
+    bytes_after?: number;
+    versions_removed?: number;
+    compacted?: boolean;
+    grace_seconds?: number | null;
 }
 
 // --- Radar Dual Stream Types ---

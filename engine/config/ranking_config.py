@@ -14,6 +14,9 @@ class RankingConfig:
     MAX_CHUNKS_PER_DOC_RECALL: int = 2
     RERANK_LIMIT_BALANCED: int = 16
     RERANK_LIMIT_HIGH_QUALITY: int = 20
+    RERANK_DUAL_PASSAGE_LIMIT_BALANCED: int = 6
+    RERANK_DUAL_PASSAGE_LIMIT_HIGH_QUALITY: int = 12
+    NOTE_SCAN_PART_RECALL_LIMIT: int = 20
     RERANK_QUERY_MAX_CHARS: int = 480
 
     # 长查询词瘦身与保底入池
@@ -57,8 +60,6 @@ class RankingConfig:
 
     # 特征标签仲裁阈值
     LABEL_MISSING_LINK_MIN_REL: float = 0.70
-    LABEL_DEEP_ECHO_MAX_LEXICAL: float = 0.08
-    LABEL_DEEP_ECHO_MIN_RERANK: float = 0.70
     LABEL_CROSS_DOMAIN_MIN_REL: float = 0.50
 
 

@@ -193,6 +193,9 @@ export class SyncManager {
      * 校验文件是否包含在 Exclusion Rules 排除列表中
      */
     private isExcluded(path: string): boolean {
+        if (typeof this.plugin.getExclusionMatcher === 'function') {
+            return this.plugin.getExclusionMatcher().isExcluded(path);
+        }
         const rulesStr = this.plugin.settings.exclusionRules || "";
         if (this.cachedRulesStr !== rulesStr || !this.exclusionMatcher) {
             this.cachedRulesStr = rulesStr;

@@ -12,14 +12,16 @@ import {
     NoteScanRequest,
     HealthResponse,
     ClearIndexRequestResponse,
+    RecreateSchemaRequestResponse,
+    MaintenanceResponse,
 } from './types';
 
 export enum HealthStatus {
     ERROR = "ERROR",       // Semantix responded with a permanent initialization failure.
-    READY = "READY",       // µêæõ╗¼þÜäÕÉÄþ½»ÕÀ▓Õ░▒þ╗¬
-    LOADING = "LOADING",   // µêæõ╗¼þÜäÕÉÄþ½»µ¡úÕ£¿ÕèáÞ¢¢µ¿íÕ×ï
-    CONFLICT = "CONFLICT", // þ½»ÕÅúÞó½Õìáþö¿´╝êÚØ×µ£¼µÅÆõ╗ÂÕÉÄþ½»µêûµ£¬þƒÑÕôìÕ║ö´╝ë
-    NONE = "NONE"          // þ½»ÕÅúþ®║Úù▓
+    READY = "READY",       // Backend is ready.
+    LOADING = "LOADING",   // Backend is loading models.
+    CONFLICT = "CONFLICT", // Port is occupied by a non-Semantix service.
+    NONE = "NONE"          // Port is unreachable / idle.
 }
 
 export class ApiClient {
@@ -35,6 +37,10 @@ export class ApiClient {
 
     supportsNoteScanBatch(): boolean {
         return this.lastHealthResponse?.capabilities?.includes('note_scan_batch') === true;
+    }
+
+    supportsSchemaRecreate(): boolean {
+        return this.lastHealthResponse?.capabilities?.includes('schema_recreate') === true;
     }
 
     constructor(settings: SemantixSettings, vaultId: string) {
@@ -80,8 +86,8 @@ export class ApiClient {
     }
 
     /**
-     * µÀ▒Õ║ªµÄóµ┤╗´╝ÜÞ»åÕê½þ½»ÕÅúµÿ»Þó½µ¡úþí«Õìáþö¿ÒÇüÞó½ÚöÖÞ»»Õìáþö¿ÒÇüÞ┐ÿµÿ»þ®║Úù▓
-     * Õ╝òÕàÑ 5 þºÆþí¼ÞÂàµùÂµ£║ÕêÂ´╝îÚÿ▓µ¡ó Obsidian requestUrl µîéÞÁÀÕ»╝Þç┤ UI µùáÕôìÕ║ö
+     * 深度探活：识别端口是 Semantix 就绪/加载中/报错、被其他服务占用还是空闲。
+     * 引入 5 秒硬超时机制，防止 Obsidian requestUrl 挂起导致 UI 无响应。
      */
     async checkFullHealth(): Promise<HealthStatus> {
         const requestId = ++this.healthRequestId;
@@ -126,11 +132,87 @@ export class ApiClient {
             }
         };
 
-        const timeout = new Promise<HealthStatus>((resolve) => {
-            window.setTimeout(() => resolve(HealthStatus.NONE), 5000);
-        });
+        let timerId: number | null = null;
+        try {
+            const timeout = new Promise<HealthStatus>((resolve) => {
+                timerId = window.setTimeout(() => resolve(HealthStatus.NONE), 5000);
+            });
+            return await Promise.race([fetchStatus(), timeout]);
+        } finally {
+            this.clearTimer(timerId);
+        }
+    }
 
-        return Promise.race([fetchStatus(), timeout]);
+    private clearTimer(timerId: number | null): void {
+        if (timerId === null) return;
+        if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+            window.clearTimeout(timerId);
+        }
+    }
+
+    private async fetchWithTimeout(req: RequestUrlParam, timeoutMs: number): Promise<RequestUrlResponse> {
+        let timerId: number | null = null;
+        try {
+            const timeoutPromise = new Promise<never>((_, reject) => {
+                timerId = window.setTimeout(() => {
+                    reject(new Error(`Request timed out after ${timeoutMs}ms (${req.url})`));
+                }, timeoutMs);
+            });
+            return await Promise.race([requestUrl(req), timeoutPromise]);
+        } finally {
+            this.clearTimer(timerId);
+        }
+    }
+
+    private async requestJson<T>(
+        endpoint: string,
+        method: 'GET' | 'POST',
+        body?: unknown,
+        options: { errorLabel?: string; ignoreAbort?: boolean; timeoutMs?: number } = {}
+    ): Promise<T | null> {
+        try {
+            const req: RequestUrlParam = {
+                url: `${this.baseUrl}${endpoint}`,
+                method,
+                contentType: 'application/json',
+                headers: this.getAuthHeaders(),
+            };
+            if (body !== undefined) {
+                req.body = JSON.stringify(body);
+            }
+            const res = await this.fetchWithTimeout(req, options.timeoutMs ?? 15000);
+            if (res.status === 200 && res.json) {
+                return res.json as T;
+            }
+            return null;
+        } catch (error) {
+            if (options.ignoreAbort && error instanceof Error && error.name === 'AbortError') return null;
+            if (options.errorLabel) console.error(`Semantix: ${options.errorLabel}.`, error);
+            return null;
+        }
+    }
+
+    private async requestOk(
+        endpoint: string,
+        method: 'GET' | 'POST',
+        body?: unknown,
+        timeoutMs: number = 15000
+    ): Promise<boolean> {
+        try {
+            const req: RequestUrlParam = {
+                url: `${this.baseUrl}${endpoint}`,
+                method,
+                contentType: 'application/json',
+                headers: this.getAuthHeaders(),
+            };
+            if (body !== undefined) {
+                req.body = JSON.stringify(body);
+            }
+            const res = await this.fetchWithTimeout(req, timeoutMs);
+            return res.status === 200;
+        } catch {
+            return false;
+        }
     }
 
     /**
@@ -138,28 +220,16 @@ export class ApiClient {
      */
     async indexBatch(request: BatchIndexRequest): Promise<BatchIndexResponse | null> {
         if (request.documents.length === 0) return { status: 'success', indexed: 0 };
-        try {
-            const payload: BatchIndexRequest = {
-                documents: request.documents.map(doc => ({
-                    path: doc.path, text: doc.text, tags: doc.tags, links: doc.links,
-                    vault_id: doc.vault_id || this.vaultId
-                }))
-            };
-            const res = await requestUrl({
-                url: `${this.baseUrl}/index/batch`,
-                method: 'POST',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders(),
-                body: JSON.stringify(payload) // requestUrl requires body string
-            });
-            if (res.status === 200 && res.json) {
-                return res.json as BatchIndexResponse;
-            }
-            return null;
-        } catch (error) {
-            console.error("Semantix: Batch index failed.", error);
-            return null;
-        }
+        const payload: BatchIndexRequest = {
+            documents: request.documents.map(doc => ({
+                path: doc.path, text: doc.text, tags: doc.tags, links: doc.links,
+                vault_id: doc.vault_id || this.vaultId
+            }))
+        };
+        return this.requestJson<BatchIndexResponse>('/index/batch', 'POST', payload, {
+            errorLabel: 'Batch index failed',
+            timeoutMs: 60000
+        });
     }
 
     /**
@@ -167,26 +237,7 @@ export class ApiClient {
      */
     async indexDelete(request: DeleteIndexRequest): Promise<DeleteIndexResponse | null> {
         if (request.paths.length === 0) return { status: 'success', deleted: 0 };
-        try {
-            const payload: DeleteIndexRequest = {
-                ...request,
-                vault_id: this.vaultId
-            };
-            const res = await requestUrl({
-                url: `${this.baseUrl}/index/delete`,
-                method: 'POST',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders(),
-                body: JSON.stringify(payload)
-            });
-            if (res.status === 200 && res.json) {
-                return res.json as DeleteIndexResponse;
-            }
-            return null;
-        } catch (error) {
-            console.error("Semantix: Delete index failed.", error);
-            return null;
-        }
+        return this.requestJson<DeleteIndexResponse>('/index/delete', 'POST', { ...request, vault_id: this.vaultId }, { errorLabel: 'Delete index failed' });
     }
 
     /**
@@ -196,27 +247,12 @@ export class ApiClient {
         if (!request.context.text || request.context.text.trim() === '') {
             return { context_id: request.context_id, related: [], discover: [] };
         }
-        try {
-            const payload: RadarSearchRequest = {
-                ...request,
-                vault_id: this.vaultId,
-            };
-            const res = await requestUrl({
-                url: `${this.baseUrl}/search/radar`,
-                method: 'POST',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders(),
-                body: JSON.stringify(payload)
-            });
-            if (res.status === 200 && res.json) {
-                return res.json as RadarSearchResponse;
-            }
-            return null;
-        } catch (error) {
-            if (error instanceof Error && error.name === 'AbortError') return null;
-            console.error("Semantix: Radar search failed.", error);
-            return null;
-        }
+        return this.requestJson<RadarSearchResponse>(
+            '/search/radar',
+            'POST',
+            { ...request, vault_id: this.vaultId },
+            { errorLabel: 'Radar search failed', ignoreAbort: true, timeoutMs: 15000 }
+        );
     }
 
     /**
@@ -226,46 +262,21 @@ export class ApiClient {
         if (!request.parts || request.parts.length === 0) {
             return { context_id: request.context_id, related: [], discover: [] };
         }
-        try {
-            const payload: NoteScanRequest = {
-                ...request,
-                vault_id: this.vaultId,
-            };
-            const res = await requestUrl({
-                url: `${this.baseUrl}/search/note-scan`,
-                method: 'POST',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders(),
-                body: JSON.stringify(payload)
-            });
-            if (res.status === 200 && res.json) {
-                return res.json as RadarSearchResponse;
-            }
-            return null;
-        } catch (error) {
-            if (error instanceof Error && error.name === 'AbortError') return null;
-            console.error("Semantix: Note scan failed.", error);
-            return null;
-        }
+        return this.requestJson<RadarSearchResponse>(
+            '/search/note-scan',
+            'POST',
+            { ...request, vault_id: this.vaultId },
+            { errorLabel: 'Note scan failed', ignoreAbort: true, timeoutMs: 30000 }
+        );
     }
 
     async getIndexStatus(): Promise<IndexStatusResponse | null> {
-        try {
-            const url = `${this.baseUrl}/index/status?vault_id=${encodeURIComponent(this.vaultId)}`;
-            const res = await requestUrl({
-                url,
-                method: 'GET',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders()
-            });
-            if (res.status === 200 && res.json) {
-                return res.json as IndexStatusResponse;
-            }
-            return null;
-        } catch (error) {
-            console.error("Semantix: Index status failed.", error);
-            return null;
-        }
+        return this.requestJson<IndexStatusResponse>(
+            `/index/status?vault_id=${encodeURIComponent(this.vaultId)}`,
+            'GET',
+            undefined,
+            { errorLabel: 'Index status failed' }
+        );
     }
 
     /**
@@ -274,32 +285,21 @@ export class ApiClient {
     async getIndexedPaths(vaultId?: string): Promise<string[] | null> {
         const targetVault = vaultId || this.vaultId;
         const identity = this.connectionIdentity;
-        try {
-            const url = `${this.baseUrl}/index/paths?vault_id=${encodeURIComponent(targetVault)}`;
-            const res = await requestUrl({
-                url,
-                method: 'GET',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders()
-            });
-            if (res.status === 200 && res.json) {
-                const data = res.json as IndexPathsResponse;
-                if (identity === this.connectionIdentity && data.vault_id === targetVault
-                    && Array.isArray(data.paths) && data.paths.every(path => typeof path === 'string' && path.length > 0)) {
-                    return [...new Set(data.paths)];
-                }
-            }
-            return null;
-        } catch (error) {
-            console.error("Semantix: Get indexed paths failed.", error);
-            return null;
+        const data = await this.requestJson<IndexPathsResponse>(
+            `/index/paths?vault_id=${encodeURIComponent(targetVault)}`,
+            'GET',
+            undefined,
+            { errorLabel: 'Get indexed paths failed' }
+        );
+        if (data && identity === this.connectionIdentity && data.vault_id === targetVault
+            && Array.isArray(data.paths) && data.paths.every(path => typeof path === 'string' && path.length > 0)) {
+            return [...new Set(data.paths)];
         }
+        return null;
     }
 
     /**
      * 清空向量数据库索引（两步确认）
-     * 第一步：请求清空，获取确认 token
-     * 第二步：使用 token 确认清空
      */
     async clearIndex(vaultId?: string): Promise<boolean> {
         const targetVault = vaultId || this.vaultId;
@@ -307,43 +307,35 @@ export class ApiClient {
             console.error("Semantix: Clear index aborted because vaultId is empty.");
             return false;
         }
-        try {
-            const url = `${this.baseUrl}/index/clear/request?vault_id=${encodeURIComponent(targetVault)}`;
-            const requestRes = await requestUrl({
-                url,
-                method: 'POST',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders()
-            });
-            
-            if (requestRes.status !== 200 || !requestRes.json) {
-                return false;
-            }
-            
-            const clearData = requestRes.json as ClearIndexRequestResponse;
-            const token = clearData.confirmation_token;
-            if (!token) {
-                return false;
-            }
-            
-            const confirmPayload: { confirmation_token: string; vault_id: string } = {
-                confirmation_token: token,
-                vault_id: targetVault
-            };
+        const clearData = await this.requestJson<ClearIndexRequestResponse>(
+            `/index/clear/request?vault_id=${encodeURIComponent(targetVault)}`,
+            'POST',
+            undefined,
+            { errorLabel: 'Clear index failed' }
+        );
+        const token = clearData?.confirmation_token;
+        if (!token) return false;
+        return this.requestOk('/index/clear/confirm', 'POST', {
+            confirmation_token: token,
+            vault_id: targetVault
+        });
+    }
 
-            const confirmRes = await requestUrl({
-                url: `${this.baseUrl}/index/clear/confirm`,
-                method: 'POST',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders(),
-                body: JSON.stringify(confirmPayload)
-            });
-            
-            return confirmRes.status === 200;
-        } catch (error) {
-            console.error("Semantix: Clear index failed.", error);
-            return false;
-        }
+    /**
+     * 显式重建不兼容向量维度的底层表结构（两步确认，仅在 requires_rebuild=true 时被服务端允许）
+     */
+    async recreateSchema(): Promise<boolean> {
+        const reqData = await this.requestJson<RecreateSchemaRequestResponse>(
+            '/index/recreate-schema/request',
+            'POST',
+            undefined,
+            { errorLabel: 'Recreate schema request failed', timeoutMs: 15000 }
+        );
+        const token = reqData?.confirmation_token;
+        if (!token) return false;
+        return this.requestOk('/index/recreate-schema/confirm', 'POST', {
+            confirmation_token: token
+        }, 30000);
     }
 
     public getVaultId(): string {
@@ -351,7 +343,7 @@ export class ApiClient {
     }
 
     /**
-     * ÕÅæÚÇüÕ┐âÞÀ│õ┐íÕÅÀ´╝îÕæèÞ»ëÕÉÄþ½»µêæõ╗¼Þ┐ÿÕ£¿Þ┐ÉÞíî
+     * 发送心跳信号，通知后端主客户端仍在运行
      */
     async ping(): Promise<void> {
         try {
@@ -363,62 +355,47 @@ export class ApiClient {
                 throw: false
             });
         } catch {
-            // ÚØÖÚ╗ÿÕñ▒Þ┤Ñ´╝îÕ┐âÞÀ│õ©óÕñ▒õ©Çõ©ñµ¼íþö▒ÕÉÄþ½»þ╝ôÕå▓Õî║ÕñäþÉå
+            // Heartbeat losses are tolerated within backend watchdog window.
         }
     }
 
     /**
-     * ÞÄÀÕÅûþ│╗þ╗ƒÞ┐ÉÞíîµîçµáç
+     * 获取系统运行指标
      */
     async getMetrics(): Promise<Record<string, unknown> | null> {
-        try {
-            const res = await requestUrl({
-                url: `${this.baseUrl}/metrics?vault_id=${encodeURIComponent(this.vaultId)}`,
-                method: 'GET',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders()
-            });
-            if (res.status === 200 && res.json) {
-                return res.json as Record<string, unknown>;
-            }
-            return null;
-        } catch {
-            return null;
-        }
+        return this.requestJson<Record<string, unknown>>(
+            `/metrics?vault_id=${encodeURIComponent(this.vaultId)}`,
+            'GET'
+        );
     }
 
     /**
      * 手动触发磁盘维护
      */
     async runMaintenance(retentionDays: number): Promise<boolean> {
-        try {
-            const res = await requestUrl({
-                url: `${this.baseUrl}/maintenance/run`,
-                method: 'POST',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders(),
-                body: JSON.stringify({ retention_days: retentionDays })
-            });
-            return res.status === 200;
-        } catch {
-            return false;
-        }
+        const res = await this.runMaintenanceDetailed(retentionDays, { reclaimNow: true });
+        return res !== null && res.status === 'ok';
+    }
+
+    async runMaintenanceDetailed(
+        retentionDays: number,
+        options?: { reclaimNow?: boolean }
+    ): Promise<MaintenanceResponse | null> {
+        return this.requestJson<MaintenanceResponse>(
+            '/maintenance/run',
+            'POST',
+            {
+                retention_days: retentionDays,
+                reclaim_now: Boolean(options?.reclaimNow)
+            },
+            { errorLabel: 'Database maintenance failed', timeoutMs: 60000 }
+        );
     }
 
     /**
      * 显式触发 FTS 倒排索引即时构建
      */
     async rebuildFtsIndex(): Promise<boolean> {
-        try {
-            const res = await requestUrl({
-                url: `${this.baseUrl}/index/rebuild-fts`,
-                method: 'POST',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders()
-            });
-            return res.status === 200;
-        } catch {
-            return false;
-        }
+        return this.requestOk('/index/rebuild-fts', 'POST', undefined, 60000);
     }
 }

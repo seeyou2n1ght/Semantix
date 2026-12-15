@@ -30,9 +30,19 @@ const batch = load('src/core/index-batch.ts', { '../utils/markdown': markdown })
 const exclusion = load('src/core/exclusion.ts', { picomatch: () => () => false });
 const SyncManager = load('src/core/sync.ts', { obsidian, './index-batch': batch,
     './exclusion': exclusion, picomatch: () => () => false }).SyncManager;
+const zh = load('src/i18n/locales/zh-cn.ts', {}).default;
+const i18nHelpers = {
+    t: (key, params) => {
+        let str = zh[key] || key;
+        if (params) {
+            for (const [k, v] of Object.entries(params)) str = str.replace(new RegExp(`\\{\\{${k}\\}\\}`, 'g'), String(v));
+        }
+        return str;
+    }
+};
 const HealthStatus = { READY: 'ready', LOADING: 'loading', ERROR: 'error', NONE: 'none' };
 const Semantix = load('src/main.ts', { obsidian, './core/index-batch': batch,
-    './core/exclusion': exclusion,
+    './core/exclusion': exclusion, './i18n/helpers': i18nHelpers,
     './api/client': { HealthStatus } }).default;
 function stub(files, read) {
     const batches = [];

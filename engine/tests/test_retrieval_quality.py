@@ -37,36 +37,119 @@ def test_dual_passage_reranking_promotes_lexical_hit_chunk(monkeypatch):
 def test_note_scan_aggregates_consensus_and_runs_global_mmr(monkeypatch):
     import services.radar_service as radar
 
-    pipeline = RadarPipeline(MagicMock())
-    call_count = {"n": 0}
+    retrieval = MagicMock()
+    a_part1 = RetrievalCandidate(
+        path="a.md",
+        full_path="notes/a.md",
+        title="A",
+        snippet="alpha shared concept",
+        source_text="alpha shared concept",
+        matched_chunk_index=0,
+        tags=[],
+        links=[],
+        semantic_score=0.72,
+        lexical_score=0.4,
+        rrf_score=0.030,
+        vector=[1.0, 0.0],
+    )
+    d1 = RetrievalCandidate(
+        path="d1.md",
+        full_path="other/d1.md",
+        title="D1",
+        snippet="d1 distant bridge",
+        source_text="d1 distant bridge",
+        matched_chunk_index=0,
+        tags=[],
+        links=[],
+        semantic_score=0.56,
+        lexical_score=0.2,
+        rrf_score=0.015,
+        vector=[0.0, 1.0],
+    )
+    a_part2 = RetrievalCandidate(
+        path="a.md",
+        full_path="notes/a.md",
+        title="A",
+        snippet="alpha shared concept",
+        source_text="alpha shared concept",
+        matched_chunk_index=0,
+        tags=[],
+        links=[],
+        semantic_score=0.74,
+        lexical_score=0.5,
+        rrf_score=0.032,
+        vector=[1.0, 0.0],
+    )
+    b_part2 = RetrievalCandidate(
+        path="b.md",
+        full_path="notes/b.md",
+        title="B",
+        snippet="beta single part",
+        source_text="beta single part",
+        matched_chunk_index=0,
+        tags=[],
+        links=[],
+        semantic_score=0.75,
+        lexical_score=0.4,
+        rrf_score=0.033,
+        vector=[0.9, 0.435],
+    )
+    d2 = RetrievalCandidate(
+        path="d2.md",
+        full_path="other/d2.md",
+        title="D2",
+        snippet="d2 another distant bridge",
+        source_text="d2 another distant bridge",
+        matched_chunk_index=0,
+        tags=[],
+        links=[],
+        semantic_score=0.55,
+        lexical_score=0.1,
+        rrf_score=0.014,
+        vector=[-1.0, 0.0],
+    )
 
-    def fake_execute(**kwargs):
-        call_count["n"] += 1
-        if call_count["n"] == 1:
-            return {
-                "related": [{"id": "a.md", "path": "a.md", "title": "A", "snippet": "alpha", "source_text": "alpha", "score": 0.70, "labels": [], "matched_chunk_index": 0, "matched_terms": []}],
-                "discover": [{"id": "d1.md", "path": "d1.md", "title": "D1", "snippet": "d1", "source_text": "d1", "score": 0.60, "labels": [], "matched_chunk_index": 0, "matched_terms": []}],
-                "query_terms": ["alpha"],
-                "warnings": [],
-            }
-        return {
-            "related": [
-                {"id": "a.md", "path": "a.md", "title": "A", "snippet": "alpha", "source_text": "alpha", "score": 0.72, "labels": [], "matched_chunk_index": 0, "matched_terms": []},
-                {"id": "b.md", "path": "b.md", "title": "B", "snippet": "beta", "source_text": "beta", "score": 0.74, "labels": [], "matched_chunk_index": 0, "matched_terms": []},
-            ],
-            "discover": [
-                {"id": "d2.md", "path": "d2.md", "title": "D2", "snippet": "d2", "source_text": "d2", "score": 0.58, "labels": [], "matched_chunk_index": 0, "matched_terms": []},
-            ],
-            "query_terms": ["beta"],
-            "warnings": [],
-        }
+    calls = {"retrieve": 0, "rerank": 0}
 
-    monkeypatch.setattr(pipeline, "execute", fake_execute)
+    def fake_retrieve(**kwargs):
+        calls["retrieve"] += 1
+        meta_out = kwargs.get("meta_out")
+        if calls["retrieve"] == 1:
+            if meta_out is not None:
+                meta_out["query_terms"] = ["alpha"]
+            return [a_part1, d1]
+        if meta_out is not None:
+            meta_out["query_terms"] = ["beta"]
+        return [a_part2, b_part2, d2]
+
+    retrieval.retrieve_candidates.side_effect = fake_retrieve
     monkeypatch.setattr(radar.embedding_service, "encode", lambda texts: [[1.0, 0.0] for _ in texts])
 
-    res = pipeline.execute_note_scan("v", ["part 1", "part 2"], top_k_related=2, top_k_discover=2)
-    # a.md matched in 2 parts: 0.72 + 0.04 consensus bonus = 0.76 > b.md (0.74)
+    def fake_predict_pairs(pairs):
+        calls["rerank"] += 1
+        scores = []
+        for _q, passage in pairs:
+            if "notes/a.md" in passage:
+                scores.append(2.0)  # equal raw relevance with B, but A has 2-part consensus
+            elif "notes/b.md" in passage:
+                scores.append(2.0)
+            else:
+                scores.append(0.3)
+        return scores
+
+    monkeypatch.setattr(radar.reranker_service, "predict_pair_scores", fake_predict_pairs)
+
+    pipeline = RadarPipeline(retrieval)
+    res = pipeline.execute_note_scan(
+        "v",
+        ["part 1", "part 2"],
+        current_path="notes/curr.md",
+        top_k_related=2,
+        top_k_discover=2,
+    )
+    assert calls["rerank"] == 1, "note-scan must run at most one unified rerank pass"
     assert res["related"][0]["path"] == "a.md"
-    assert res["related"][0]["score"] == 0.76
-    assert {c["path"] for c in res["discover"]} == {"d1.md", "d2.md"}
+    assert {c["path"] for c in res["related"]} == {"a.md", "b.md"}
+    assert {c["path"] for c in res["discover"]}.isdisjoint({c["path"] for c in res["related"]})
+    assert {c["path"] for c in res["discover"]} <= {"d1.md", "d2.md"}
     assert res["query_terms"] == ["alpha", "beta"]

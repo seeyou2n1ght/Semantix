@@ -22,8 +22,12 @@ class DeleteIndexRequest(BaseModel):
 
 
 class MaintenanceRequest(BaseModel):
-    retention_days: int = Field(7, ge=1, description="Number of days to keep old versions")
+    retention_days: int = Field(7, ge=1, description="Number of days to keep old versions for scheduled background maintenance")
     vault_id: Optional[str] = Field(None, description="Optional vault id for scoped operations")
+    reclaim_now: bool = Field(
+        False,
+        description="Manual user-triggered cleanup: prune versions older than a safe 60s reader grace window while preserving delete_unverified=False.",
+    )
 
 
 # --- Dual Stream Radar Models ---
@@ -122,3 +126,7 @@ class ClearIndexConfirmRequest(BaseModel):
     vault_id: Optional[str] = Field(
         None, description="Optional vault id to clear specific vault"
     )
+
+
+class RecreateSchemaConfirmRequest(BaseModel):
+    confirmation_token: str = Field(..., description="Token from /index/recreate-schema/request")

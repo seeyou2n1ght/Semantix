@@ -46,7 +46,7 @@ export interface SemantixSettings {
 
 export const DEFAULT_SETTINGS: SemantixSettings = {
     backendMode: 'local',
-    backendUrl: 'http://localhost:8000',
+    backendUrl: 'http://127.0.0.1:8000',
     apiToken: '',
     autoStartServer: false,
     pythonPath: 'uv',
@@ -67,14 +67,17 @@ export const DEFAULT_SETTINGS: SemantixSettings = {
 
 export class SemantixSettingTab extends PluginSettingTab {
     plugin: SemantixPlugin;
-    private pythonStatus: string = "";
-    private backendStatus: string = "";
+    private pythonStatus: { text: string; kind: 'valid' | 'error' | 'muted' } | null = null;
+    private backendStatus: { text: string; kind: 'valid' | 'error' | 'muted' } | null = null;
     private debounceTimer: number | null = null;
+    private armTimers = new Map<HTMLElement, number>();
     private isEditingExclusions: boolean = false;
 
     private statusBannerSlotEl: HTMLElement | null = null;
     private vaultIndexSlotEl: HTMLElement | null = null;
-    private engineManageSlotEl: HTMLElement | null = null;
+    private engineStatusSetting: Setting | null = null;
+    private engineProcessSlotEl: HTMLElement | null = null;
+    private lastEngineProcessSignature: string = '';
     private backendStatusTextEl: HTMLElement | null = null;
     private debounceSettingEl: HTMLElement | null = null;
     private metricsRequest = 0;
@@ -95,39 +98,54 @@ export class SemantixSettingTab extends PluginSettingTab {
         this.plugin = plugin;
     }
 
+    // Required by eslint-plugin-obsidianmd (obsidianmd/settings-tab/prefer-setting-definitions).
     getSettingDefinitions(): unknown[] {
         return [];
     }
 
-    private updateStatus(type: 'python' | 'backend', status: string): void {
-        if (type === 'python') this.pythonStatus = status;
-        else this.backendStatus = status;
+    hide(): void {
+        this.clearAllArmTimers();
+        if (this.debounceTimer !== null) {
+            window.clearTimeout(this.debounceTimer);
+            this.debounceTimer = null;
+        }
+        super.hide();
+    }
+
+    private clearAllArmTimers(): void {
+        for (const timer of this.armTimers.values()) {
+            window.clearInterval(timer);
+        }
+        this.armTimers.clear();
+    }
+
+    private updateStatus(type: 'python' | 'backend', text: string, kind: 'valid' | 'error' | 'muted' = 'muted'): void {
+        const value = text ? { text, kind } : null;
+        if (type === 'python') this.pythonStatus = value;
+        else this.backendStatus = value;
         this.updateBackendStatusEl();
     }
 
     private updateBackendStatusEl(): void {
         if (!this.backendStatusTextEl) return;
-        const msg = this.pythonStatus || this.backendStatus;
-        if (!msg) {
+        const status = this.pythonStatus || this.backendStatus;
+        this.backendStatusTextEl.removeClass('is-valid', 'is-error', 'is-hidden');
+        if (!status) {
             this.backendStatusTextEl.setText('');
-            this.backendStatusTextEl.setCssStyles({ display: 'none' });
+            this.backendStatusTextEl.addClass('is-hidden');
             return;
         }
-        const isError = msg.includes('❌') || msg.includes('⚠️');
-        const isSuccess = msg.includes('✅');
-        let color = 'var(--text-muted)';
-        if (isError) color = 'var(--text-accent)';
-        if (isSuccess) color = 'var(--color-green)';
+        if (status.kind === 'valid') this.backendStatusTextEl.addClass('is-valid');
+        else if (status.kind === 'error') this.backendStatusTextEl.addClass('is-error');
+        this.backendStatusTextEl.setText(status.text);
+    }
 
-        this.backendStatusTextEl.setCssStyles({
-            display: 'block',
-            color,
-            marginTop: '-8px',
-            marginBottom: '12px',
-            fontSize: '0.85em',
-            fontWeight: isSuccess ? 'bold' : 'normal'
-        });
-        this.backendStatusTextEl.setText(msg);
+    private getEngineStatusDescription(): string {
+        const isLocal = this.plugin.settings.backendMode === 'local';
+        const isConnected = this.plugin.getConnectionStatus() === 'connected';
+        return isLocal
+            ? `${isConnected ? t('ENGINE_LOCAL_CONNECTED') : t('STATUS_BANNER_DISCONNECTED')} · ${this.plugin.settings.backendUrl}`
+            : (isConnected ? t('ENGINE_REMOTE_CONNECTED') : t('STATUS_BANNER_DISCONNECTED'));
     }
 
     public refreshStatusDisplay(): void {
@@ -139,9 +157,15 @@ export class SemantixSettingTab extends PluginSettingTab {
             this.vaultIndexSlotEl.empty();
             this.renderVaultIndexStatus(this.vaultIndexSlotEl);
         }
-        if (this.engineManageSlotEl) {
-            this.engineManageSlotEl.empty();
-            this.renderEngineBranch(this.engineManageSlotEl);
+        // Update engine status text & process buttons in-place without rebuilding text inputs.
+        this.engineStatusSetting?.setDesc(this.getEngineStatusDescription());
+        if (this.engineProcessSlotEl && this.plugin.settings.backendMode === 'local' && Platform.isDesktop) {
+            const isRunning = this.plugin.serviceManager.isRunning();
+            const lastStatus = this.plugin.serviceManager.getLastStatus();
+            const sig = `${isRunning}|${lastStatus}`;
+            if (sig !== this.lastEngineProcessSignature) {
+                this.renderEngineProcessControls(this.engineProcessSlotEl);
+            }
         }
     }
 
@@ -149,7 +173,7 @@ export class SemantixSettingTab extends PluginSettingTab {
         if (!bytes || bytes <= 0) return "0 B";
         const k = 1024;
         const sizes = ["B", "KB", "MB", "GB"];
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
+        const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
         return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
     }
 
@@ -157,15 +181,15 @@ export class SemantixSettingTab extends PluginSettingTab {
         if (!isoString) return "";
         try {
             const date = new Date(isoString);
-            const now = new Date();
-            const diffMs = now.getTime() - date.getTime();
-            if (diffMs < 60000) return "刚刚";
+            const diffMs = Date.now() - date.getTime();
+            if (!Number.isFinite(diffMs)) return isoString;
+            if (diffMs < 60000) return t('TIME_JUST_NOW');
             const diffMins = Math.floor(diffMs / 60000);
-            if (diffMins < 60) return `${diffMins} 分钟前`;
+            if (diffMins < 60) return t('TIME_MINS_AGO', { count: diffMins });
             const diffHours = Math.floor(diffMins / 60);
-            if (diffHours < 24) return `${diffHours} 小时前`;
+            if (diffHours < 24) return t('TIME_HOURS_AGO', { count: diffHours });
             const diffDays = Math.floor(diffHours / 24);
-            return `${diffDays} 天前`;
+            return t('TIME_DAYS_AGO', { count: diffDays });
         } catch {
             return isoString;
         }
@@ -173,7 +197,7 @@ export class SemantixSettingTab extends PluginSettingTab {
 
     private validateBackend(backendPath: string): void {
         if (!Platform.isDesktop || !backendPath) {
-            this.updateStatus('backend', "");
+            this.updateStatus('backend', '', 'muted');
             return;
         }
 
@@ -183,27 +207,27 @@ export class SemantixSettingTab extends PluginSettingTab {
 
         try {
             if (!fsMod.existsSync(backendPath)) {
-                this.updateStatus('backend', t('PATH_NOT_EXIST'));
+                this.updateStatus('backend', t('PATH_NOT_EXIST'), 'error');
                 return;
             }
 
             const stats = fsMod.statSync(backendPath);
             if (!stats.isDirectory()) {
-                this.updateStatus('backend', t('PATH_NOT_DIR'));
+                this.updateStatus('backend', t('PATH_NOT_DIR'), 'error');
                 return;
             }
 
             const mainPy = pathMod.join(backendPath, 'main.py');
             if (!fsMod.existsSync(mainPy)) {
-                this.updateStatus('backend', t('MAIN_NOT_FOUND'));
+                this.updateStatus('backend', t('MAIN_NOT_FOUND'), 'error');
                 return;
             }
 
-            this.updateStatus('backend', t('PATH_VALID'));
+            this.updateStatus('backend', t('PATH_VALID'), 'valid');
             this.autoDetectPythonEnvironment(backendPath);
         } catch (e) {
             const errorMsg = e instanceof Error ? e.message : String(e);
-            this.updateStatus('backend', `❌ ${errorMsg}`);
+            this.updateStatus('backend', errorMsg, 'error');
         }
     }
 
@@ -213,8 +237,7 @@ export class SemantixSettingTab extends PluginSettingTab {
         const pathMod = getPath();
         if (!fsMod || !pathMod) return;
 
-        const isWindows = Platform.isWin;
-        const venvPython = isWindows
+        const venvPython = Platform.isWin
             ? pathMod.join(backendPath, '.venv', 'Scripts', 'python.exe')
             : pathMod.join(backendPath, '.venv', 'bin', 'python');
 
@@ -222,13 +245,13 @@ export class SemantixSettingTab extends PluginSettingTab {
         if (fsMod.existsSync(venvPython)) {
             this.plugin.settings.pythonPath = venvPython;
             void this.plugin.saveSettings();
-            this.updateStatus('python', t('VENV_DETECTED') + venvPython);
+            this.updateStatus('python', t('VENV_DETECTED') + venvPython, 'valid');
         } else if (fsMod.existsSync(uvLock)) {
             this.plugin.settings.pythonPath = 'uv';
             void this.plugin.saveSettings();
-            this.updateStatus('python', t('UV_DETECTED'));
+            this.updateStatus('python', t('UV_DETECTED'), 'valid');
         } else {
-            this.updateStatus('python', t('VENV_NOT_FOUND'));
+            this.updateStatus('python', t('VENV_NOT_FOUND'), 'error');
         }
     }
 
@@ -255,18 +278,24 @@ export class SemantixSettingTab extends PluginSettingTab {
 
     private armConfirm(btn: ButtonComponent, actionLabel: string, onConfirm: () => Promise<void> | void): void {
         const btnEl = btn.buttonEl;
+        const existingTimer = this.armTimers.get(btnEl);
+        if (existingTimer !== undefined) {
+            window.clearInterval(existingTimer);
+            this.armTimers.delete(btnEl);
+        }
+
         if (btnEl.dataset.armed === 'true') {
             btnEl.dataset.armed = 'false';
             btn.setButtonText(actionLabel);
-            btn.buttonEl.removeClass('mod-cta');
-            btn.buttonEl.addClass('mod-warning');
+            btnEl.removeClass('mod-cta');
+            btnEl.addClass('mod-warning');
             void onConfirm();
             return;
         }
 
         btnEl.dataset.armed = 'true';
-        btn.buttonEl.removeClass('mod-warning');
-        btn.buttonEl.addClass('mod-cta');
+        btnEl.removeClass('mod-warning');
+        btnEl.addClass('mod-cta');
 
         let countdown = 3;
         btn.setButtonText(t('ARM_CONFIRM_BTN', { action: actionLabel, seconds: countdown }));
@@ -275,25 +304,30 @@ export class SemantixSettingTab extends PluginSettingTab {
             countdown--;
             if (countdown <= 0) {
                 window.clearInterval(timer);
+                this.armTimers.delete(btnEl);
                 if (btnEl.dataset.armed === 'true') {
                     btnEl.dataset.armed = 'false';
                     btn.setButtonText(actionLabel);
-                    btn.buttonEl.removeClass('mod-cta');
-                    btn.buttonEl.addClass('mod-warning');
+                    btnEl.removeClass('mod-cta');
+                    btnEl.addClass('mod-warning');
                 }
             } else if (btnEl.dataset.armed === 'true') {
                 btn.setButtonText(t('ARM_CONFIRM_BTN', { action: actionLabel, seconds: countdown }));
             }
         }, 1000);
+        this.armTimers.set(btnEl, timer);
     }
 
     display(): void {
         const { containerEl } = this;
         const savedScrollTop = containerEl.scrollTop;
+        this.clearAllArmTimers();
         containerEl.empty();
         this.statusBannerSlotEl = null;
         this.vaultIndexSlotEl = null;
-        this.engineManageSlotEl = null;
+        this.engineStatusSetting = null;
+        this.engineProcessSlotEl = null;
+        this.lastEngineProcessSignature = '';
         this.backendStatusTextEl = null;
         this.debounceSettingEl = null;
         this.storageSetting = null;
@@ -306,7 +340,7 @@ export class SemantixSettingTab extends PluginSettingTab {
         this.vaultIndexSlotEl = overviewCard.createDiv({ cls: 'semantix-vault-index-slot' });
         this.renderVaultIndexStatus(this.vaultIndexSlotEl);
 
-        // 第 2 层：日常设置（默认展开，精简 4 项）
+        // 第 2 层：日常设置（默认展开）
         this.renderDailySettingsCard(containerEl);
 
         // 第 3 层：高级与维护（默认折叠 <details>）
@@ -347,8 +381,13 @@ export class SemantixSettingTab extends PluginSettingTab {
             titleTextEl.setText(`${t('STATUS_BANNER_INDEXING')} ${pct}% (${indexingState.current}/${indexingState.total})`);
             descEl.setText(t('STATUS_BANNER_INDEXING'));
         } else if (status === 'connected') {
-            dotEl.addClass('dot-ready');
-            titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_READY')}`);
+            if (health?.requires_rebuild) {
+                dotEl.addClass('dot-indexing');
+                titleTextEl.setText(`Semantix · ${t('STATUS_REBUILD_NEEDED')}`);
+            } else {
+                dotEl.addClass('dot-ready');
+                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_READY')}`);
+            }
             const notesCount = this.dbMetrics?.total_indexed_docs ?? t('STATUS_UNKNOWN');
             const sizeStr = this.dbMetrics?.db_size_bytes === undefined
                 ? t('STATUS_UNKNOWN') : this.formatBytes(this.dbMetrics.db_size_bytes);
@@ -370,7 +409,7 @@ export class SemantixSettingTab extends PluginSettingTab {
         if (health?.requires_rebuild) {
             infoEl.createDiv({
                 cls: 'semantix-rebuild-warning',
-                text: t('REBUILD_REQUIRED_WARNING', { reason: health.schema_error || 'vector dimension changed' })
+                text: `${t('REBUILD_REQUIRED_WARNING', { reason: health.schema_error || 'vector dimension changed' })} ${t('REBUILD_SCHEMA_WARNING')}`
             });
         }
 
@@ -422,23 +461,31 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .setButtonText(t('ARM_ACTION_REBUILD'))
                 .setDisabled(true));
         } else {
-            const timeDesc = relativeTime ? ` · 上次更新: ${relativeTime}` : "";
+            const timeDesc = relativeTime ? ` · ${t('INDEX_LAST_UPDATED', { time: relativeTime })}` : "";
             const pendingCount = this.plugin.syncManager.getPendingCount();
             if (pendingCount > 0) {
-                indexSetting.setDesc(`${docsCount ?? t('STATUS_UNKNOWN')} 篇笔记已索引 · ${t('INDEX_SYNC_PENDING', { count: pendingCount })}${timeDesc}`);
+                const countLabel = t('NOTES_INDEXED_COUNT', { count: docsCount ?? t('STATUS_UNKNOWN') });
+                indexSetting.setDesc(`${countLabel} · ${t('INDEX_SYNC_PENDING', { count: pendingCount })}${timeDesc}`);
             } else if (docsCount === undefined) {
                 indexSetting.setDesc(t('INDEX_UNVERIFIED'));
             } else if (this.plugin.reconciliationStatus !== 'checked') {
-                indexSetting.setDesc(`${docsCount} 篇笔记已索引 · ${t(this.plugin.reconciliationStatus === 'checking' ? 'INDEX_CHECKING' : 'INDEX_UNVERIFIED')}${timeDesc}`);
+                const countLabel = t('NOTES_INDEXED_COUNT', { count: docsCount });
+                indexSetting.setDesc(`${countLabel} · ${t(this.plugin.reconciliationStatus === 'checking' ? 'INDEX_CHECKING' : 'INDEX_UNVERIFIED')}${timeDesc}`);
             } else if (docsCount === 0) {
                 indexSetting.setDesc(t('INDEX_NOT_BUILT'));
             } else {
-                indexSetting.setDesc(`${t('INDEX_UP_TO_DATE')} (${docsCount} 篇笔记已索引${timeDesc})`);
+                const countLabel = t('NOTES_INDEXED_COUNT', { count: docsCount });
+                indexSetting.setDesc(`${t('INDEX_UP_TO_DATE')} (${countLabel}${timeDesc})`);
+            }
+            const requiresRebuild = Boolean(this.plugin.apiClient.lastHealthResponse?.requires_rebuild);
+            const rebuildLabel = requiresRebuild ? t('ARM_ACTION_RECREATE_REBUILD') : t('ARM_ACTION_REBUILD');
+            if (requiresRebuild) {
+                indexSetting.setDesc(t('REBUILD_SCHEMA_WARNING'));
             }
             indexSetting.addButton(btn => {
-                btn.setButtonText(`🔄 ${t('ARM_ACTION_REBUILD')}`).setWarning();
+                btn.setButtonText(rebuildLabel).setWarning();
                 btn.onClick(() => {
-                    this.armConfirm(btn, `🔄 ${t('ARM_ACTION_REBUILD')}`, () => {
+                    this.armConfirm(btn, rebuildLabel, () => {
                         btn.setButtonText(t('REBUILDING'));
                         btn.setDisabled(true);
                         new Notice(t('REBUILDING'));
@@ -448,7 +495,10 @@ export class SemantixSettingTab extends PluginSettingTab {
                         } catch {
                             // ignore
                         }
-                        void this.plugin.startFullIndexing({ skipConfirm: true });
+                        void this.plugin.startFullIndexing({
+                            skipConfirm: true,
+                            allowSchemaRecreate: requiresRebuild
+                        });
                     });
                 });
             });
@@ -456,7 +506,7 @@ export class SemantixSettingTab extends PluginSettingTab {
     }
 
     /**
-     * 第 2 层：日常设置（默认展开，仅 4 项核心高频配置）
+     * 第 2 层：日常设置（默认展开）
      */
     private renderDailySettingsCard(containerEl: HTMLElement): void {
         const card = containerEl.createDiv({ cls: 'semantix-settings-card' });
@@ -477,7 +527,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                     await this.plugin.onSearchSettingChanged('rankingMode');
                 }));
 
-        // 2. 写作实时自动联想
+        // 2. 写作实时自动联想 + 从属防抖延迟（紧邻其父开关）
         new Setting(card)
             .setName(t('UPDATE_WHILE_WRITING_NAME'))
             .setDesc(t('UPDATE_WHILE_WRITING_DESC'))
@@ -489,10 +539,23 @@ export class SemantixSettingTab extends PluginSettingTab {
                         this.plugin.radar?.onAutoTriggerDisabled();
                     }
                     await this.plugin.saveSettings();
-                    if (this.debounceSettingEl) {
-                        this.debounceSettingEl.toggleClass('is-disabled', !val);
-                    }
+                    this.debounceSettingEl?.toggleClass('is-disabled', !val);
                 }));
+
+        const debounceSetting = new Setting(card)
+            .setName(t('DEBOUNCE_DEPENDENT_NAME'))
+            .setDesc(t('DEBOUNCE_DEPENDENT_DESC'))
+            .addSlider(slider => slider
+                .setLimits(200, 2000, 50)
+                .setValue(this.plugin.settings.debounceDelay || 400)
+                .setDynamicTooltip()
+                .onChange(async (val) => {
+                    this.plugin.settings.debounceDelay = val;
+                    await this.plugin.saveSettings();
+                }));
+        this.debounceSettingEl = debounceSetting.settingEl;
+        this.debounceSettingEl.addClass('semantix-setting-dependent');
+        this.debounceSettingEl.toggleClass('is-disabled', !(this.plugin.settings.autoTrigger ?? true));
 
         // 3. 单流呈现数量
         new Setting(card)
@@ -512,16 +575,16 @@ export class SemantixSettingTab extends PluginSettingTab {
     }
 
     private renderExclusionRules(containerEl: HTMLElement): void {
-        const rules = (this.plugin.settings.exclusionRules || '')
+        const exclusionSlotEl = containerEl.createDiv({ cls: 'semantix-exclusion-slot' });
+
+        const countRules = () => (this.plugin.settings.exclusionRules || '')
             .split('\n')
             .map(s => s.trim())
-            .filter(Boolean);
-        const rulesCountText = t('RULES_COUNT', { count: rules.length });
-
-        const exclusionSlotEl = containerEl.createDiv({ cls: 'semantix-exclusion-slot' });
+            .filter(Boolean).length;
 
         const renderDrawer = () => {
             exclusionSlotEl.empty();
+            const rulesCountText = t('RULES_COUNT', { count: countRules() });
             new Setting(exclusionSlotEl)
                 .setName(t('EXCLUDED_PATHS_NAME'))
                 .setDesc(t('EXCLUDED_PATHS_DESC'))
@@ -567,25 +630,10 @@ export class SemantixSettingTab extends PluginSettingTab {
         const header = card.createDiv({ cls: 'semantix-settings-card-header' });
         header.createDiv({ cls: 'semantix-settings-card-title', text: t('SEC_ENGINE_GROUP') });
 
-        const branchSlotEl = card.createDiv({ cls: 'semantix-engine-branch-slot' });
-        this.engineManageSlotEl = branchSlotEl;
-
-        new Setting(card)
+        // 先放模式与模型档位选择，再放依赖该模式的分支配置（逻辑顺序自上而下）
+        const modeSetting = new Setting(card)
             .setName(t('BACKEND_MODE_NAME'))
-            .setDesc(t('BACKEND_MODE_DESC'))
-            .addDropdown(drop => drop
-                .addOption('local', t('BACKEND_MODE_LOCAL'))
-                .addOption('remote', t('BACKEND_MODE_REMOTE'))
-                .setValue(this.plugin.settings.backendMode)
-                .onChange(async (val) => {
-                    this.plugin.settings.backendMode = val as 'local' | 'remote';
-                    if (val === 'local') {
-                        this.plugin.settings.backendUrl = 'http://localhost:8000';
-                    }
-                    await this.plugin.saveSettings();
-                    this.refreshStatusDisplay();
-                    this.renderEngineBranch(branchSlotEl);
-                }));
+            .setDesc(t('BACKEND_MODE_DESC'));
 
         new Setting(card)
             .setName(t('MODEL_PROFILE_NAME'))
@@ -600,20 +648,82 @@ export class SemantixSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                 }));
 
+        const branchSlotEl = card.createDiv({ cls: 'semantix-engine-branch-slot' });
+
+        modeSetting.addDropdown(drop => drop
+            .addOption('local', t('BACKEND_MODE_LOCAL'))
+            .addOption('remote', t('BACKEND_MODE_REMOTE'))
+            .setValue(this.plugin.settings.backendMode)
+            .onChange(async (val) => {
+                this.plugin.settings.backendMode = val as 'local' | 'remote';
+                if (val === 'local') {
+                    this.plugin.settings.backendUrl = 'http://127.0.0.1:8000';
+                }
+                await this.plugin.saveSettings();
+                this.renderEngineBranch(branchSlotEl);
+                this.refreshStatusDisplay();
+            }));
+
         this.renderEngineBranch(branchSlotEl);
+    }
+
+    private renderEngineProcessControls(slotEl: HTMLElement): void {
+        slotEl.empty();
+        const isRunning = this.plugin.serviceManager.isRunning();
+        const lastStatus = this.plugin.serviceManager.getLastStatus();
+        this.lastEngineProcessSignature = `${isRunning}|${lastStatus}`;
+
+        const manageSetting = new Setting(slotEl)
+            .setName(t('ENGINE_MANAGE_NAME'))
+            .setDesc(lastStatus || (isRunning ? t('ENGINE_MANAGE_DESC_RUNNING') : t('ENGINE_MANAGE_DESC_STOPPED')));
+
+        if (isRunning) {
+            manageSetting.addButton(btn => btn
+                .setButtonText(t('BTN_STOP_ENGINE'))
+                .setWarning()
+                .onClick(async () => {
+                    this.plugin.serviceManager.setUserIntentStopped(true);
+                    this.plugin.serviceManager.stop();
+                    new Notice(t('NOTICE_ENGINE_STOPPED'));
+                    await this.plugin.checkConnection();
+                    this.refreshStatusDisplay();
+                }));
+        } else {
+            manageSetting.addButton(btn => btn
+                .setButtonText(t('BTN_START_ENGINE'))
+                .setCta()
+                .onClick(async () => {
+                    btn.setDisabled(true);
+                    new Notice(t('NOTICE_ENGINE_STARTED'));
+                    this.plugin.serviceManager.setUserIntentStopped(false);
+                    this.plugin.serviceManager.resetHealing();
+                    await this.plugin.serviceManager.start({ force: true });
+                    this.refreshStatusDisplay();
+                }));
+        }
+
+        manageSetting.addButton(btn => btn
+            .setButtonText(t('BTN_RESTART_PORT_CLEAN'))
+            .onClick(async () => {
+                btn.setDisabled(true);
+                this.plugin.serviceManager.resetHealing();
+                await this.plugin.serviceManager.forceKillAndStart();
+                this.refreshStatusDisplay();
+            }));
     }
 
     private renderEngineBranch(slotEl: HTMLElement): void {
         slotEl.empty();
-        const isLocal = this.plugin.settings.backendMode === 'local';
-        const isConnected = this.plugin.getConnectionStatus() === 'connected';
+        this.engineStatusSetting = null;
+        this.engineProcessSlotEl = null;
+        this.backendStatusTextEl = null;
+        this.lastEngineProcessSignature = '';
 
-        new Setting(slotEl)
+        const isLocal = this.plugin.settings.backendMode === 'local';
+
+        this.engineStatusSetting = new Setting(slotEl)
             .setName(t('ENGINE_STATUS_NAME'))
-            .setDesc(isLocal
-                ? `${isConnected ? t('ENGINE_LOCAL_CONNECTED') : t('STATUS_BANNER_DISCONNECTED')} · ${this.plugin.settings.backendUrl}`
-                : (isConnected ? t('ENGINE_REMOTE_CONNECTED') : t('STATUS_BANNER_DISCONNECTED'))
-            );
+            .setDesc(this.getEngineStatusDescription());
 
         if (isLocal) {
             if (Platform.isDesktop) {
@@ -627,59 +737,23 @@ export class SemantixSettingTab extends PluginSettingTab {
                             await this.plugin.saveSettings();
                         }));
 
-                const isRunning = this.plugin.serviceManager.isRunning();
-                const manageSetting = new Setting(slotEl)
-                    .setName(t('ENGINE_MANAGE_NAME'))
-                    .setDesc(this.plugin.serviceManager.getLastStatus() || (isRunning ? t('ENGINE_MANAGE_DESC_RUNNING') : t('ENGINE_MANAGE_DESC_STOPPED')));
-
-                if (isRunning) {
-                    manageSetting.addButton(btn => btn
-                        .setButtonText(t('BTN_STOP_ENGINE'))
-                        .setWarning()
-                        .onClick(async () => {
-                            this.plugin.serviceManager.setUserIntentStopped(true);
-                            this.plugin.serviceManager.stop();
-                            new Notice(t('NOTICE_ENGINE_STOPPED'));
-                            await this.plugin.checkConnection();
-                            this.refreshStatusDisplay();
-                        }));
-                } else {
-                    manageSetting.addButton(btn => btn
-                        .setButtonText(t('BTN_START_ENGINE'))
-                        .setCta()
-                        .onClick(async () => {
-                            btn.setDisabled(true);
-                            new Notice(t('NOTICE_ENGINE_STARTED'));
-                            this.plugin.serviceManager.setUserIntentStopped(false);
-                            this.plugin.serviceManager.resetHealing();
-                            await this.plugin.serviceManager.start({ force: true });
-                            this.refreshStatusDisplay();
-                        }));
-                }
-
-                manageSetting.addButton(btn => btn
-                    .setButtonText(t('BTN_RESTART_PORT_CLEAN'))
-                    .onClick(async () => {
-                        btn.setDisabled(true);
-                        this.plugin.serviceManager.resetHealing();
-                        await this.plugin.serviceManager.forceKillAndStart();
-                        this.refreshStatusDisplay();
-                    }));
+                this.engineProcessSlotEl = slotEl.createDiv({ cls: 'semantix-engine-process-slot' });
+                this.renderEngineProcessControls(this.engineProcessSlotEl);
 
                 new Setting(slotEl)
                     .setName(t('BACKEND_PATH_NAME'))
                     .setDesc(t('BACKEND_PATH_DESC'))
                     .addText(text => text
-                        .setPlaceholder('Enter local engine path')
+                        .setPlaceholder(t('BACKEND_PATH_PLACEHOLDER'))
                         .setValue(this.plugin.settings.backendPath)
                         .onChange(async (val) => {
                             this.plugin.settings.backendPath = val;
                             await this.plugin.saveSettings();
-                            if (this.debounceTimer) window.clearTimeout(this.debounceTimer);
+                            if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
                             this.debounceTimer = window.setTimeout(() => this.validateBackend(val), 800);
                         }));
 
-                this.backendStatusTextEl = slotEl.createDiv({ cls: 'semantix-path-indicator' });
+                this.backendStatusTextEl = slotEl.createDiv({ cls: 'semantix-path-indicator is-hidden' });
                 this.updateBackendStatusEl();
             }
         } else {
@@ -687,7 +761,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .setName(t('BACKEND_URL_NAME'))
                 .setDesc(t('BACKEND_URL_DESC'))
                 .addText(text => text
-                    .setPlaceholder('Enter engine URL')
+                    .setPlaceholder(t('BACKEND_URL_PLACEHOLDER'))
                     .setValue(this.plugin.settings.backendUrl)
                     .onChange(async (val) => {
                         this.plugin.settings.backendUrl = val;
@@ -698,7 +772,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .setName(t('API_TOKEN_NAME'))
                 .setDesc(t('API_TOKEN_DESC'))
                 .addText(text => {
-                    text.setPlaceholder('Optional');
+                    text.setPlaceholder(t('API_TOKEN_PLACEHOLDER'));
                     text.setValue(this.plugin.settings.apiToken);
                     text.inputEl.type = 'password';
                     text.onChange(async (val) => {
@@ -725,24 +799,6 @@ export class SemantixSettingTab extends PluginSettingTab {
                     this.plugin.settings.mmrLambda = val;
                     await this.plugin.onSearchSettingChanged('mmrLambda');
                 }));
-
-        const debounceSetting = new Setting(card)
-            .setName(t('DEBOUNCE_DEPENDENT_NAME'))
-            .setDesc(t('DEBOUNCE_DEPENDENT_DESC'))
-            .addSlider(slider => slider
-                .setLimits(200, 2000, 50)
-                .setValue(this.plugin.settings.debounceDelay || 400)
-                .setDynamicTooltip()
-                .onChange(async (val) => {
-                    this.plugin.settings.debounceDelay = val;
-                    await this.plugin.saveSettings();
-                }));
-
-        this.debounceSettingEl = debounceSetting.settingEl;
-        this.debounceSettingEl.addClass('semantix-setting-dependent');
-        if (!this.plugin.settings.autoTrigger) {
-            this.debounceSettingEl.addClass('is-disabled');
-        }
 
         new Setting(card)
             .setName(t('SYNC_INTERVAL_SEC_NAME'))
@@ -773,7 +829,8 @@ export class SemantixSettingTab extends PluginSettingTab {
         const size = this.dbMetrics?.db_size_bytes === undefined
             ? t('STATUS_UNKNOWN') : this.formatBytes(this.dbMetrics.db_size_bytes);
         const last = this.formatRelativeTime(this.dbMetrics?.last_maintenance_at);
-        return `占用存储: ${size}${last ? ` · 上次优化: ${last}` : ''}`;
+        const usage = t('STORAGE_USAGE_DESC', { size });
+        return last ? `${usage} · ${t('STORAGE_LAST_OPTIMIZED', { time: last })}` : usage;
     }
 
     private renderMaintenanceCard(containerEl: HTMLElement): void {
@@ -790,16 +847,32 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .onClick(async () => {
                     btn.setDisabled(true);
                     btn.setButtonText(t('MAINTENANCE_RUNNING'));
-                    const success = await this.plugin.apiClient.runMaintenance(this.plugin.settings.dbRetentionDays);
-                    if (success) {
-                        new Notice(t('MAINTENANCE_SUCCESS'));
-                        this.dbMetrics = await this.plugin.apiClient.getMetrics();
-                        this.display();
-                    } else {
-                        new Notice("❌ 维护失败");
+                    try {
+                        const result = await this.plugin.apiClient.runMaintenanceDetailed(
+                            this.plugin.settings.dbRetentionDays,
+                            { reclaimNow: true }
+                        );
+                        if (result && result.status === 'ok') {
+                            const freedBytes = Math.max(0, (result.bytes_before ?? 0) - (result.bytes_after ?? 0));
+                            let deltaText: string;
+                            if (freedBytes > 0) {
+                                deltaText = t('MAINTENANCE_FREED', { size: this.formatBytes(freedBytes) });
+                            } else if (typeof result.grace_seconds === 'number' && result.grace_seconds > 0) {
+                                deltaText = t('MAINTENANCE_ALREADY_OPTIMAL', { seconds: result.grace_seconds });
+                            } else {
+                                deltaText = t('MAINTENANCE_NO_EXPIRED', { days: this.plugin.settings.dbRetentionDays });
+                            }
+                            new Notice(t('MAINTENANCE_RESULT_DETAIL', { delta: deltaText }));
+                            this.dbMetrics = await this.plugin.apiClient.getMetrics();
+                            this.storageSetting?.setDesc(this.getStorageDescription());
+                            this.refreshStatusDisplay();
+                        } else {
+                            new Notice(t('MAINTENANCE_FAILED'));
+                        }
+                    } finally {
+                        btn.setDisabled(false);
+                        btn.setButtonText(t('BTN_OPTIMIZE_STORAGE'));
                     }
-                    btn.setDisabled(false);
-                    btn.setButtonText(t('BTN_OPTIMIZE_STORAGE'));
                 }));
 
         new Setting(card)
@@ -847,14 +920,18 @@ export class SemantixSettingTab extends PluginSettingTab {
                 this.armConfirm(btn, t('ARM_ACTION_CLEAR'), async () => {
                     btn.setDisabled(true);
                     btn.setButtonText(t('REBUILDING'));
-                    const success = await this.plugin.clearVaultIndex();
-                    if (success) {
-                        new Notice(t('CLEAR_SUCCESS'));
-                        await this.plugin.checkConnection({ silent: true });
-                        this.dbMetrics = await this.plugin.apiClient.getMetrics();
-                        this.refreshStatusDisplay();
-                    } else {
-                        new Notice(t('CLEAR_FAILED'));
+                    try {
+                        const success = await this.plugin.clearVaultIndex();
+                        if (success) {
+                            new Notice(t('CLEAR_SUCCESS'));
+                            await this.plugin.checkConnection({ silent: true });
+                            this.dbMetrics = await this.plugin.apiClient.getMetrics();
+                            this.storageSetting?.setDesc(this.getStorageDescription());
+                            this.refreshStatusDisplay();
+                        } else {
+                            new Notice(t('CLEAR_FAILED'));
+                        }
+                    } finally {
                         btn.setDisabled(false);
                         btn.setButtonText(t('ARM_ACTION_CLEAR'));
                     }

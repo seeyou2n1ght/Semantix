@@ -1,7 +1,10 @@
 import os
-from typing import List, Dict, Any, Optional
+import re
+from typing import List, Optional
 from services.retrieval_service import RetrievalCandidate
 from services.ranking.normalizer import ScoreNormalizer
+
+_ASCII_WORD_CHAR_RE = re.compile(r"[a-zA-Z0-9_]")
 
 
 class CandidateFeatures:
@@ -150,13 +153,19 @@ class FeatureBuilder:
             shared_tags = len(current_tags_set & cand_tags_set)
             is_cross_dir_tag = bool(not is_same_dir and shared_tags > 0)
 
-            # 潜在双链检测 (正文出现标题，但未用 [[]] 包裹且未直接建链)
+            # 潜在双链检测 (正文出现标题，但未用 [[]] 包裹且未直接建链；ASCII 标题强制词边界防子串误报)
             is_title_mentioned = False
             raw_title = c.title.strip() if c.title else cand_p_base
             if query_clean and len(raw_title) >= 3 and not is_linked:
                 title_lower = raw_title.lower()
-                if title_lower in query_clean and f"[[{title_lower}]]" not in query_clean:
-                    is_title_mentioned = True
+                if f"[[{title_lower}]]" not in query_clean:
+                    left = r"(?<![a-z0-9_])" if _ASCII_WORD_CHAR_RE.match(title_lower[0]) else ""
+                    right = r"(?![a-z0-9_])" if _ASCII_WORD_CHAR_RE.match(title_lower[-1]) else ""
+                    if left or right:
+                        if re.search(left + re.escape(title_lower) + right, query_clean):
+                            is_title_mentioned = True
+                    elif title_lower in query_clean:
+                        is_title_mentioned = True
 
             # 沉睡孤岛检测 (候选笔记出链为0，且未直接建链)
             is_island = bool(len(cand_links_exact) == 0 and not is_linked)

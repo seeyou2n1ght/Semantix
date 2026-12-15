@@ -113,6 +113,12 @@ class LanceDBStorage:
         self.dim = new_dim
         if COLLECTION_NAME in self.db.list_tables().tables:
             self.db.drop_table(COLLECTION_NAME)
+        with self._stopword_lock:
+            self._save_lexical_stats({})
+            self.vault_lexical_stats = {}
+        with self._fts_rebuild_lock:
+            self._fts_dirty = False
+            self._last_fts_rebuild_at = 0.0
         self.schema_incompatible_reason = None
         self._init_collection()
 
@@ -129,46 +135,46 @@ class LanceDBStorage:
             raise ValueError(f"Invalid {name}: contains disallowed characters")
         return value
 
-    def _load_lexical_stats(self) -> Dict[str, Dict[str, Any]]:
-        if os.path.exists(self.lexical_stats_file):
+    def _load_json_file(self, path: str, label: str) -> Any:
+        if os.path.exists(path):
             try:
-                with open(self.lexical_stats_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        return data
+                with open(path, "r", encoding="utf-8") as f:
+                    return json.load(f)
             except Exception as e:
-                logger.error("Failed to load vault lexical stats: %s", e)
-        return {}
+                logger.error("Failed to load %s: %s", label, e)
+        return None
 
-    def _save_lexical_stats(self, stats_by_vault: Dict[str, Dict[str, Any]]):
+    def _save_json_atomic(self, path: str, payload: Any, prefix: str, label: str, indent: Optional[int] = None) -> None:
         temporary_path = None
         try:
             os.makedirs(self.db_path, exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.db_path,
-                                             prefix="lexical-stats-", suffix=".tmp", delete=False) as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.db_path, prefix=prefix, suffix=".tmp", delete=False
+            ) as f:
                 temporary_path = f.name
-                json.dump(stats_by_vault, f, ensure_ascii=False)
+                json.dump(payload, f, ensure_ascii=False, indent=indent)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(temporary_path, self.lexical_stats_file)
+            os.replace(temporary_path, path)
         except Exception as e:
-            logger.error("Failed to save vault lexical stats: %s", e)
+            logger.error("Failed to save %s: %s", label, e)
             raise
         finally:
             if temporary_path is not None and os.path.exists(temporary_path):
                 os.unlink(temporary_path)
+
+    def _load_lexical_stats(self) -> Dict[str, Dict[str, Any]]:
+        data = self._load_json_file(self.lexical_stats_file, "vault lexical stats")
+        return data if isinstance(data, dict) else {}
+
+    def _save_lexical_stats(self, stats_by_vault: Dict[str, Dict[str, Any]]):
+        self._save_json_atomic(self.lexical_stats_file, stats_by_vault, "lexical-stats-", "vault lexical stats")
 
     def get_vault_idf(self, vault_id: str) -> Dict[str, float]:
         with self._stopword_lock:
             entry = self.vault_lexical_stats.get(vault_id, {})
             idf = entry.get("idf", {})
             return dict(idf) if isinstance(idf, dict) else {}
-
-    def get_vault_domain_terms(self, vault_id: str) -> List[str]:
-        with self._stopword_lock:
-            entry = self.vault_lexical_stats.get(vault_id, {})
-            terms = entry.get("domain_terms", [])
-            return list(terms) if isinstance(terms, list) else []
 
     def set_vault_lexical_stats(self, vault_id: str, idf: Dict[str, float], domain_terms: List[str], total_docs: int):
         with self._stopword_lock:
@@ -184,36 +190,16 @@ class LanceDBStorage:
             self.vault_lexical_stats = updated
 
     def _load_custom_stopwords(self) -> Dict[str, Set[str]]:
-        if os.path.exists(self.stopword_file):
-            try:
-                with open(self.stopword_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        return {vid: set(words) for vid, words in data.items()}
-                    elif isinstance(data, list):
-                        return {"__default__": set(data)}
-            except Exception as e:
-                logger.error("Failed to load custom stopwords: %s", e)
+        data = self._load_json_file(self.stopword_file, "custom stopwords")
+        if isinstance(data, dict):
+            return {vid: set(words) for vid, words in data.items()}
+        if isinstance(data, list):
+            return {"__default__": set(data)}
         return {}
 
     def _save_custom_stopwords(self, words_by_vault: Dict[str, Set[str]]):
-        temporary_path = None
-        try:
-            os.makedirs(self.db_path, exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.db_path,
-                                             prefix="stopwords-", suffix=".tmp", delete=False) as f:
-                temporary_path = f.name
-                dump_data = {vid: sorted(words) for vid, words in words_by_vault.items()}
-                json.dump(dump_data, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temporary_path, self.stopword_file)
-        except Exception as e:
-            logger.error("Failed to save custom stopwords: %s", e)
-            raise
-        finally:
-            if temporary_path is not None and os.path.exists(temporary_path):
-                os.unlink(temporary_path)
+        dump_data = {vid: sorted(words) for vid, words in words_by_vault.items()}
+        self._save_json_atomic(self.stopword_file, dump_data, "stopwords-", "custom stopwords", indent=2)
 
     def get_vault_stopwords(self, vault_id: str) -> Set[str]:
         with self._stopword_lock:
@@ -311,12 +297,36 @@ class LanceDBStorage:
          .when_not_matched_by_source_delete(" OR ".join(scopes))
          .execute(data))
 
+    def get_all_vault_ids(self) -> List[str]:
+        if self.table is None or self.table.count_rows() == 0:
+            return []
+        import pyarrow.compute as pc
+
+        arrow_tbl = self.table.search().select(["vault_id"]).limit(None).to_arrow()
+        if arrow_tbl.num_rows == 0:
+            return []
+        return [vid for vid in pc.unique(arrow_tbl.column("vault_id")).to_pylist() if vid]
+
+    def ensure_query_indices(self) -> None:
+        """Drop stale legacy text_idx FTS index when fts_tokens_idx exists."""
+        if self.table is None or self.table.count_rows() == 0:
+            return
+        try:
+            indices = self.table.list_indices() if hasattr(self.table, "list_indices") else []
+            names = {getattr(idx, "name", "") for idx in indices}
+            if "fts_tokens_idx" in names and "text_idx" in names and hasattr(self.table, "drop_index"):
+                self.table.drop_index("text_idx")
+                logger.info("Dropped stale legacy FTS index 'text_idx'.")
+        except Exception as e:
+            logger.warning("Optional query index maintenance skipped: %s", e)
+
     def rebuild_fts_index(self):
         try:
             if self.table is not None:
                 field_name = "fts_tokens" if "fts_tokens" in {f.name for f in self.table.schema} else "text"
                 self.table.create_fts_index(field_name, replace=True)
                 logger.info("FTS index on '%s' rebuilt successfully.", field_name)
+                self.ensure_query_indices()
         except Exception as e:
             logger.error("Failed to rebuild FTS index: %s", e)
             raise
@@ -349,19 +359,150 @@ class LanceDBStorage:
             with self._fts_rebuild_lock:
                 self._fts_rebuild_in_progress = False
 
-    def optimize_database(self, retention_days: int = 7):
-        from datetime import timedelta
+    def optimize_database(self, retention_days: int = 7, grace_seconds: Optional[int] = None) -> Dict[str, Any]:
+        from datetime import datetime, timedelta, timezone
         try:
             if self.table is None:
-                return
+                return {"bytes_before": 0, "bytes_after": 0, "versions_removed": 0, "compacted": False, "grace_seconds": grace_seconds}
             if retention_days < 1:
                 raise ValueError("Database optimization requires at least one day of history retention")
-            logger.info("Starting database optimization (retention: %d days)...", retention_days)
-            self.table.optimize(
-                cleanup_older_than=timedelta(days=retention_days),
-                delete_unverified=False
+            if grace_seconds is not None and grace_seconds < 60:
+                raise ValueError("Manual storage reclaim requires at least a 60-second active-reader grace window")
+            bytes_before = self.get_storage_metrics()
+            logger.info(
+                "Starting database optimization (retention: %d days, grace_seconds: %s)...",
+                retention_days,
+                grace_seconds,
             )
-            logger.info("Database optimization completed.")
+            retention_delta = (
+                timedelta(seconds=grace_seconds)
+                if grace_seconds is not None
+                else timedelta(days=retention_days)
+            )
+
+            ds = None
+            if hasattr(self.table, "to_lance"):
+                try:
+                    candidate_ds = self.table.to_lance()
+                    if isinstance(getattr(candidate_ds, "version", None), int) and hasattr(candidate_ds, "cleanup_old_versions"):
+                        ds = candidate_ds
+                except Exception:
+                    ds = None
+
+            if ds is None:
+                # Fallback for test mocks or custom table wrappers.
+                self.table.optimize(
+                    cleanup_older_than=retention_delta,
+                    delete_unverified=False,
+                )
+                bytes_after = self.get_storage_metrics()
+                logger.info("Database optimization completed.")
+                return {
+                    "bytes_before": bytes_before,
+                    "bytes_after": bytes_after,
+                    "versions_removed": 0,
+                    "compacted": True,
+                    "grace_seconds": grace_seconds,
+                }
+
+            def _prune_expired(current_ds):
+                stats_obj = current_ds.cleanup_old_versions(
+                    older_than=retention_delta,
+                    delete_unverified=False,
+                )
+                removed = int(getattr(stats_obj, "old_versions", 0) or 0)
+                if hasattr(self.table, "checkout_latest"):
+                    self.table.checkout_latest()
+                    current_ds = self.table.to_lance()
+                return current_ds, removed
+
+            # 1. Prune expired versions first without fabricating a duplicate FTS index.
+            ds, versions_removed = _prune_expired(ds)
+
+            # 2. Inspect real fragment & index state to avoid pointless disk bloat.
+            fragments = ds.get_fragments() if hasattr(ds, "get_fragments") else []
+            num_fragments = len(fragments)
+            total_deletions = sum(int(getattr(f, "num_deletions", 0) or 0) for f in fragments)
+            total_rows = int(ds.count_rows()) if hasattr(ds, "count_rows") else 0
+            severe_tombstones = total_deletions >= max(200, int(total_rows * 0.2)) if total_rows > 0 else False
+            needs_compact = num_fragments >= 16 or severe_tombstones
+
+            needs_index_opt = False
+            try:
+                indices = self.table.list_indices() if hasattr(self.table, "list_indices") else []
+                for idx in indices:
+                    idx_name = getattr(idx, "name", "")
+                    if not idx_name or not hasattr(self.table, "index_stats"):
+                        continue
+                    stats = self.table.index_stats(idx_name)
+                    if stats is None:
+                        continue
+                    unindexed = int(getattr(stats, "num_unindexed_rows", 0) or 0)
+                    num_idx = int(getattr(stats, "num_indices", 1) or 1)
+                    if unindexed > 0 or num_idx > 1:
+                        needs_index_opt = True
+                        break
+            except Exception as idx_err:
+                logger.warning("Could not inspect index stats during optimization: %s", idx_err)
+
+            # Avoid compacting brand-new fragments whose superseded copies cannot be freed
+            # during the retention/grace window (which would temporarily double disk usage).
+            has_expired_history = versions_removed > 0
+            if not has_expired_history and hasattr(self.table, "list_versions"):
+                try:
+                    versions = self.table.list_versions()
+                    if versions:
+                        oldest_ts = versions[0].get("timestamp")
+                        if isinstance(oldest_ts, datetime):
+                            now = datetime.now(oldest_ts.tzinfo) if oldest_ts.tzinfo else datetime.now(timezone.utc).replace(tzinfo=None)
+                            has_expired_history = (now - oldest_ts) >= retention_delta
+                except Exception:
+                    pass
+
+            compacted = False
+            if needs_compact and (has_expired_history or num_fragments >= 64 or severe_tombstones):
+                if hasattr(ds, "optimize") and hasattr(ds.optimize, "compact_files"):
+                    ds.optimize.compact_files()
+                    compacted = True
+                    if hasattr(self.table, "checkout_latest"):
+                        self.table.checkout_latest()
+                        ds = self.table.to_lance()
+                    if grace_seconds is not None:
+                        ds, post_removed = _prune_expired(ds)
+                        versions_removed += post_removed
+
+            if needs_index_opt:
+                if hasattr(ds, "optimize") and hasattr(ds.optimize, "optimize_indices"):
+                    ds.optimize.optimize_indices()
+                    if hasattr(self.table, "checkout_latest"):
+                        self.table.checkout_latest()
+                        ds = self.table.to_lance()
+                    if grace_seconds is not None:
+                        ds, post_removed = _prune_expired(ds)
+                        versions_removed += post_removed
+                else:
+                    self.table.optimize(
+                        cleanup_older_than=retention_delta,
+                        delete_unverified=False,
+                    )
+
+            bytes_after = self.get_storage_metrics()
+            logger.info(
+                "Database optimization completed (before=%dB, after=%dB, versions_removed=%d, compacted=%s, index_opt=%s, grace_seconds=%s).",
+                bytes_before,
+                bytes_after,
+                versions_removed,
+                compacted,
+                needs_index_opt,
+                grace_seconds,
+            )
+            return {
+                "bytes_before": bytes_before,
+                "bytes_after": bytes_after,
+                "versions_removed": versions_removed,
+                "compacted": compacted,
+                "grace_seconds": grace_seconds,
+            }
         except Exception as e:
             logger.error("Failed to optimize database: %s", e)
             raise

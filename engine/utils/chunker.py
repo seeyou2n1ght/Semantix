@@ -7,9 +7,11 @@ def _is_table_block(block: str) -> bool:
     return bool(lines) and all(line.startswith("|") for line in lines)
 
 
+_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
 def _is_code_block(block: str) -> bool:
-    stripped = block.strip()
-    return stripped.startswith("```")
+    return bool(_FENCE_RE.match(block.strip()))
 
 
 def split_into_chunks(
@@ -32,7 +34,8 @@ def split_into_chunks(
     header_stack: List[Tuple[int, str]] = []
 
     buffer: List[str] = []
-    in_code_block = False
+    fence_char: str = ""
+    fence_len: int = 0
 
     def flush_raw_block():
         if not buffer:
@@ -49,19 +52,25 @@ def split_into_chunks(
     for line in lines:
         stripped = line.strip()
 
-        # 代码块边界检测
-        if stripped.startswith("```"):
-            if in_code_block:
-                buffer.append(line)
-                in_code_block = False
-                flush_raw_block()
+        # 代码块边界检测（支持 ``` 与 ~~~ 及 >=3 字符嵌套围栏）
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if fence_char:
+                if marker[0] == fence_char and len(marker) >= fence_len and stripped == marker:
+                    buffer.append(line)
+                    fence_char = ""
+                    fence_len = 0
+                    flush_raw_block()
+                    continue
             else:
                 flush_raw_block()
                 buffer.append(line)
-                in_code_block = True
-            continue
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
 
-        if in_code_block:
+        if fence_char:
             buffer.append(line)
             continue
 
@@ -97,7 +106,7 @@ def split_into_chunks(
             and merged_blocks[-1][1] == header_str
             and not _is_code_block(merged_blocks[-1][0])
             and not _is_table_block(merged_blocks[-1][0])
-            and len(merged_blocks[-1][0]) < min_child_length
+            and (len(merged_blocks[-1][0]) < min_child_length or len(block_text) < min_child_length)
             and len(merged_blocks[-1][0]) + 2 + len(block_text) <= target_merge_max
         ):
             prev_text, prev_header = merged_blocks[-1]

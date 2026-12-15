@@ -24,7 +24,7 @@ class RerankerService:
     def __init__(self, model_name: Optional[str] = None):
         preferred = device_manager.get_preferred_device()
         self.profile = resolve_model_profile(preferred)
-        self.model_name = model_name or get_reranker_model()
+        self.model_name = model_name or get_reranker_model(preferred)
         self.model_revision = reranker_load_options(self.model_name).get("revision")
         self._model: Optional[CrossEncoder] = None
         self.active_device: Optional[str] = None
@@ -109,44 +109,71 @@ class RerankerService:
         """批量预测相关性原始 logits。带运行时 OOM 与计算异常自动降级回退。"""
         if not texts:
             return []
+        return self.predict_pair_scores([[query, text] for text in texts])
+
+    def predict_pair_scores(self, pairs: List[List[str]]) -> Optional[List[float]]:
+        """批量预测任意 (query, passage) 对的相关性原始 logits。带运行时 OOM 与计算异常自动降级回退。"""
+        if not pairs:
+            return []
         if not self.is_ready:
             if not self._loading and self._model is None and self._load_error is None:
                 self.start_loading()
             return None
 
-        pairs = [[query, text] for text in texts]
-        try:
-            # CrossEncoder defaults to Sigmoid for a single label. The ranking
-            # normalizer owns that conversion, so both inference paths need logits.
-            raw_scores = self._model.predict(pairs, activation_fn=torch.nn.Identity())
-            return [float(s) for s in raw_scores]
-        except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
-            if self.active_device and self.active_device != "cpu":
-                logger.warning(
-                    "Error during reranker inference on %s (%s). Purging cache and falling back to CPU (fp32).",
-                    self.active_device,
-                    e,
-                )
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+        with self._lock:
+            if self._model is None or self._loading:
+                return None
+            # Small batch size (8) lets CrossEncoder length-bucket and avoid padding short passages to max_length
+            batch_size = 8
+            try:
+                # CrossEncoder defaults to Sigmoid for a single label. The ranking
+                # normalizer owns that conversion, so both inference paths need logits.
                 try:
-                    if hasattr(self._model, "model"):
-                        self._model.model = self._model.model.to("cpu")
-                        if hasattr(self._model.model, "float"):
-                            self._model.model = self._model.model.float()
-                    self.active_device = "cpu"
-                    self.precision = "fp32"
-                    device_manager.mark_fallback("reranker", f"Runtime inference failure: {e}")
+                    raw_scores = self._model.predict(
+                        pairs,
+                        activation_fn=torch.nn.Identity(),
+                        batch_size=batch_size,
+                        show_progress_bar=False,
+                    )
+                except TypeError:
+                    # Compatible with minimal test doubles implementing predict(pairs, activation_fn=...)
                     raw_scores = self._model.predict(pairs, activation_fn=torch.nn.Identity())
-                    return [float(s) for s in raw_scores]
-                except Exception as cpu_error:
-                    e = cpu_error
-            self._load_error = e
-            self._model = None
-            self.active_device = None
-            self.precision = "fp32"
-            logger.error("Reranker inference unavailable: %s", e)
-            return None
+                return [float(s) for s in raw_scores]
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+                if self.active_device and self.active_device != "cpu":
+                    logger.warning(
+                        "Error during reranker inference on %s (%s). Purging cache and falling back to CPU (fp32).",
+                        self.active_device,
+                        e,
+                    )
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    try:
+                        if hasattr(self._model, "model"):
+                            self._model.model = self._model.model.to("cpu")
+                            if hasattr(self._model.model, "float"):
+                                self._model.model = self._model.model.float()
+                        self.active_device = "cpu"
+                        self.precision = "fp32"
+                        device_manager.mark_fallback("reranker", f"Runtime inference failure: {e}")
+                        try:
+                            raw_scores = self._model.predict(
+                                pairs,
+                                activation_fn=torch.nn.Identity(),
+                                batch_size=8,
+                                show_progress_bar=False,
+                            )
+                        except TypeError:
+                            raw_scores = self._model.predict(pairs, activation_fn=torch.nn.Identity())
+                        return [float(s) for s in raw_scores]
+                    except Exception as cpu_error:
+                        e = cpu_error
+                self._load_error = e
+                self._model = None
+                self.active_device = None
+                self.precision = "fp32"
+                logger.error("Reranker inference unavailable: %s", e)
+                return None
 
 
 # 默认单例

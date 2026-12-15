@@ -1,4 +1,4 @@
-import { ItemView, WorkspaceLeaf, TFile, MarkdownView, Notice, HoverParent, HoverPopover, Keymap } from 'obsidian';
+import { ItemView, WorkspaceLeaf, TFile, MarkdownView, Notice, HoverParent, HoverPopover, Keymap, Platform, setIcon } from 'obsidian';
 import SemantixPlugin, { IndexingState } from '../main';
 import { RadarCardItem } from '../api/types';
 import { t } from '../i18n/helpers';
@@ -18,11 +18,13 @@ export class RadarView extends ItemView implements HoverParent {
     private searchClearBtnEl!: HTMLButtonElement;
     private chipsContainerEl!: HTMLElement;
     private scanBarEl!: HTMLElement;
+    private stateBannerEl!: HTMLElement;
     private searchErrorEl!: HTMLElement;
     private searchInfoEl!: HTMLElement;
     private contextSourceEl!: HTMLElement;
     private isSearching = false;
     private isScanningNote = false;
+    private lastQueryMode: 'focus' | 'search' = 'focus';
     private renderedItems = new WeakMap<HTMLElement, string>();
     private progressContainerEl!: HTMLElement;
     private progressTextEl!: HTMLElement;
@@ -73,7 +75,6 @@ export class RadarView extends ItemView implements HoverParent {
             text: t('TESTING'),
             cls: "semantix-status-text"
         });
-        this.contextSourceEl = statusGroup.createSpan({ cls: 'semantix-context-source is-hidden' });
 
         // Note Mode 扫描按钮
         this.scanNoteBtnEl = topBar.createEl("button", {
@@ -85,6 +86,9 @@ export class RadarView extends ItemView implements HoverParent {
             if (this.isScanningNote) this.plugin.radar.cancelSearch();
             else void this.plugin.radar.triggerNoteScan();
         });
+
+        // 独立上下文来源副标题行（避免窄侧栏挤压状态文本成单字截断）
+        this.contextSourceEl = wrapper.createDiv({ cls: 'semantix-context-source is-hidden' });
 
         // --- 常驻语义搜索框 (主动检索 / 清空即回写作伴随) ---
         const searchRow = wrapper.createDiv({ cls: "semantix-search-row" });
@@ -135,6 +139,7 @@ export class RadarView extends ItemView implements HoverParent {
 
         // 实时检索微光扫描条
         this.scanBarEl = wrapper.createDiv({ cls: "semantix-scan-bar" });
+        this.stateBannerEl = wrapper.createDiv({ cls: "semantix-state-banner is-hidden", attr: { role: "status" } });
         this.searchErrorEl = wrapper.createDiv({ cls: "semantix-search-error is-hidden", attr: { role: "alert" } });
         this.searchInfoEl = wrapper.createDiv({ cls: "semantix-search-info is-hidden", attr: { role: "status" } });
 
@@ -156,6 +161,9 @@ export class RadarView extends ItemView implements HoverParent {
 
         // --- 主双流 / 统一搜索卡片区 ---
         const contentArea = wrapper.createDiv({ cls: "semantix-content-area" });
+        contentArea.addEventListener("scroll", () => {
+            this.popoverPreview.hide();
+        }, { passive: true });
 
         // 1. Related / Search Results 区域
         const relatedSection = contentArea.createDiv({ cls: "semantix-section" });
@@ -224,7 +232,6 @@ export class RadarView extends ItemView implements HoverParent {
                 text: term,
                 attr: {
                     type: "button",
-                    title: t('CHIP_FOCUS_TOOLTIP', { term }),
                     "aria-label": t('CHIP_FOCUS_TOOLTIP', { term })
                 }
             });
@@ -236,7 +243,6 @@ export class RadarView extends ItemView implements HoverParent {
                 text: "×",
                 attr: {
                     type: "button",
-                    title: t('CHIP_EXCLUDE_TOOLTIP', { term }),
                     "aria-label": t('CHIP_EXCLUDE_TOOLTIP', { term })
                 }
             });
@@ -297,7 +303,8 @@ export class RadarView extends ItemView implements HoverParent {
                 this.renderedItems.delete(container);
                 container.empty();
                 const emptyText = container === this.relatedContainerEl
-                    ? t('STREAM_RELATED_EMPTY') : t('STREAM_DISCOVER_EMPTY');
+                    ? (this.lastQueryMode === 'search' ? t('SEARCH_RESULTS_EMPTY') : t('STREAM_RELATED_EMPTY'))
+                    : t('STREAM_DISCOVER_EMPTY');
                 container.createEl("p", { text: emptyText, cls: "semantix-empty-text" });
                 if (container === this.discoverContainerEl) {
                     this.discoverSectionEl?.addClass('is-hidden');
@@ -319,6 +326,7 @@ export class RadarView extends ItemView implements HoverParent {
         queryTerms: string[] = []
     ) {
         if (!partial) this.clearLoading();
+        this.lastQueryMode = queryMode;
         this.searchErrorEl?.addClass("is-hidden");
         this.relatedContainerEl?.removeClass("is-stale");
         this.discoverContainerEl?.removeClass("is-stale");
@@ -363,7 +371,17 @@ export class RadarView extends ItemView implements HoverParent {
         this.discoverContainerEl.addClass('is-stale');
     }
 
+    public markStaleForFileSwitch() {
+        this.lastQueryMode = 'focus';
+        this.renderQueryChips([]);
+        this.searchErrorEl?.addClass('is-hidden');
+        this.searchInfoEl?.addClass('is-hidden');
+        this.relatedContainerEl?.addClass('is-stale');
+        this.discoverContainerEl?.addClass('is-stale');
+    }
+
     public resetForContext() {
+        this.lastQueryMode = 'focus';
         if (this.relatedContainerEl) this.renderedItems.delete(this.relatedContainerEl);
         if (this.discoverContainerEl) this.renderedItems.delete(this.discoverContainerEl);
         this.renderQueryChips([]);
@@ -414,7 +432,18 @@ export class RadarView extends ItemView implements HoverParent {
 
     private renderCardList(container: HTMLElement, items: RadarCardItem[], emptyText: string) {
         if (!container) return;
-        const signature = JSON.stringify([items, emptyText]);
+        // Key DOM stability on rendered fields only; ignore floating-point score jitter so focus stays intact.
+        const signature = JSON.stringify([
+            items.map(item => [
+                item.path,
+                item.title,
+                item.snippet,
+                item.source_text ?? '',
+                item.labels ?? [],
+                item.matched_terms ?? [],
+            ]),
+            emptyText,
+        ]);
         if (this.renderedItems.get(container) === signature) return;
         this.renderedItems.set(container, signature);
         container.empty();
@@ -430,10 +459,10 @@ export class RadarView extends ItemView implements HoverParent {
             card.setAttribute("tabindex", "0");
             card.setAttribute("role", "button");
 
-            // 顶行：左侧笔记名称，右侧快捷操作
+            // 顶行：笔记标题 + 悬浮浮现的快捷操作
+            // 不在卡片容器上设 aria-label，避免触发 Obsidian 全局黑色 Tooltip 遮挡 PopoverPreview
             const headerRow = card.createDiv({ cls: "semantix-card-header-row" });
             const titleText = item.title ? item.title.replace(/\.md$/i, '') : item.path.split('/').pop()?.replace(/\.md$/i, '') || '';
-            card.setAttribute("aria-label", `${titleText} (${item.path}). ${t('CARD_CLICK_OPEN')}`);
             headerRow.createSpan({
                 cls: "semantix-card-title",
                 text: titleText
@@ -441,32 +470,42 @@ export class RadarView extends ItemView implements HoverParent {
 
             const rightGroup = headerRow.createDiv({ cls: "semantix-card-header-right" });
 
-            // 悬浮淡现的“引用”按钮
             const insertBtn = rightGroup.createEl("button", {
                 cls: "semantix-card-action-btn mod-insert",
-                text: "🔗",
+                text: typeof setIcon === 'function' ? '' : '🔗',
                 attr: {
+                    type: "button",
                     "aria-label": t('CARD_INSERT_LINK')
                 }
             });
+            if (typeof setIcon === 'function') setIcon(insertBtn, 'link-2');
             insertBtn.addEventListener("click", (e: MouseEvent) => {
                 e.stopPropagation();
                 this.handleInsertLink(item);
             });
 
-            // 一键忽略此笔记（加入排除规则并立即移除）
             const ignoreBtn = rightGroup.createEl("button", {
                 cls: "semantix-card-action-btn mod-ignore",
-                text: "✕",
+                text: typeof setIcon === 'function' ? '' : '✕',
                 attr: {
-                    "title": t('CARD_IGNORE_NOTE'),
+                    type: "button",
                     "aria-label": t('CARD_IGNORE_NOTE')
                 }
             });
+            if (typeof setIcon === 'function') setIcon(ignoreBtn, 'x');
             ignoreBtn.addEventListener("click", (e: MouseEvent) => {
                 e.stopPropagation();
                 void this.plugin.addExclusionRule(item.path);
             });
+
+            // 目录副标题（仅子目录笔记显示）
+            const slashIdx = item.path.lastIndexOf('/');
+            if (slashIdx > 0) {
+                card.createDiv({
+                    cls: "semantix-card-folder",
+                    text: item.path.slice(0, slashIdx)
+                });
+            }
 
             // 内容行 (摘要行，高亮关键词)
             this.renderHighlightedSnippet(card, item.snippet, item.matched_terms || []);
@@ -483,41 +522,40 @@ export class RadarView extends ItemView implements HoverParent {
                 }
             }
 
-            // 悬浮 Popover 预览
+            // 悬浮 Popover 预览（对 Mod+Hover 去重，避免 mousemove 重复触发）
+            let modHoverTriggered = false;
+            const triggerObsidianHover = (e: MouseEvent) => {
+                modHoverTriggered = true;
+                this.popoverPreview.hide();
+                this.app.workspace.trigger('hover-link', {
+                    event: e,
+                    source: 'semantix',
+                    hoverParent: this,
+                    targetEl: card,
+                    linktext: item.path,
+                    sourcePath: this.plugin.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
+                });
+            };
             card.addEventListener("mouseenter", (e: MouseEvent) => {
+                modHoverTriggered = false;
                 if (Keymap.isModifier(e, 'Mod')) {
-                    this.popoverPreview.hide();
-                    this.app.workspace.trigger('hover-link', {
-                        event: e,
-                        source: 'semantix',
-                        hoverParent: this,
-                        targetEl: card,
-                        linktext: item.path,
-                        sourcePath: this.plugin.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
-                    });
+                    triggerObsidianHover(e);
                     return;
                 }
-                this.popoverPreview.scheduleShow(card, item, this.plugin.app, 200);
+                this.popoverPreview.scheduleShow(card, item, this.plugin.app, 200, this);
             });
             card.addEventListener("mousemove", (e: MouseEvent) => {
-                if (Keymap.isModifier(e, 'Mod')) {
-                    this.popoverPreview.hide();
-                    this.app.workspace.trigger('hover-link', {
-                        event: e,
-                        source: 'semantix',
-                        hoverParent: this,
-                        targetEl: card,
-                        linktext: item.path,
-                        sourcePath: this.plugin.app.workspace.getActiveViewOfType(MarkdownView)?.file?.path,
-                    });
+                if (!modHoverTriggered && Keymap.isModifier(e, 'Mod')) {
+                    triggerObsidianHover(e);
                 }
             });
             card.addEventListener("mouseleave", () => {
+                modHoverTriggered = false;
                 this.popoverPreview.cancelShow();
                 this.popoverPreview.scheduleHide();
             });
             card.addEventListener("focus", () => {
-                this.popoverPreview.scheduleShow(card, item, this.plugin.app, 150);
+                this.popoverPreview.scheduleShow(card, item, this.plugin.app, 150, this);
             });
             card.addEventListener("blur", () => {
                 this.popoverPreview.cancelShow();
@@ -555,7 +593,7 @@ export class RadarView extends ItemView implements HoverParent {
     private translateLabel(code: string): string {
         if (code.startsWith('CONCEPT_BRIDGE:')) {
             const target = code.slice('CONCEPT_BRIDGE:'.length).trim();
-            return `🌉 [[${target}]]`;
+            return `[[${target}]]`;
         }
         switch (code) {
             case 'MISSING_LINK': return t('LABEL_MISSING_LINK');
@@ -631,9 +669,28 @@ export class RadarView extends ItemView implements HoverParent {
         }
     }
 
+    private findTargetMarkdownView(): MarkdownView | null {
+        const workspace = this.plugin.app.workspace;
+        const active = workspace.getActiveViewOfType(MarkdownView);
+        if (active?.editor) return active;
+        const activeFile = workspace.getActiveFile?.();
+        const leaves = workspace.getLeavesOfType('markdown') || [];
+        if (activeFile) {
+            const matched = leaves.find(
+                l => l.view instanceof MarkdownView && l.view.file?.path === activeFile.path
+            );
+            if (matched?.view instanceof MarkdownView) return matched.view;
+        }
+        const firstMd = leaves.find(l => l.view instanceof MarkdownView && l.view.editor);
+        return firstMd?.view instanceof MarkdownView ? firstMd.view : null;
+    }
+
     private handleInsertLink(item: RadarCardItem) {
-        const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
-        if (!view) return;
+        const view = this.findTargetMarkdownView();
+        if (!view) {
+            new Notice(t('CARD_INSERT_LINK_NO_EDITOR'), 2500);
+            return;
+        }
         const editor = view.editor;
         const cursor = editor.getCursor();
         let link = `[[${item.title}]]`;
@@ -695,16 +752,83 @@ export class RadarView extends ItemView implements HoverParent {
     }
 
     public updateStatus(status: 'connected' | 'disconnected' | 'syncing' | 'disabled') {
-        if (this.isSearching && status === 'connected') return;
-        if (!this.indicatorEl || !this.statusTextEl) return;
-        this.indicatorEl.className = 'semantix-status-indicator';
-        this.indicatorEl.classList.add(`status-${status}`);
+        const requiresRebuild = status === 'connected'
+            && Boolean(this.plugin.apiClient?.lastHealthResponse?.requires_rebuild);
 
-        let text = t('STATUS_DISABLED');
-        if (status === 'connected') text = t('STATUS_CONNECTED');
-        else if (status === 'disconnected') text = t('STATUS_DISCONNECTED');
-        else if (status === 'syncing') text = t('STATUS_SYNCING');
-        this.statusTextEl.setText(text);
+        if (this.indicatorEl && this.statusTextEl) {
+            if (!(this.isSearching && status === 'connected' && !requiresRebuild)) {
+                this.indicatorEl.className = 'semantix-status-indicator';
+                if (requiresRebuild) {
+                    this.indicatorEl.classList.add('status-warning');
+                    this.statusTextEl.setText(t('STATUS_REBUILD_NEEDED'));
+                } else {
+                    this.indicatorEl.classList.add(`status-${status}`);
+                    let text = t('STATUS_DISABLED');
+                    if (status === 'connected') text = t('STATUS_CONNECTED');
+                    else if (status === 'disconnected') text = t('STATUS_DISCONNECTED');
+                    else if (status === 'syncing') text = t('STATUS_SYNCING');
+                    this.statusTextEl.setText(text);
+                }
+            }
+        }
+        this.refreshStateBanner(status, requiresRebuild);
+    }
+
+    public refreshStateBanner(
+        status: 'connected' | 'disconnected' | 'syncing' | 'disabled' = this.plugin.getConnectionStatus(),
+        requiresRebuild: boolean = status === 'connected' && Boolean(this.plugin.apiClient?.lastHealthResponse?.requires_rebuild)
+    ) {
+        if (!this.stateBannerEl) return;
+        const indexingActive = Boolean(this.plugin.getIndexingState?.().active);
+
+        if (requiresRebuild && !indexingActive) {
+            this.stateBannerEl.empty();
+            this.stateBannerEl.removeClass('is-hidden', 'is-info');
+            this.stateBannerEl.addClass('is-warning');
+            this.stateBannerEl.createSpan({ cls: 'semantix-state-banner-text', text: t('SIDEBAR_REBUILD_BANNER') });
+            const actions = this.stateBannerEl.createDiv({ cls: 'semantix-state-banner-actions' });
+            const settingsBtn = actions.createEl('button', { cls: 'mod-cta', text: t('SIDEBAR_BTN_OPEN_SETTINGS') });
+            settingsBtn.addEventListener('click', () => this.plugin.openSettingsTab?.());
+            return;
+        }
+
+        if (status === 'disconnected') {
+            this.stateBannerEl.empty();
+            this.stateBannerEl.removeClass('is-hidden', 'is-warning');
+            this.stateBannerEl.addClass('is-info');
+            this.stateBannerEl.createSpan({ cls: 'semantix-state-banner-text', text: t('SIDEBAR_DISCONNECTED_HINT') });
+            const actions = this.stateBannerEl.createDiv({ cls: 'semantix-state-banner-actions' });
+            const canStartLocal = Platform?.isDesktop
+                && this.plugin.settings?.backendMode === 'local'
+                && Boolean(this.plugin.settings?.backendPath?.trim());
+            if (canStartLocal) {
+                const startBtn = actions.createEl('button', { cls: 'mod-cta', text: t('SIDEBAR_BTN_START_ENGINE') });
+                startBtn.addEventListener('click', () => {
+                    this.plugin.serviceManager.setUserIntentStopped(false);
+                    this.plugin.serviceManager.resetHealing();
+                    void this.plugin.serviceManager.start({ force: true });
+                });
+            }
+            const settingsBtn = actions.createEl('button', { text: t('SIDEBAR_BTN_OPEN_SETTINGS') });
+            settingsBtn.addEventListener('click', () => this.plugin.openSettingsTab?.());
+            return;
+        }
+
+        const indexedCount = this.plugin.getIndexedDocCount?.();
+        if (status === 'connected' && !indexingActive && indexedCount === 0) {
+            this.stateBannerEl.empty();
+            this.stateBannerEl.removeClass('is-hidden', 'is-warning');
+            this.stateBannerEl.addClass('is-info');
+            this.stateBannerEl.createSpan({ cls: 'semantix-state-banner-text', text: t('SIDEBAR_EMPTY_INDEX_HINT') });
+            const actions = this.stateBannerEl.createDiv({ cls: 'semantix-state-banner-actions' });
+            const buildBtn = actions.createEl('button', { cls: 'mod-cta', text: t('SIDEBAR_BTN_BUILD_INDEX') });
+            buildBtn.addEventListener('click', () => {
+                void this.plugin.startFullIndexing({ skipConfirm: true });
+            });
+            return;
+        }
+
+        this.stateBannerEl.addClass('is-hidden');
     }
 
     public updateIndexingProgress(state: IndexingState) {
@@ -730,9 +854,5 @@ export class RadarView extends ItemView implements HoverParent {
                 this.updateStatus(this.plugin.getConnectionStatus());
             }
         }
-    }
-
-    public updateIndexStatus(_totalNotes: number, _lastUpdated?: string) {
-        // 保留接口兼容性
     }
 }

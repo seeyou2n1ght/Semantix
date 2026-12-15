@@ -1,6 +1,7 @@
 import logging
 import os
 import time
+from collections import Counter
 from typing import List, Dict, Any, Optional, Tuple
 from services.embedding_service import embedding_service
 from services.reranker_service import reranker_service
@@ -8,7 +9,6 @@ from services.retrieval_service import RetrievalService, RetrievalCandidate
 from services.ranking.features import FeatureBuilder, CandidateFeatures
 from services.ranking.related import RelatedRanker
 from services.ranking.discover import DiscoverRanker
-from services.ranking.mmr import select_by_mmr
 from config import ranking_config
 
 logger = logging.getLogger("semantix")
@@ -125,17 +125,20 @@ class RadarPipeline:
         self,
         rerank_query: str,
         pool: List[RetrievalCandidate],
+        dual_passage_limit: Optional[int] = None,
     ) -> Tuple[Optional[List[float]], List[RetrievalCandidate]]:
         """
-        对候选池执行 CrossEncoder 精排；对存在独立强词面块的少数文档执行按需双块精排并取高分块。
+        对候选池执行 CrossEncoder 精排；对核心候选池内存在独立强词面块的文档执行按需双块精排并取高分块。
         """
         pairs_meta: List[Tuple[int, bool]] = []  # (pool_idx, is_alt)
         texts: List[str] = []
+        max_dual_idx = len(pool) if dual_passage_limit is None else dual_passage_limit
         for idx, c in enumerate(pool):
             pairs_meta.append((idx, False))
             texts.append(f"[{c.full_path or c.title}]\n{c.snippet}")
             if (
-                c.alt_lexical_passage is not None
+                idx < max_dual_idx
+                and c.alt_lexical_passage is not None
                 and c.alt_lexical_passage.lexical_score > 0
                 and c.alt_lexical_passage.snippet != c.snippet
             ):
@@ -180,6 +183,8 @@ class RadarPipeline:
         enable_adaptive_filtering: bool = True,
         custom_stopwords: Optional[List[str]] = None,
         query_mode: str = "focus",
+        precomputed_query_vector: Optional[List[float]] = None,
+        vectors_out: Optional[Dict[str, List[float]]] = None,
     ) -> Dict[str, Any]:
         warnings: List[str] = []
         started = time.perf_counter()
@@ -194,7 +199,11 @@ class RadarPipeline:
             else self._build_structured_query(query_text, title=title, heading=heading)
         )
 
-        query_vector = embedding_service.encode_query(structured_query_text)
+        query_vector = (
+            precomputed_query_vector
+            if precomputed_query_vector is not None
+            else embedding_service.encode_query(structured_query_text)
+        )
         embedded = time.perf_counter()
 
         # 2. 双路召回与聚合
@@ -232,6 +241,11 @@ class RadarPipeline:
                 if ranking_mode == "high_quality"
                 else ranking_config.RERANK_LIMIT_BALANCED
             )
+            dual_passage_limit = (
+                ranking_config.RERANK_DUAL_PASSAGE_LIMIT_HIGH_QUALITY
+                if ranking_mode == "high_quality"
+                else ranking_config.RERANK_DUAL_PASSAGE_LIMIT_BALANCED
+            )
             pool_for_rerank = self._select_rerank_shortlist(
                 candidates=candidates,
                 rerank_limit=rerank_limit,
@@ -243,7 +257,9 @@ class RadarPipeline:
                 structured_query_text, ranking_config.RERANK_QUERY_MAX_CHARS
             )
             try:
-                rerank_scores, winning_pool = self._run_rerank_with_dual_passage(rerank_query, pool_for_rerank)
+                rerank_scores, winning_pool = self._run_rerank_with_dual_passage(
+                    rerank_query, pool_for_rerank, dual_passage_limit=dual_passage_limit
+                )
                 if rerank_scores is not None:
                     candidates = winning_pool
             except Exception as e:
@@ -310,6 +326,11 @@ class RadarPipeline:
                 "matched_terms": f.candidate.matched_terms,
             }
 
+        if vectors_out is not None:
+            for f in discover_selected:
+                if f.candidate.vector:
+                    vectors_out[f.candidate.path] = f.candidate.vector
+
         return {
             "related": [to_card_dict(f, "related") for f in related_selected],
             "discover": [to_card_dict(f, "discover") for f in discover_selected],
@@ -334,22 +355,20 @@ class RadarPipeline:
         custom_stopwords: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
-        单次批量全篇扫描：后端分段聚合多段命中共识度，并对 Discover 合并池执行全局 MMR。
+        单次批量全篇扫描：
+        1. 单次批量向量化所有分段；
+        2. 分段轻量召回并按路径聚合多段共识度与最佳匹配段落；
+        3. 跨全篇去重候选池执行单次统一 CrossEncoder 精排与全局 MMR。
         """
+        started = time.perf_counter()
         bounded_parts = [p.strip() for p in parts if p and p.strip()][:20]
         if not bounded_parts:
             return {"related": [], "discover": [], "query_terms": [], "query_mode": "focus", "warnings": []}
 
-        all_warnings: List[str] = []
-        related_by_path: Dict[str, Dict[str, Any]] = {}
-        discover_by_path: Dict[str, Dict[str, Any]] = {}
-        discover_vectors: Dict[str, List[float]] = {}
-        collected_terms: List[str] = []
-
-        for part in bounded_parts:
-            res = self.execute(
+        if len(bounded_parts) == 1:
+            return self.execute(
                 vault_id=vault_id,
-                query_text=part,
+                query_text=bounded_parts[0],
                 current_path=current_path,
                 title=title,
                 current_tags=current_tags,
@@ -362,81 +381,206 @@ class RadarPipeline:
                 custom_stopwords=custom_stopwords,
                 query_mode="focus",
             )
-            for w in res.get("warnings", []):
+
+        all_warnings: List[str] = []
+        term_counts: Counter = Counter()
+        term_first_seen: Dict[str, int] = {}
+
+        # 1. 单次批量向量化所有分段
+        structured_parts = [
+            self._build_structured_query(part, title=title) for part in bounded_parts
+        ]
+        if hasattr(embedding_service, "encode_queries"):
+            part_vectors: List[Optional[List[float]]] = list(embedding_service.encode_queries(structured_parts))
+        else:
+            part_vectors = [embedding_service.encode_query(sp) for sp in structured_parts]
+        embedded = time.perf_counter()
+
+        # 2. 分段轻量召回并按路径聚合多段共识度与最佳对应分段
+        per_part_limit = ranking_config.NOTE_SCAN_PART_RECALL_LIMIT
+        merged_by_path: Dict[str, Dict[str, Any]] = {}
+        for part, structured_part, part_vec in zip(bounded_parts, structured_parts, part_vectors):
+            if part_vec is None:
+                continue
+            part_warnings: List[str] = []
+            meta_out: Dict[str, Any] = {}
+            part_candidates = self.retrieval_svc.retrieve_candidates(
+                vault_id=vault_id,
+                query_vector=part_vec,
+                query_text=part,
+                enable_adaptive_filtering=True,
+                custom_stopwords=custom_stopwords,
+                exclude_paths=exclude_paths,
+                candidate_limit=per_part_limit,
+                warnings=part_warnings,
+                title=title,
+                heading=None,
+                meta_out=meta_out,
+            )
+            for w in part_warnings:
                 if w not in all_warnings:
                     all_warnings.append(w)
-            for t in res.get("query_terms", []):
-                if t not in collected_terms:
-                    collected_terms.append(t)
+            for term in meta_out.get("query_terms", []):
+                term_counts[term] += 1
+                term_first_seen.setdefault(term, len(term_first_seen))
 
-            for card in res.get("related", []):
-                path = card["path"]
-                entry = related_by_path.get(path)
+            for cand in part_candidates:
+                entry = merged_by_path.get(cand.path)
                 if entry is None:
-                    related_by_path[path] = {"card": dict(card), "hits": 1, "max_score": card["score"]}
+                    merged_by_path[cand.path] = {
+                        "candidate": cand,
+                        "hits": 1,
+                        "best_query": structured_part,
+                        "best_rrf": cand.rrf_score,
+                        "best_sem": cand.semantic_score,
+                        "matched_terms": list(cand.matched_terms),
+                    }
                 else:
                     entry["hits"] += 1
-                    if card["score"] > entry["max_score"]:
-                        entry["max_score"] = card["score"]
-                        entry["card"] = dict(card)
+                    for mt in cand.matched_terms:
+                        if mt not in entry["matched_terms"] and len(entry["matched_terms"]) < 6:
+                            entry["matched_terms"].append(mt)
+                    is_better = (
+                        cand.rrf_score > entry["best_rrf"] + 1e-6
+                        or (abs(cand.rrf_score - entry["best_rrf"]) <= 1e-6 and cand.semantic_score > entry["best_sem"])
+                    )
+                    if is_better:
+                        entry["candidate"] = cand
+                        entry["best_query"] = structured_part
+                        entry["best_rrf"] = cand.rrf_score
+                        entry["best_sem"] = cand.semantic_score
+        recalled = time.perf_counter()
 
-            for card in res.get("discover", []):
-                path = card["path"]
-                entry = discover_by_path.get(path)
-                if entry is None:
-                    discover_by_path[path] = {"card": dict(card), "hits": 1, "max_score": card["score"]}
-                else:
-                    entry["hits"] += 1
-                    if card["score"] > entry["max_score"]:
-                        entry["max_score"] = card["score"]
-                        entry["card"] = dict(card)
+        display_query_terms = [
+            term for term, _ in sorted(
+                term_counts.items(),
+                key=lambda kv: (-kv[1], term_first_seen[kv[0]]),
+            )
+        ][:5]
 
-        # 多段命中共识度加权（跨段多次命中的核心笔记优于单段偶发高分）
-        def _consensus_score(entry: Dict[str, Any]) -> float:
-            bonus = min(0.12, 0.04 * (entry["hits"] - 1))
-            return min(1.0, round(entry["max_score"] + bonus, 4))
+        if not merged_by_path:
+            return {
+                "related": [],
+                "discover": [],
+                "query_terms": display_query_terms,
+                "query_mode": "focus",
+                "warnings": all_warnings,
+            }
 
-        related_items = []
-        for entry in related_by_path.values():
-            card = entry["card"]
-            card["score"] = _consensus_score(entry)
-            related_items.append(card)
-        related_items.sort(key=lambda c: c["score"], reverse=True)
-        final_related = related_items[:top_k_related]
+        # 按共识加权 RRF 排序，形成全篇统一去重候选池
+        merged_entries = list(merged_by_path.values())
+        for entry in merged_entries:
+            cand = entry["candidate"]
+            cand.matched_terms = entry["matched_terms"]
+            consensus_rrf_bonus = min(0.015, 0.004 * (entry["hits"] - 1))
+            entry["consensus_rrf"] = cand.rrf_score + consensus_rrf_bonus
+        merged_entries.sort(key=lambda e: (e["consensus_rrf"], e["best_sem"]), reverse=True)
+        candidates = [entry["candidate"] for entry in merged_entries]
+        hits_by_path = {entry["candidate"].path: entry["hits"] for entry in merged_entries}
+        best_query_by_path = {entry["candidate"].path: entry["best_query"] for entry in merged_entries}
 
-        all_related_paths = set(related_by_path.keys())
-        discover_pool = []
-        for path, entry in discover_by_path.items():
-            if path in all_related_paths:
-                continue
-            card = entry["card"]
-            card["score"] = _consensus_score(entry)
-            discover_pool.append(card)
-        discover_pool.sort(key=lambda c: c["score"], reverse=True)
-
-        # 对全篇 Discover 合并池执行全局 MMR（按 snippet 向量保证跨段主题真正打散）
-        if len(discover_pool) > top_k_discover:
+        # 3. 单次统一去重 CrossEncoder 精排（每个唯一候选与其最佳匹配分段配对）
+        rerank_scores: Optional[List[float]] = None
+        if ranking_mode != "fast":
+            rerank_limit = (
+                ranking_config.RERANK_LIMIT_HIGH_QUALITY
+                if ranking_mode == "high_quality"
+                else ranking_config.RERANK_LIMIT_BALANCED
+            )
+            pool_for_rerank = self._select_rerank_shortlist(
+                candidates=candidates,
+                rerank_limit=rerank_limit,
+                query_mode="focus",
+                current_path=current_path,
+                current_links=current_links,
+            )
+            pairs = [
+                [
+                    self._truncate_head_tail(best_query_by_path[c.path], ranking_config.RERANK_QUERY_MAX_CHARS),
+                    f"[{c.full_path or c.title}]\n{c.snippet}",
+                ]
+                for c in pool_for_rerank
+            ]
             try:
-                vecs = embedding_service.encode([c["snippet"] or c["title"] for c in discover_pool])
-                for c, vec in zip(discover_pool, vecs):
-                    discover_vectors[c["path"]] = vec
-                final_discover = select_by_mmr(
-                    candidates=discover_pool,
-                    get_vector=lambda c: discover_vectors.get(c["path"], []),
-                    get_score=lambda c: c["score"],
-                    top_k=top_k_discover,
-                    lambda_param=mmr_lambda,
-                )
+                if hasattr(reranker_service, "predict_pair_scores"):
+                    rerank_scores = reranker_service.predict_pair_scores(pairs)
+                else:
+                    fallback_query = self._truncate_head_tail(
+                        structured_parts[0], ranking_config.RERANK_QUERY_MAX_CHARS
+                    )
+                    rerank_scores = reranker_service.predict_scores(
+                        fallback_query, [p[1] for p in pairs]
+                    )
+                if rerank_scores is not None:
+                    if len(rerank_scores) != len(pool_for_rerank):
+                        raise ValueError("Reranker score count does not match note-scan candidate count")
+                    candidates = pool_for_rerank
             except Exception as e:
-                logger.warning("Global MMR for note scan fell back to score sort: %s", e)
-                final_discover = discover_pool[:top_k_discover]
-        else:
-            final_discover = discover_pool[:top_k_discover]
+                logger.error("Note-scan reranking failed (%s), fallback to base semantic.", e)
+                rerank_scores = None
+            if rerank_scores is None and "reranker_unavailable" not in all_warnings:
+                all_warnings.append("reranker_unavailable")
+        reranked = time.perf_counter()
+
+        is_reranked = rerank_scores is not None
+        combined_query_preview = " ".join(bounded_parts[:4])[:800]
+
+        # 4. 统一特征构建 + 共识度加权 + 严格互斥双流 + 全局 MMR
+        features = FeatureBuilder.build_features(
+            candidates=candidates,
+            current_path=current_path,
+            current_tags=current_tags,
+            current_links=current_links,
+            rerank_scores=rerank_scores,
+            query_text=combined_query_preview,
+        )
+
+        eligible_related = RelatedRanker.rank(
+            features=features,
+            top_k=len(features),
+            is_reranked=is_reranked,
+        )
+        for f in eligible_related:
+            hits = hits_by_path.get(f.candidate.path, 1)
+            if hits > 1:
+                f.relevance_score = min(1.0, f.relevance_score + min(0.10, 0.03 * (hits - 1)))
+        eligible_related.sort(key=lambda f: f.relevance_score, reverse=True)
+        related_selected = eligible_related[:top_k_related]
+
+        discover_selected = DiscoverRanker.rank(
+            all_features=features,
+            related_selected=related_selected,
+            current_path=current_path,
+            top_k=top_k_discover,
+            mmr_lambda=mmr_lambda,
+            is_reranked=is_reranked,
+        )
+
+        logger.info(
+            "Note scan stages parts=%d mode=%s merged=%d ranked=%d embed_ms=%.2f recall_ms=%.2f rerank_ms=%.2f rank_ms=%.2f warnings=%s",
+            len(bounded_parts), ranking_mode, len(merged_by_path), len(features),
+            (embedded - started) * 1000, (recalled - embedded) * 1000,
+            (reranked - recalled) * 1000, (time.perf_counter() - reranked) * 1000, all_warnings,
+        )
+
+        def to_card_dict(f: CandidateFeatures, channel: str) -> Dict[str, Any]:
+            score = f.relevance_score if channel == "related" else f.discover_score
+            return {
+                "id": f.candidate.path,
+                "path": f.candidate.path,
+                "title": f.candidate.title,
+                "snippet": f.candidate.snippet,
+                "source_text": f.candidate.source_text,
+                "score": round(float(score), 4),
+                "labels": f.labels,
+                "matched_chunk_index": f.candidate.matched_chunk_index,
+                "matched_terms": f.candidate.matched_terms,
+            }
 
         return {
-            "related": final_related,
-            "discover": final_discover,
-            "query_terms": collected_terms[:5],
+            "related": [to_card_dict(f, "related") for f in related_selected],
+            "discover": [to_card_dict(f, "discover") for f in discover_selected],
+            "query_terms": display_query_terms,
             "query_mode": "focus",
             "warnings": all_warnings,
         }

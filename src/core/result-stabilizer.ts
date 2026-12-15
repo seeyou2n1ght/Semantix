@@ -10,9 +10,6 @@ export class ResultStabilizer {
         this.discoverCards = [];
     }
 
-    public getRelatedCards(): RadarCardItem[] { return this.relatedCards; }
-    public getDiscoverCards(): RadarCardItem[] { return this.discoverCards; }
-
     public stabilize(
         incomingRelated: RadarCardItem[],
         incomingDiscover: RadarCardItem[],

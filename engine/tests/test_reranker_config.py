@@ -12,8 +12,13 @@ reranking = importlib.import_module("services.reranker_service")
 
 def test_explicit_model_selection(monkeypatch):
     monkeypatch.delenv("SEMANTIX_RERANKER_MODEL", raising=False)
+    monkeypatch.delenv("SEMANTIX_MODEL_PROFILE", raising=False)
+    monkeypatch.setattr(reranking.device_manager, "get_preferred_device", lambda: "cuda")
     assert RerankerService().model_name == DEFAULT_RERANKER_MODEL
+    monkeypatch.setattr(reranking.device_manager, "get_preferred_device", lambda: "cpu")
+    assert RerankerService().model_name == LEGACY_RERANKER_MODEL
     monkeypatch.setenv("SEMANTIX_RERANKER_MODEL", LEGACY_RERANKER_MODEL)
+    monkeypatch.setattr(reranking.device_manager, "get_preferred_device", lambda: "cuda")
     assert RerankerService().model_name == LEGACY_RERANKER_MODEL
     monkeypatch.setenv("SEMANTIX_RERANKER_MODEL", "unknown/model")
     with pytest.raises(ValueError, match="SEMANTIX_RERANKER_MODEL"):

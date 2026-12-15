@@ -25,6 +25,7 @@ export class RadarEngine {
     private activeSearchTimer: number | null = null;
     private activeSearchQuery: string = '';
     private sessionExcludedTerms: string[] = [];
+    private lastResponseHadDegradedReranker: boolean = false;
     public debouncedSearch: Debouncer<[], void>;
 
     constructor(plugin: SemantixPlugin) {
@@ -76,7 +77,7 @@ export class RadarEngine {
         const onCursorActivity = () => this.onCursorActivity();
         return ViewPlugin.fromClass(class {
             update(update: ViewUpdate) {
-                if (update.selectionSet) {
+                if (update.selectionSet && !update.docChanged) {
                     onCursorActivity();
                 }
             }
@@ -109,17 +110,23 @@ export class RadarEngine {
         this.currentSearchId++;
         this.activeSearch = null;
         this.lastRenderedScope = undefined;
+        this.lastResponseHadDegradedReranker = false;
         this.refreshScopeAfterSettingsChange = undefined;
         this.sessionExcludedTerms = [];
         this.clearLoading();
         this.queryGate.reset();
         this.contextEngine.reset();
         this.stabilizer.resetAll();
-        this.forEachView(view => view.resetForContext());
 
         if (!file || file.extension !== 'md') {
+            this.forEachView(view => view.resetForContext());
             return;
         }
+
+        this.forEachView(view => {
+            if (typeof view.markStaleForFileSwitch === 'function') view.markStaleForFileSwitch();
+            else view.resetForContext();
+        });
 
         // 切换笔记时让渡微任务与渲染帧，确保 Obsidian 核心完成编辑器挂载与焦点初始化
         window.setTimeout(() => {
@@ -146,6 +153,10 @@ export class RadarEngine {
     public onEditorChange(_editor: Editor, view: MarkdownView): void {
         if (this.isInActiveSearch()) return;
         if (view !== this.getCurrentMarkdownView()) return;
+        if (this.cursorActivityTimer !== null) {
+            window.clearTimeout(this.cursorActivityTimer);
+            this.cursorActivityTimer = null;
+        }
         this.invalidateActiveSearch();
         if (this.plugin.settings.autoTrigger === false) {
             this.cancelDebounceTimers();
@@ -252,6 +263,7 @@ export class RadarEngine {
             }
 
             this.lastRenderedScope = 'search';
+            this.lastResponseHadDegradedReranker = Boolean(response.warnings?.includes('reranker_unavailable'));
             this.renderResults(
                 response.related || [],
                 [],
@@ -398,16 +410,41 @@ export class RadarEngine {
     }
 
     public cancelSearch(): void {
+        // Detach any slow in-flight promise (e.g., note-scan) so subsequent queries are never head-of-line blocked.
+        this.requestInFlight = null;
         this.invalidateActiveSearch();
         this.forEachView(view => view.showScanCancelled());
     }
 
-    private async requestLatest(request: RadarSearchRequest, searchId: number): Promise<RadarSearchResponse | null> {
+    public maybeAutoHydrateOnReady(rerankerJustBecameReady = false): void {
+        if (this.plugin.getConnectionStatus() !== 'connected') return;
+        if (this.plugin.apiClient.lastHealthResponse?.requires_rebuild) return;
+        if (this.activeSearch) return;
+        if (this.isInActiveSearch()) {
+            if (rerankerJustBecameReady && this.lastResponseHadDegradedReranker) {
+                void this.triggerActiveSearch(this.activeSearchQuery);
+            }
+            return;
+        }
+        const shouldRefreshDegraded = rerankerJustBecameReady && this.lastResponseHadDegradedReranker;
+        if (this.lastRenderedScope && !shouldRefreshDegraded) return;
+        const view = this.getCurrentMarkdownView();
+        if (!view || !view.file || view.file.extension !== 'md') return;
+        if (shouldRefreshDegraded) {
+            this.queryGate.reset();
+        }
+        void this.handleFocusTrigger(true);
+    }
+
+    private async enqueueRequest(
+        send: () => Promise<RadarSearchResponse | null>,
+        searchId: number
+    ): Promise<RadarSearchResponse | null> {
         if (this.requestInFlight) {
             try { await this.requestInFlight; } catch { /* The owning search reports failure. */ }
         }
         if (searchId !== this.currentSearchId) return null;
-        const pending = this.plugin.apiClient.radarSearch(request);
+        const pending = send();
         this.requestInFlight = pending;
         try {
             return await pending;
@@ -416,18 +453,12 @@ export class RadarEngine {
         }
     }
 
-    private async requestLatestNoteScan(request: NoteScanRequest, searchId: number): Promise<RadarSearchResponse | null> {
-        if (this.requestInFlight) {
-            try { await this.requestInFlight; } catch { /* The owning search reports failure. */ }
-        }
-        if (searchId !== this.currentSearchId) return null;
-        const pending = this.plugin.apiClient.noteScan(request);
-        this.requestInFlight = pending;
-        try {
-            return await pending;
-        } finally {
-            if (this.requestInFlight === pending) this.requestInFlight = null;
-        }
+    private requestLatest(request: RadarSearchRequest, searchId: number): Promise<RadarSearchResponse | null> {
+        return this.enqueueRequest(() => this.plugin.apiClient.radarSearch(request), searchId);
+    }
+
+    private requestLatestNoteScan(request: NoteScanRequest, searchId: number): Promise<RadarSearchResponse | null> {
+        return this.enqueueRequest(() => this.plugin.apiClient.noteScan(request), searchId);
     }
 
     /**
@@ -562,6 +593,7 @@ export class RadarEngine {
 
             if (response) {
                 this.lastRenderedScope = snapshot.context.scope;
+                this.lastResponseHadDegradedReranker = Boolean(response.warnings?.includes('reranker_unavailable'));
                 const stabilized = this.stabilizer.stabilize(
                     response.related || [],
                     response.discover || [],
@@ -611,39 +643,38 @@ export class RadarEngine {
         });
     }
 
-    private showActiveSearchError(query: string) {
+    private showRetryableError(retryAction: () => Promise<void>, errorLabel: string, onRetryFail: () => void) {
         this.forEachView(view => {
             view.showSearchError(() => {
                 void (async () => {
                     try {
                         await this.plugin.checkConnection({ silent: true });
-                        await this.triggerActiveSearch(query);
+                        await retryAction();
                     } catch (error) {
-                        console.error('Semantix: Active search retry failed.', error);
-                        this.showActiveSearchError(query);
+                        console.error(`Semantix: ${errorLabel}.`, error);
+                        onRetryFail();
                     }
                 })();
             });
         });
     }
 
+    private showActiveSearchError(query: string) {
+        this.showRetryableError(
+            () => this.triggerActiveSearch(query),
+            'Active search retry failed',
+            () => this.showActiveSearchError(query)
+        );
+    }
+
     private showSearchError(snapshot: ContextSnapshot) {
         const activeView = this.getCurrentMarkdownView();
         if (activeView?.file?.path !== snapshot.context.path) return;
-        this.forEachView(view => {
-            view.showSearchError(() => {
-                void (async () => {
-                    try {
-                        await this.plugin.checkConnection({ silent: true });
-                        if (snapshot.context.scope === 'note') await this.triggerNoteScan();
-                        else await this.triggerFocusScan();
-                    } catch (error) {
-                        console.error('Semantix: Search retry failed.', error);
-                        this.showSearchError(snapshot);
-                    }
-                })();
-            });
-        });
+        this.showRetryableError(
+            () => (snapshot.context.scope === 'note' ? this.triggerNoteScan() : this.triggerFocusScan()),
+            'Search retry failed',
+            () => this.showSearchError(snapshot)
+        );
     }
 
     private renderResults(

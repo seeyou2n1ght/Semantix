@@ -241,6 +241,8 @@ The maintenance button sent a selected retention period but the engine always op
 
 Manual maintenance uses the requested retention, or the current retention when the body is omitted; scheduled maintenance uses the same policy. The minimum is one day, the default remains seven days, and saved zero-day settings migrate to one day. Leave `delete_unverified=False`, retaining LanceDB's age protection for files from incomplete writes. The nonzero window allows ordinary readers on recent snapshots to finish while older history remains eligible for pruning; it is not a guarantee for arbitrarily long reads or independent processes. Do not use disk-size reduction as the correctness criterion. Heading-only text is split into bounded overlapping chunks instead of being truncated; body-bearing notes retain their existing chunking path.
 
+**2026-12-16 Amendment (Manual immediate reclaim & anti-bloat maintenance):** Scheduled background maintenance continues to honor `retention_days >= 1` (default 7 days). Explicit user-triggered "Optimize storage" (`POST /maintenance/run` with `reclaim_now=True`) may instead prune snapshots older than a bounded **60-second** active-reader grace window (`grace_seconds >= 60`, strictly refusing `< 60` and keeping `delete_unverified=False`) so users can immediately reclaim space after rebuilds or bulk deletions without waiting days. Maintenance inspects real fragment and FTS index state before compacting or optimizing indices, preventing LanceDB 0.29.2 `table.optimize()` from fabricating duplicate FTS index copies or doubling disk usage inside the active retention window.
+
 ## ADR-0013: Reconcile indexed paths without clearing valid documents first
 
 **Status:** Accepted for local implementation
@@ -261,7 +263,7 @@ Local mtime/size signatures detect ordinary filesystem changes; they do not prov
 
 ## ADR-0014: Dual-M3 model profiles, continuous IDF, adaptive dual-stream and active search
 
-**Status:** Accepted on feature branch (`feat/retrieval-ux-refactor`)
+**Status:** Accepted (`v0.14.0`)
 **Date:** 2026-12-16
 
 ### Context and alternatives
