@@ -24,6 +24,7 @@ from models import (
     MaintenanceRequest,
     RadarSearchRequest,
     RadarSearchResponse,
+    NoteScanRequest,
     RadarCardItem,
 )
 from services.embedding_service import embedding_service
@@ -124,8 +125,8 @@ def verify_token(x_semantix_token: str | None = Header(default=None)):
 
 
 ENGINE_VERSION = "0.13.0"
-API_VERSION = "1"
-INDEX_VERSION = "1"
+API_VERSION = "2"
+INDEX_VERSION = "2"
 
 def maintenance_worker() -> None:
     """ÕÉÄÕÅ░Õ«ÜµùÂþ╗┤µèñõ╗╗Õèí´╝Üµ©àþÉåÞ┐çµ£ƒþëêµ£¼´╝îõ╝ÿÕîûþúüþøÿþ®║Úù┤"""
@@ -213,12 +214,26 @@ def health_check():
         "reranker_revision": reranker_service.model_revision,
         "reranker_status": reranker_service.status,
         "reranker_device": reranker_service.active_device,
+        "reranker_precision": getattr(reranker_service, "precision", "fp32"),
     }
-    capabilities = ["adaptive_lexical_soft_discount", "vault_indexed_paths"]
+    profile_info = {
+        "model_profile": getattr(embedding_service, "profile_name", "unknown"),
+        "embedding_dim": getattr(embedding_service, "configured_dim", 512),
+        "embedding_precision": getattr(embedding_service, "precision", "fp32"),
+        "requires_rebuild": bool(getattr(storage, "schema_incompatible_reason", None)),
+        "schema_error": getattr(storage, "schema_incompatible_reason", None),
+    }
+    capabilities = [
+        "vault_indexed_paths",
+        "continuous_idf",
+        "query_mode",
+        "note_scan_batch",
+    ]
 
     if embedding_service.load_error is not None:
         return {
             **reranker_info,
+            **profile_info,
             "capabilities": capabilities,
             "status": "error",
             "message": "Embedding model failed to load. Check the engine logs and restart after correcting the cause.",
@@ -231,6 +246,7 @@ def health_check():
     if not embedding_service.is_ready:
         return {
             **reranker_info,
+            **profile_info,
             "capabilities": capabilities,
             "status": "loading",
             "message": "Model is loading...",
@@ -242,10 +258,18 @@ def health_check():
         }
     return {
         **reranker_info,
+        **profile_info,
         "capabilities": capabilities,
         "status": "ok",
-        "message": ("Semantix backend is ready." if reranker_service.is_ready else
-                    f"Semantic retrieval is ready; reranker is {reranker_service.status}. Reranking requests use degraded semantic results until it is ready."),
+        "message": (
+            profile_info["schema_error"]
+            if profile_info["requires_rebuild"]
+            else (
+                "Semantix backend is ready."
+                if reranker_service.is_ready
+                else f"Semantic retrieval is ready; reranker is {reranker_service.status}. Reranking requests use degraded semantic results until it is ready."
+            )
+        ),
         "engine_version": ENGINE_VERSION,
         "api_version": API_VERSION,
         "embedding_model": embedding_service.model_name,
@@ -487,6 +511,7 @@ def radar_search(request: RadarSearchRequest):
             top_k_discover=request.top_k_discover or 4,
             ranking_mode=request.ranking_mode or "balanced",
             mmr_lambda=request.mmr_lambda if request.mmr_lambda is not None else 0.65,
+            query_mode=request.query_mode,
         )
     except Exception as e:
         logger.error("Radar search failed: %s", e)
@@ -502,7 +527,56 @@ def radar_search(request: RadarSearchRequest):
         context_id=request.context_id,
         related=[RadarCardItem(**item) for item in radar_result.get("related", [])],
         discover=[RadarCardItem(**item) for item in radar_result.get("discover", [])],
+        query_terms=radar_result.get("query_terms", []),
+        query_mode=radar_result.get("query_mode", request.query_mode),
         warnings=radar_result.get("warnings", []),
+    )
+
+
+@app.post("/search/note-scan", response_model=RadarSearchResponse, tags=["Search"])
+def note_scan_search(request: NoteScanRequest):
+    """单次批量全篇扫描，聚合多段共识度并在 Discover 合并池上执行全局 MMR。"""
+    start = time.perf_counter()
+    if not request.parts:
+        return RadarSearchResponse(
+            context_id=request.context_id,
+            related=[],
+            discover=[],
+            query_terms=[],
+            query_mode="focus",
+        )
+    try:
+        scan_result = radar_pipeline.execute_note_scan(
+            vault_id=request.vault_id,
+            parts=request.parts,
+            current_path=request.path,
+            title=request.title,
+            current_tags=request.tags,
+            current_links=request.links,
+            exclude_paths=request.exclude_paths,
+            top_k_related=request.top_k_related or 4,
+            top_k_discover=request.top_k_discover or 4,
+            ranking_mode=request.ranking_mode or "balanced",
+            mmr_lambda=request.mmr_lambda if request.mmr_lambda is not None else 0.65,
+            custom_stopwords=request.custom_stopwords,
+        )
+    except Exception as e:
+        logger.error("Note scan search failed: %s", e)
+        raise HTTPException(status_code=500, detail=f"Note scan failed: {str(e)}")
+
+    duration_ms = (time.perf_counter() - start) * 1000
+    METRICS["total_searches"] += 1
+    METRICS["last_search_at"] = datetime.now().isoformat()
+    METRICS["last_search_ms"] = duration_ms
+    logger.info("Note scan [%s] (%d parts) completed in %.2fms", request.context_id, len(request.parts), duration_ms)
+
+    return RadarSearchResponse(
+        context_id=request.context_id,
+        related=[RadarCardItem(**item) for item in scan_result.get("related", [])],
+        discover=[RadarCardItem(**item) for item in scan_result.get("discover", [])],
+        query_terms=scan_result.get("query_terms", []),
+        query_mode="focus",
+        warnings=scan_result.get("warnings", []),
     )
 
 

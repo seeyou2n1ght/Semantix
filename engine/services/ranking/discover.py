@@ -21,14 +21,24 @@ class DiscoverRanker:
         related_selected: List[CandidateFeatures],
         current_path: Optional[str] = None,
         top_k: int = 4,
-        min_relevance: float = ranking_config.DISCOVER_MIN_RELEVANCE,
+        min_relevance: Optional[float] = None,
         hard_duplicate_threshold: float = ranking_config.DISCOVER_HARD_DUPLICATE_THRESHOLD,
         alpha_related_penalty: float = ranking_config.DISCOVER_ALPHA_RELATED_PENALTY,
         beta_known_relation_penalty: float = ranking_config.DISCOVER_BETA_KNOWN_RELATION_PENALTY,
         mmr_lambda: float = ranking_config.DISCOVER_DEFAULT_MMR_LAMBDA,
+        is_reranked: bool = True,
     ) -> List[CandidateFeatures]:
         if not all_features or top_k <= 0:
             return []
+        effective_min_rel = (
+            min_relevance
+            if min_relevance is not None
+            else (
+                ranking_config.DISCOVER_MIN_RELEVANCE
+                if is_reranked
+                else ranking_config.DISCOVER_FAST_MIN_RELEVANCE
+            )
+        )
 
         # 1. 排除当前笔记路径与已入选 Related 的笔记路径 (硬排除)
         excluded_paths: Set[str] = set()
@@ -51,7 +61,11 @@ class DiscoverRanker:
             relevance = feat.relevance_score if feat.relevance_score > 0 else (
                 0.5 * feat.rerank_norm + 0.5 * feat.semantic_norm
             )
-            if relevance < min_relevance:
+            if relevance < effective_min_rel:
+                continue
+            if is_reranked and feat.rerank_norm < ranking_config.DISCOVER_MIN_RERANK_NORM:
+                continue
+            if feat.semantic_norm < ranking_config.DISCOVER_MIN_SEMANTIC and feat.shared_links_count == 0:
                 continue
 
             # 3. 计算与 Related 已选集合的最大相似度

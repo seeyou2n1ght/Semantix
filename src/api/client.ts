@@ -9,6 +9,7 @@ import {
     IndexPathsResponse,
     RadarSearchRequest,
     RadarSearchResponse,
+    NoteScanRequest,
     HealthResponse,
     ClearIndexRequestResponse,
 } from './types';
@@ -32,8 +33,8 @@ export class ApiClient {
         return this.lastHealthResponse?.capabilities?.includes('vault_indexed_paths') === true;
     }
 
-    supportsAdaptiveSoftFiltering(): boolean {
-        return this.lastHealthResponse?.capabilities?.includes('adaptive_lexical_soft_discount') === true;
+    supportsNoteScanBatch(): boolean {
+        return this.lastHealthResponse?.capabilities?.includes('note_scan_batch') === true;
     }
 
     constructor(settings: SemantixSettings, vaultId: string) {
@@ -218,6 +219,36 @@ export class ApiClient {
         }
     }
 
+    /**
+     * Batch Whole-Note Scan (/search/note-scan)
+     */
+    async noteScan(request: NoteScanRequest): Promise<RadarSearchResponse | null> {
+        if (!request.parts || request.parts.length === 0) {
+            return { context_id: request.context_id, related: [], discover: [] };
+        }
+        try {
+            const payload: NoteScanRequest = {
+                ...request,
+                vault_id: this.vaultId,
+            };
+            const res = await requestUrl({
+                url: `${this.baseUrl}/search/note-scan`,
+                method: 'POST',
+                contentType: 'application/json',
+                headers: this.getAuthHeaders(),
+                body: JSON.stringify(payload)
+            });
+            if (res.status === 200 && res.json) {
+                return res.json as RadarSearchResponse;
+            }
+            return null;
+        } catch (error) {
+            if (error instanceof Error && error.name === 'AbortError') return null;
+            console.error("Semantix: Note scan failed.", error);
+            return null;
+        }
+    }
+
     async getIndexStatus(): Promise<IndexStatusResponse | null> {
         try {
             const url = `${this.baseUrl}/index/status?vault_id=${encodeURIComponent(this.vaultId)}`;
@@ -375,28 +406,7 @@ export class ApiClient {
     }
 
     /**
-     * 触发启发式噪音词计算 (方案二)
-     */
-    async computeStopwords(): Promise<{status: string, count: number, words: string[], total_docs?: number, min_doc_freq?: number, threshold?: number} | null> {
-        try {
-            const res = await requestUrl({
-                url: `${this.baseUrl}/index/compute-stopwords`,
-                method: 'POST',
-                contentType: 'application/json',
-                headers: this.getAuthHeaders(),
-                body: JSON.stringify({ vault_id: this.vaultId })
-            });
-            if (res.status === 200 && res.json) {
-                return res.json as {status: string, count: number, words: string[], total_docs?: number, min_doc_freq?: number, threshold?: number};
-            }
-            return null;
-        } catch {
-            return null;
-        }
-    }
-
-    /**
-     * µÿ¥Õ╝ÅÞºªÕÅæ FTS ÕÇÆµÄÆþ┤óÕ╝òÕì│µùÂµ×äÕ╗║
+     * 显式触发 FTS 倒排索引即时构建
      */
     async rebuildFtsIndex(): Promise<boolean> {
         try {

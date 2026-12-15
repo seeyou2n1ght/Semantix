@@ -22,7 +22,7 @@ export type IndexingState = {
     label?: string;
 };
 
-type AdaptiveStopwordsResult = NonNullable<Awaited<ReturnType<ApiClient['computeStopwords']>>>;
+type SearchSettingsRefresh = boolean;
 
 class FullIndexConfirmModal extends Modal {
     private onConfirm: () => void;
@@ -68,7 +68,6 @@ export default class SemantixPlugin extends Plugin {
     radar: RadarEngine;
     serviceManager: ServiceManager;
     vaultId: string;
-    isMobileHibernating: boolean = false;
     private healthTimer: number | null = null;
     private radarActivation: Promise<void> | null = null;
     private unloaded = false;
@@ -81,13 +80,8 @@ export default class SemantixPlugin extends Plugin {
     private isStartupNoticeCompleted: boolean = false;
     private settingTab: SemantixSettingTab | null = null;
     private statusBarItem: HTMLElement | null = null;
-    public vaultStopwords: string[] = [];
-    private adaptivePreparation: 'idle' | 'pending' | 'ready' | 'failed' = 'idle';
-    private adaptivePreparationTask: Promise<AdaptiveStopwordsResult | null | undefined> | null = null;
-    private adaptivePreparationKey = '';
-    private adaptivePreparationGeneration = 0;
     private connectionCheckId = 0;
-    private adaptiveRefreshPending = false;
+    private settingsRefreshPending: SearchSettingsRefresh = false;
     public fileSignatures: Record<string, FileSignature> = {};
     private reconciliationPending = true;
     private indexedPaths = new Set<string>();
@@ -103,7 +97,6 @@ export default class SemantixPlugin extends Plugin {
         // 1. 加载配置
         this.vaultId = this.computeVaultId();
         await this.loadSettings();
-        this.updateMobileMode();
 
         // 2. 初始化 API Client & Engines
         this.apiClient = new ApiClient(this.settings, this.vaultId);
@@ -150,9 +143,7 @@ export default class SemantixPlugin extends Plugin {
         });
 
         // 2.1 注册 CodeMirror 扩展（光标活动监听）
-        if (!this.isMobileHibernating) {
-            this.registerEditorExtension(this.radar.getCursorActivityExtension());
-        }
+        this.registerEditorExtension(this.radar.getCursorActivityExtension());
 
         // 3. 注册配置面板与底部状态栏
         this.statusBarItem = this.addStatusBarItem();
@@ -202,58 +193,65 @@ export default class SemantixPlugin extends Plugin {
                 void this.radar.triggerFocusScan();
             }
         });
+        this.addCommand({
+            id: 'focus-search',
+            name: `${t('PLUGIN_NAME')}: ${t('CMD_FOCUS_SEARCH')}`,
+            callback: () => {
+                void this.activateRadarView().then(() => {
+                    for (const leaf of this.app.workspace.getLeavesOfType(RADAR_VIEW_TYPE)) {
+                        if (leaf.view instanceof RadarView) leaf.view.focusSearchInput();
+                    }
+                });
+            }
+        });
 
         // 7. 工作区就绪后打开视图、探活并注册文件增量监听
         this.app.workspace.onLayoutReady(() => {
             if (this.unloaded) return;
-            if (!this.isMobileHibernating) {
-                this.registerEvent(this.app.workspace.on('layout-change', () => {
-                    this.consolidateRadarLeaves();
-                }));
-                void this.activateRadarView();
+            this.registerEvent(this.app.workspace.on('layout-change', () => {
+                this.consolidateRadarLeaves();
+            }));
+            void this.activateRadarView();
 
-                // 清空初始队列，防止应用启动扫描期间累积幽灵事件
-                this.syncManager.clearQueue();
+            // 清空初始队列，防止应用启动扫描期间累积幽灵事件
+            this.syncManager.clearQueue();
 
-                // 仓库初始就绪后再注册文件增量变更，彻底规避启动扫描期广播的伪 create 洪泛
-                this.registerEvent(this.app.vault.on('modify', (file: TAbstractFile) => {
-                    this.syncManager.queueUpdate(file);
-                }));
-                
-                this.registerEvent(this.app.vault.on('create', (file: TAbstractFile) => {
-                    this.syncManager.queueUpdate(file);
-                }));
-                
-                this.registerEvent(this.app.vault.on('delete', (file: TAbstractFile) => {
-                    this.syncManager.queueDelete(file);
-                }));
-                
-                this.registerEvent(this.app.vault.on('rename', (file: TAbstractFile, oldPath: string) => {
-                    this.syncManager.queueRename(file, oldPath);
-                }));
+            // 仓库初始就绪后再注册文件增量变更，彻底规避启动扫描期广播的伪 create 洪泛
+            this.registerEvent(this.app.vault.on('modify', (file: TAbstractFile) => {
+                this.syncManager.queueUpdate(file);
+            }));
 
-                // 如果开启了本地自建边车模式，则尝试启动（仅桌面端支持）
-                if (Platform.isDesktop && this.settings.backendMode === 'local' && this.settings.autoStartServer) {
-                    void this.serviceManager.start();
-                }
-                // 初次自检设为静默，避免启动瞬间的竞态导致误报
-                void this.checkConnection({ silent: true });
-                this.startHealthTimer();
+            this.registerEvent(this.app.vault.on('create', (file: TAbstractFile) => {
+                this.syncManager.queueUpdate(file);
+            }));
+
+            this.registerEvent(this.app.vault.on('delete', (file: TAbstractFile) => {
+                this.syncManager.queueDelete(file);
+            }));
+
+            this.registerEvent(this.app.vault.on('rename', (file: TAbstractFile, oldPath: string) => {
+                this.syncManager.queueRename(file, oldPath);
+            }));
+
+            // 如果开启了本地自建边车模式，则尝试启动（仅桌面端支持）
+            if (Platform.isDesktop && this.settings.backendMode === 'local' && this.settings.autoStartServer) {
+                void this.serviceManager.start();
             }
+            // 初次自检设为静默，避免启动瞬间的竞态导致误报
+            void this.checkConnection({ silent: true });
+            this.startHealthTimer();
         });
 
-        // 8. 注册 Radar 事件（移动端禁用时不注册）
-        if (!this.isMobileHibernating) {
-            this.registerEvent(this.app.workspace.on('file-open', (file) => {
-                this.radar.onFileOpen(file);
-            }));
-            
-            this.registerEvent(this.app.workspace.on('editor-change', (editor, view) => {
-                if (view instanceof MarkdownView) {
-                    this.radar.onEditorChange(editor, view);
-                }
-            }));
-        }
+        // 8. 注册 Radar 事件
+        this.registerEvent(this.app.workspace.on('file-open', (file) => {
+            this.radar.onFileOpen(file);
+        }));
+
+        this.registerEvent(this.app.workspace.on('editor-change', (editor, view) => {
+            if (view instanceof MarkdownView) {
+                this.radar.onEditorChange(editor, view);
+            }
+        }));
     }
 
     /**
@@ -334,25 +332,14 @@ export default class SemantixPlugin extends Plugin {
         const checkId = ++this.connectionCheckId;
         const { silent = false, manual = false } = options;
 
-        // 1. 判断是否处于“未启用”或“休眠”状态
-        if (this.isMobileHibernating) {
-            this.resetAdaptiveFilteringPreparation();
-            this.syncManager.setConnectionReady(false);
-            this.updateAllViewStatus('disabled');
-            this.flushAdaptiveRefresh();
-            return;
-        }
-
+        // 1. 检查本地边车状态
         if (Platform.isDesktop && this.settings.backendMode === 'local') {
             if (this.serviceManager.isActivating()) {
-                // 如果正在启动中，保持 syncing 状态
                 this.updateAllViewStatus('syncing');
             } else if (this.serviceManager.isUserStopped()) {
-                // 用户主动点击停止，保持禁用状态
-                this.resetAdaptiveFilteringPreparation();
                 this.syncManager.setConnectionReady(false);
                 this.updateAllViewStatus('disabled');
-                this.flushAdaptiveRefresh();
+                this.flushSettingsRefresh();
                 return;
             }
         }
@@ -361,10 +348,9 @@ export default class SemantixPlugin extends Plugin {
         const health = await this.apiClient.checkFullHealth();
         if (this.unloaded || checkId !== this.connectionCheckId) return;
         if (Platform.isDesktop && this.settings.backendMode === 'local' && this.serviceManager.isUserStopped()) {
-            this.resetAdaptiveFilteringPreparation();
             this.syncManager.setConnectionReady(false);
             this.updateAllViewStatus('disabled');
-            this.flushAdaptiveRefresh();
+            this.flushSettingsRefresh();
             return;
         }
         if (health !== HealthStatus.READY) {
@@ -374,18 +360,16 @@ export default class SemantixPlugin extends Plugin {
         }
         this.syncManager.setConnectionReady(health === HealthStatus.READY);
         if (health === HealthStatus.LOADING) {
-            this.resetAdaptiveFilteringPreparation();
             this.updateAllViewStatus('syncing');
-            this.flushAdaptiveRefresh();
+            this.flushSettingsRefresh();
             return;
         }
         if (health === HealthStatus.ERROR) {
-            this.resetAdaptiveFilteringPreparation();
             if (manual || (!silent && this.lastConnectionStatus !== 'disconnected')) {
                 new Notice(this.apiClient.lastHealthResponse?.message || t('STARTUP_FAILED'));
             }
             this.updateAllViewStatus('disconnected');
-            this.flushAdaptiveRefresh();
+            this.flushSettingsRefresh();
             return;
         }
         const isConnected = health === HealthStatus.READY;
@@ -415,24 +399,13 @@ export default class SemantixPlugin extends Plugin {
                 noticeToClose.hide();
             }
 
-            const statusGeneration = this.adaptivePreparationGeneration;
-            const statusKey = this.currentAdaptivePreparationKey();
-            const wordsBeforeStatus = this.vaultStopwords;
             const status = await this.apiClient.getIndexStatus();
             if (this.unloaded || checkId !== this.connectionCheckId) return;
             if (status) {
                 this.updateAllViewIndexStatus(status.total_notes, status.last_updated);
                 this.settingTab?.updateIndexSnapshot(status.total_notes, status.last_updated);
-                if (statusGeneration === this.adaptivePreparationGeneration
-                    && statusKey === this.currentAdaptivePreparationKey()
-                    && wordsBeforeStatus === this.vaultStopwords) {
-                    this.setVaultStopwords(status.vault_stopwords || []);
-                }
             }
-            await this.prepareAdaptiveFiltering();
-            if (this.unloaded || checkId !== this.connectionCheckId) return;
         } else {
-            this.resetAdaptiveFilteringPreparation();
             // 连接中断时若符合自愈条件，触发自愈机制
             if (Platform.isDesktop && this.settings.backendMode === 'local' && this.settings.autoStartServer && !this.serviceManager.isUserStopped()) {
                 this.serviceManager.triggerSelfHealing("心跳无响应");
@@ -452,7 +425,7 @@ export default class SemantixPlugin extends Plugin {
         // 4. 更新 UI 状态
         this.updateAllViewStatus(nextStatus);
         if (isConnected && this.reconciliationPending) void this.reconcileVaultIndex();
-        this.flushAdaptiveRefresh();
+        this.flushSettingsRefresh();
     }
 
     /**
@@ -541,8 +514,8 @@ export default class SemantixPlugin extends Plugin {
     }
 
     public async startFullIndexing(options?: { skipConfirm?: boolean }) {
-        if (this.writeCoordinationState !== 'idle' || this.isMobileHibernating) {
-            new Notice('Semantix: 索引操作忙碌或当前平台已休眠，请稍后再试。');
+        if (this.writeCoordinationState !== 'idle') {
+            new Notice('Semantix: 索引操作忙碌，请稍后再试。');
             return;
         }
         if (!options?.skipConfirm) {
@@ -735,71 +708,40 @@ export default class SemantixPlugin extends Plugin {
     async saveSettings() {
         this.selectSignatureSnapshot();
         await this.savePluginData();
-        this.updateMobileMode();
         // 通知 apiClient 更新配置 URL
         this.apiClient.updateSettings(this.settings, this.vaultId);
         // 配置更新后立即重新探活
-        if (!this.isMobileHibernating) {
-            void this.checkConnection();
-            this.startHealthTimer();
-        } else {
-            this.clearHealthTimer();
-        }
+        void this.checkConnection();
+        this.startHealthTimer();
         // 更新防抖设置
         if (this.radar) {
             this.radar.setupDebounce();
         }
     }
 
-    public resetAdaptiveFilteringPreparation(): void {
-        this.adaptivePreparationGeneration++;
-        this.adaptivePreparation = 'idle';
-        this.adaptivePreparationTask = null;
-        this.adaptivePreparationKey = this.currentAdaptivePreparationKey();
+    public queueSettingsRefresh(): void {
+        this.settingsRefreshPending = true;
     }
 
-    public queueAdaptiveRefresh(): void {
-        this.adaptiveRefreshPending = true;
-    }
-
-    private setVaultStopwords(words: string[]): void {
-        this.vaultStopwords = words;
-        this.settingTab?.refreshAdaptiveStopwordsDisplay();
-    }
-
-    private flushAdaptiveRefresh(): void {
-        if (!this.adaptiveRefreshPending || this.adaptivePreparation === 'pending') return;
-        this.adaptiveRefreshPending = false;
+    private flushSettingsRefresh(): void {
+        if (!this.settingsRefreshPending) return;
+        this.settingsRefreshPending = false;
         if (this.radar) void this.radar.refreshCurrentScope();
     }
 
-    public isAdaptiveFilteringEffective(): boolean {
-        return this.settings.enableAdaptiveFiltering
-            && this.getConnectionStatus() === 'connected'
-            && this.apiClient.supportsAdaptiveSoftFiltering()
-            && this.adaptivePreparationKey === this.currentAdaptivePreparationKey()
-            && this.adaptivePreparation === 'ready';
-    }
-
-    public isAdaptiveFilteringPreparing(): boolean {
-        return this.settings.enableAdaptiveFiltering && this.adaptivePreparation === 'pending';
-    }
-
-    private currentAdaptivePreparationKey(): string {
-        return [this.settings.backendMode, this.settings.backendUrl, this.settings.apiToken, this.vaultId].join('\0');
-    }
-
-    private async prepareAdaptiveFiltering(): Promise<void> {
-        if (this.adaptivePreparationKey !== this.currentAdaptivePreparationKey()) {
-            this.resetAdaptiveFilteringPreparation();
+    public async addExclusionRule(path: string): Promise<void> {
+        const trimmed = path.trim();
+        if (!trimmed) return;
+        const lines = (this.settings.exclusionRules || '')
+            .split('\n')
+            .map(s => s.trim())
+            .filter(Boolean);
+        if (!lines.includes(trimmed)) {
+            lines.push(trimmed);
+            this.settings.exclusionRules = lines.join('\n');
         }
-        if (!this.settings.enableAdaptiveFiltering || !this.apiClient.supportsAdaptiveSoftFiltering()) return;
-        if (this.adaptivePreparationTask) {
-            await this.adaptivePreparationTask;
-            return;
-        }
-        if (this.adaptivePreparation !== 'idle') return;
-        await this.runAdaptivePreparation(true);
+        new Notice(t('CARD_IGNORED_NOTICE', { path: trimmed }));
+        await this.onSearchSettingChanged('exclusionRules');
     }
 
 
@@ -934,47 +876,12 @@ export default class SemantixPlugin extends Plugin {
         // Invalidate immediately, then coalesce text/slider input before health preparation and refresh.
         this.searchSettingsTimer = window.setTimeout(() => {
             this.searchSettingsTimer = null;
-            this.queueAdaptiveRefresh();
-            void this.saveSettings().then(() => this.flushAdaptiveRefresh()).catch(error => {
+            this.queueSettingsRefresh();
+            void this.saveSettings().then(() => this.flushSettingsRefresh()).catch(error => {
                 console.error('Semantix: Could not apply search settings.', error);
                 new Notice('Semantix: 搜索设置保存失败，请重试。');
             });
         }, 250);
-    }
-
-    public async recalculateAdaptiveFiltering(): Promise<AdaptiveStopwordsResult | null | undefined> {
-        this.resetAdaptiveFilteringPreparation();
-        return this.runAdaptivePreparation(false);
-    }
-
-    private async runAdaptivePreparation(notifyFailure: boolean): Promise<AdaptiveStopwordsResult | null | undefined> {
-        const generation = this.adaptivePreparationGeneration;
-        const key = this.adaptivePreparationKey;
-        this.adaptivePreparation = 'pending';
-        const task = (async () => {
-            const result = await this.apiClient.computeStopwords();
-            if (generation !== this.adaptivePreparationGeneration
-                || key !== this.currentAdaptivePreparationKey()) return undefined;
-            if (result?.words) {
-                this.setVaultStopwords(result.words);
-                this.adaptivePreparation = 'ready';
-                return result;
-            } else {
-                this.adaptivePreparation = 'failed';
-                if (notifyFailure) new Notice(t('STOPWORDS_FAILED'));
-                return null;
-            }
-        })();
-        this.adaptivePreparationTask = task;
-        try {
-            return await task;
-        } finally {
-            if (this.adaptivePreparationTask === task) this.adaptivePreparationTask = null;
-        }
-    }
-
-    private updateMobileMode() {
-        this.isMobileHibernating = Platform.isMobile && !this.settings.enableOnMobile;
     }
 
     private startHealthTimer() {

@@ -21,15 +21,16 @@ function getPath(): PathModule | null {
 }
 
 export interface SemantixSettings {
-    // 1. 引擎连接 (Engine Connection)
+    // 1. 引擎连接与模型档位
     backendMode: 'local' | 'remote';
     backendUrl: string;
     apiToken: string;
     autoStartServer: boolean;
     pythonPath: string;
     backendPath: string;
+    modelProfile: 'auto' | 'gpu_m3' | 'cpu_light';
 
-    // 2. 写作与灵感推荐 (Writing & Discovery)
+    // 2. 写作与检索体验
     rankingMode: 'fast' | 'balanced' | 'high_quality';
     topNResults: number;
     debounceDelay: number;
@@ -37,15 +38,9 @@ export interface SemantixSettings {
     mmrLambda: number;
     exclusionRules: string;
 
-    // 3. 知识库索引 (Vault Indexing)
+    // 3. 知识库索引与存储维护
     syncBatchInterval: number;
-
-    // 4. 移动端 (Mobile)
-    enableOnMobile: boolean;
-
-    // 5. 存储维护 (Storage Maintenance)
     dbRetentionDays: number;
-    enableAdaptiveFiltering: boolean;
     customStopwords: string;
 }
 
@@ -56,6 +51,7 @@ export const DEFAULT_SETTINGS: SemantixSettings = {
     autoStartServer: false,
     pythonPath: 'uv',
     backendPath: '',
+    modelProfile: 'auto',
 
     rankingMode: 'balanced',
     topNResults: 4,
@@ -65,11 +61,7 @@ export const DEFAULT_SETTINGS: SemantixSettings = {
     exclusionRules: '',
 
     syncBatchInterval: 60,
-
-    enableOnMobile: false,
-
     dbRetentionDays: 7,
-    enableAdaptiveFiltering: false,
     customStopwords: ''
 };
 
@@ -77,18 +69,14 @@ export class SemantixSettingTab extends PluginSettingTab {
     plugin: SemantixPlugin;
     private pythonStatus: string = "";
     private backendStatus: string = "";
-    private showPythonInput: boolean = false;
     private debounceTimer: number | null = null;
     private isEditingExclusions: boolean = false;
-    private isStopwordsOpen: boolean = false;
 
     private statusBannerSlotEl: HTMLElement | null = null;
     private vaultIndexSlotEl: HTMLElement | null = null;
     private engineManageSlotEl: HTMLElement | null = null;
     private backendStatusTextEl: HTMLElement | null = null;
     private debounceSettingEl: HTMLElement | null = null;
-    private adaptiveStatusEl: HTMLElement | null = null;
-    private refreshStopwordsList: (() => void) | null = null;
     private metricsRequest = 0;
     private indexSnapshotRevision = 0;
     private storageSetting: Setting | null = null;
@@ -101,7 +89,6 @@ export class SemantixSettingTab extends PluginSettingTab {
         last_index_at?: string;
         [key: string]: unknown;
     } | null = null;
-    private stopwordDetails: { total_docs: number; min_doc_freq: number; threshold: number } | null = null;
 
     constructor(app: App, plugin: SemantixPlugin) {
         super(app, plugin);
@@ -144,7 +131,6 @@ export class SemantixSettingTab extends PluginSettingTab {
     }
 
     public refreshStatusDisplay(): void {
-        this.updateAdaptiveStatus();
         if (this.statusBannerSlotEl) {
             this.statusBannerSlotEl.empty();
             this.renderStatusHeader(this.statusBannerSlotEl);
@@ -157,19 +143,6 @@ export class SemantixSettingTab extends PluginSettingTab {
             this.engineManageSlotEl.empty();
             this.renderEngineBranch(this.engineManageSlotEl);
         }
-    }
-
-    private updateAdaptiveStatus(): void {
-        if (!this.adaptiveStatusEl) return;
-        const enabled = this.plugin.settings.enableAdaptiveFiltering;
-        this.adaptiveStatusEl.setText(enabled
-            ? t(this.plugin.isAdaptiveFilteringEffective() ? 'ADAPTIVE_ACTIVE'
-                : this.plugin.isAdaptiveFilteringPreparing() ? 'ADAPTIVE_PREPARING' : 'ADAPTIVE_INACTIVE') : '');
-        this.adaptiveStatusEl.toggleClass('is-hidden', !enabled);
-    }
-
-    public refreshAdaptiveStopwordsDisplay(): void {
-        this.refreshStopwordsList?.();
     }
 
     private formatBytes(bytes?: number): string {
@@ -241,7 +214,7 @@ export class SemantixSettingTab extends PluginSettingTab {
         if (!fsMod || !pathMod) return;
 
         const isWindows = Platform.isWin;
-        const venvPython = isWindows 
+        const venvPython = isWindows
             ? pathMod.join(backendPath, '.venv', 'Scripts', 'python.exe')
             : pathMod.join(backendPath, '.venv', 'bin', 'python');
 
@@ -323,29 +296,28 @@ export class SemantixSettingTab extends PluginSettingTab {
         this.engineManageSlotEl = null;
         this.backendStatusTextEl = null;
         this.debounceSettingEl = null;
+        this.storageSetting = null;
 
-        // 1. 顶部状态看板 Dashboard
+        // 第 1 层：顶部合并状态与索引概览卡
         this.statusBannerSlotEl = containerEl.createDiv({ cls: 'semantix-status-slot' });
         this.renderStatusHeader(this.statusBannerSlotEl);
 
-        // 2. 模块 1: 推荐体验与交互策略
-        this.renderRecommendationCard(containerEl);
+        const overviewCard = containerEl.createDiv({ cls: 'semantix-settings-card' });
+        this.vaultIndexSlotEl = overviewCard.createDiv({ cls: 'semantix-vault-index-slot' });
+        this.renderVaultIndexStatus(this.vaultIndexSlotEl);
 
-        // 3. 模块 2: 知识库索引与内容范围
-        this.renderVaultIndexCard(containerEl);
+        // 第 2 层：日常设置（默认展开，精简 4 项）
+        this.renderDailySettingsCard(containerEl);
 
-        // 4. 模块 3: 服务引擎与连接模式
-        this.renderEngineCard(containerEl);
-
-        // 5. 模块 4: 存储维护与系统诊断
-        this.renderMaintenanceCard(containerEl);
+        // 第 3 层：高级与维护（默认折叠 <details>）
+        this.renderAdvancedDetails(containerEl);
 
         containerEl.scrollTop = savedScrollTop;
         void this.refreshMetrics();
     }
 
     /**
-     * 1. 顶部紧凑状态概览 (System Status Banner)
+     * 第 1 层：顶部状态看板 (Connection, Profile, Rebuild Warning)
      */
     private renderStatusHeader(containerEl: HTMLElement): void {
         const bannerEl = containerEl.createDiv({ cls: 'semantix-status-banner' });
@@ -381,15 +353,25 @@ export class SemantixSettingTab extends PluginSettingTab {
             const sizeStr = this.dbMetrics?.db_size_bytes === undefined
                 ? t('STATUS_UNKNOWN') : this.formatBytes(this.dbMetrics.db_size_bytes);
             const modelName = health?.embedding_model?.split('/').pop() || t('STATUS_UNKNOWN');
+            const profileTag = health?.model_profile ? ` [${health.model_profile}]` : '';
             descEl.setText(t('STATUS_BANNER_DETAILS', {
-                version: health?.engine_version || t('STATUS_UNKNOWN'), model: modelName,
-                count: notesCount, size: sizeStr
+                version: health?.engine_version || t('STATUS_UNKNOWN'),
+                model: `${modelName}${profileTag}`,
+                count: notesCount,
+                size: sizeStr
             }));
         } else {
             dotEl.addClass('dot-disconnected');
             titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_DISCONNECTED')}`);
             descEl.setText(health?.status === 'error' || health?.status === 'loading'
                 ? health.message : t('STATUS_BANNER_DISCONNECTED_DESC'));
+        }
+
+        if (health?.requires_rebuild) {
+            infoEl.createDiv({
+                cls: 'semantix-rebuild-warning',
+                text: t('REBUILD_REQUIRED_WARNING', { reason: health.schema_error || 'vector dimension changed' })
+            });
         }
 
         const checkBtn = bannerEl.createEl('button', {
@@ -411,128 +393,6 @@ export class SemantixSettingTab extends PluginSettingTab {
                 this.refreshStatusDisplay();
             }
         };
-    }
-
-    /**
-     * 2. 模块 1: 推荐体验与交互策略 (Recommendation)
-     */
-    private renderRecommendationCard(containerEl: HTMLElement): void {
-        const card = containerEl.createDiv({ cls: 'semantix-settings-card' });
-        const header = card.createDiv({ cls: 'semantix-settings-card-header' });
-        header.createDiv({ cls: 'semantix-settings-card-title', text: t('SEC_RECOMMENDATION_GROUP') });
-
-        // 2.1 推荐质量策略
-        new Setting(card)
-            .setName(t('RANKING_QUALITY_NAME'))
-            .setDesc(t('RANKING_QUALITY_DESC'))
-            .addDropdown(drop => drop
-                .addOption('fast', t('RANKING_FAST'))
-                .addOption('balanced', t('RANKING_BALANCED'))
-                .addOption('high_quality', t('RANKING_ACCURATE'))
-                .setValue(this.plugin.settings.rankingMode || 'balanced')
-                .onChange(async (val) => {
-                    this.plugin.settings.rankingMode = val as 'fast' | 'balanced' | 'high_quality';
-                    await this.plugin.onSearchSettingChanged('rankingMode');
-                }));
-
-        // 2.2 呈现数量上限
-        new Setting(card)
-            .setName(t('RESULTS_PER_SECTION_NAME'))
-            .setDesc(t('RESULTS_PER_SECTION_DESC'))
-            .addSlider(slider => slider
-                .setLimits(2, 8, 1)
-                .setValue(this.plugin.settings.topNResults || 4)
-                .setDynamicTooltip()
-                .onChange(async (val) => {
-                    this.plugin.settings.topNResults = val;
-                    await this.plugin.onSearchSettingChanged('topNResults');
-                }));
-
-        // 2.3 发现流跨界探索度
-        new Setting(card)
-            .setName(t('MMR_LAMBDA_NAME'))
-            .setDesc(t('MMR_LAMBDA_DESC'))
-            .addSlider(slider => slider
-                .setLimits(0.2, 0.9, 0.05)
-                .setValue(this.plugin.settings.mmrLambda ?? 0.65)
-                .setDynamicTooltip()
-                .onChange(async (val) => {
-                    this.plugin.settings.mmrLambda = val;
-                    await this.plugin.onSearchSettingChanged('mmrLambda');
-                }));
-
-        // 2.4 写作实时自动联想
-        new Setting(card)
-            .setName(t('UPDATE_WHILE_WRITING_NAME'))
-            .setDesc(t('UPDATE_WHILE_WRITING_DESC'))
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.autoTrigger ?? true)
-                .onChange(async (val) => {
-                    this.plugin.settings.autoTrigger = val;
-                    if (!val) {
-                        this.plugin.radar?.onAutoTriggerDisabled();
-                    }
-                    await this.plugin.saveSettings();
-                    if (this.debounceSettingEl) {
-                        if (val) {
-                            this.debounceSettingEl.removeClass('is-disabled');
-                        } else {
-                            this.debounceSettingEl.addClass('is-disabled');
-                        }
-                    }
-                }));
-
-        // 2.5 从属项：输入响应防抖延迟
-        const debounceSetting = new Setting(card)
-            .setName(t('DEBOUNCE_DEPENDENT_NAME'))
-            .setDesc(t('DEBOUNCE_DEPENDENT_DESC'))
-            .addSlider(slider => slider
-                .setLimits(200, 2000, 50)
-                .setValue(this.plugin.settings.debounceDelay || 400)
-                .setDynamicTooltip()
-                .onChange(async (val) => {
-                    this.plugin.settings.debounceDelay = val;
-                    await this.plugin.saveSettings();
-                }));
-
-        this.debounceSettingEl = debounceSetting.settingEl;
-        this.debounceSettingEl.addClass('semantix-setting-dependent');
-        if (!this.plugin.settings.autoTrigger) {
-            this.debounceSettingEl.addClass('is-disabled');
-        }
-    }
-
-    /**
-     * 3. 模块 2: 知识库索引与内容范围 (Vault Index)
-     */
-    private renderVaultIndexCard(containerEl: HTMLElement): void {
-        const card = containerEl.createDiv({ cls: 'semantix-settings-card' });
-        const header = card.createDiv({ cls: 'semantix-settings-card-header' });
-        header.createDiv({ cls: 'semantix-settings-card-title', text: t('SEC_INDEX_GROUP') });
-
-        // 3.1 索引健康度与全量重建 (Slot 局部刷新)
-        this.vaultIndexSlotEl = card.createDiv({ cls: 'semantix-vault-index-slot' });
-        this.renderVaultIndexStatus(this.vaultIndexSlotEl);
-
-        // 3.2 笔记保存增量同步缓冲
-        new Setting(card)
-            .setName(t('SYNC_INTERVAL_SEC_NAME'))
-            .setDesc(t('SYNC_INTERVAL_SEC_DESC'))
-            .addText(text => text
-                .setValue(this.plugin.settings.syncBatchInterval.toString())
-                .onChange(async (val) => {
-                    const parsed = parseInt(val, 10);
-                    if (!isNaN(parsed) && parsed >= 5 && parsed <= 600) {
-                        this.plugin.settings.syncBatchInterval = parsed;
-                        await this.plugin.saveSettings();
-                    }
-                }));
-
-        // 3.3 路径黑名单规则
-        this.renderExclusionRules(card);
-
-        // 3.4 高频停用词过滤 (整合抽屉)
-        this.renderStopwordsFilter(card);
     }
 
     private renderVaultIndexStatus(slotEl: HTMLElement): void {
@@ -595,6 +455,62 @@ export class SemantixSettingTab extends PluginSettingTab {
         }
     }
 
+    /**
+     * 第 2 层：日常设置（默认展开，仅 4 项核心高频配置）
+     */
+    private renderDailySettingsCard(containerEl: HTMLElement): void {
+        const card = containerEl.createDiv({ cls: 'semantix-settings-card' });
+        const header = card.createDiv({ cls: 'semantix-settings-card-header' });
+        header.createDiv({ cls: 'semantix-settings-card-title', text: t('SEC_DAILY_GROUP') });
+
+        // 1. 推荐质量策略
+        new Setting(card)
+            .setName(t('RANKING_QUALITY_NAME'))
+            .setDesc(t('RANKING_QUALITY_DESC'))
+            .addDropdown(drop => drop
+                .addOption('fast', t('RANKING_FAST'))
+                .addOption('balanced', t('RANKING_BALANCED'))
+                .addOption('high_quality', t('RANKING_ACCURATE'))
+                .setValue(this.plugin.settings.rankingMode || 'balanced')
+                .onChange(async (val) => {
+                    this.plugin.settings.rankingMode = val as 'fast' | 'balanced' | 'high_quality';
+                    await this.plugin.onSearchSettingChanged('rankingMode');
+                }));
+
+        // 2. 写作实时自动联想
+        new Setting(card)
+            .setName(t('UPDATE_WHILE_WRITING_NAME'))
+            .setDesc(t('UPDATE_WHILE_WRITING_DESC'))
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.autoTrigger ?? true)
+                .onChange(async (val) => {
+                    this.plugin.settings.autoTrigger = val;
+                    if (!val) {
+                        this.plugin.radar?.onAutoTriggerDisabled();
+                    }
+                    await this.plugin.saveSettings();
+                    if (this.debounceSettingEl) {
+                        this.debounceSettingEl.toggleClass('is-disabled', !val);
+                    }
+                }));
+
+        // 3. 单流呈现数量
+        new Setting(card)
+            .setName(t('RESULTS_PER_SECTION_NAME'))
+            .setDesc(t('RESULTS_PER_SECTION_DESC'))
+            .addSlider(slider => slider
+                .setLimits(2, 8, 1)
+                .setValue(this.plugin.settings.topNResults || 4)
+                .setDynamicTooltip()
+                .onChange(async (val) => {
+                    this.plugin.settings.topNResults = val;
+                    await this.plugin.onSearchSettingChanged('topNResults');
+                }));
+
+        // 4. 排除路径规则
+        this.renderExclusionRules(card);
+    }
+
     private renderExclusionRules(containerEl: HTMLElement): void {
         const rules = (this.plugin.settings.exclusionRules || '')
             .split('\n')
@@ -633,139 +549,19 @@ export class SemantixSettingTab extends PluginSettingTab {
         renderDrawer();
     }
 
-    private renderStopwordsFilter(containerEl: HTMLElement): void {
-        const slotEl = containerEl.createDiv({ cls: 'semantix-stopwords-slot' });
-
-        const renderDrawer = () => {
-            this.adaptiveStatusEl = null;
-            this.refreshStopwordsList = null;
-            slotEl.empty();
-            let updatePanelButton = () => {};
-            new Setting(slotEl)
-                .setName(t('STOPWORDS_PANEL_TITLE'))
-                .setDesc(t('STOPWORDS_PANEL_DESC'))
-                .addButton(btn => {
-                    updatePanelButton = () => {
-                        btn.setButtonText(this.isStopwordsOpen
-                            ? t('STOPWORDS_BUTTON_COLLAPSE')
-                            : t('STOPWORDS_BUTTON_EXPAND', { count: this.plugin.vaultStopwords?.length || 0 }));
-                    };
-                    updatePanelButton();
-                    btn.onClick(() => {
-                        this.isStopwordsOpen = !this.isStopwordsOpen;
-                        renderDrawer();
-                    });
-                });
-
-            this.refreshStopwordsList = () => updatePanelButton();
-
-            if (this.isStopwordsOpen) {
-                const drawerEl = slotEl.createDiv({ cls: 'semantix-exclusion-drawer' });
-
-                new Setting(drawerEl)
-                    .setName(t('ADAPTIVE_FILTERING_NAME'))
-                    .setDesc(t('ADAPTIVE_FILTERING_DESC'))
-                    .addToggle(toggle => toggle
-                        .setValue(this.plugin.settings.enableAdaptiveFiltering)
-                        .onChange(async (val) => {
-                            await this.applyAdaptiveFiltering(val);
-                            renderDrawer();
-                        }))
-                    .addButton(btn => btn
-                        .setButtonText(t('BTN_CALCULATE_STOPWORDS'))
-                        .onClick(async () => {
-                            btn.setDisabled(true);
-                            btn.setButtonText(t('STOPWORDS_CALCULATING'));
-                            try {
-                                const res = await this.plugin.recalculateAdaptiveFiltering();
-                                if (res) {
-                                    if (res.total_docs !== undefined && res.min_doc_freq !== undefined && res.threshold !== undefined) {
-                                        this.stopwordDetails = { total_docs: res.total_docs, min_doc_freq: res.min_doc_freq, threshold: res.threshold };
-                                    }
-                                    const wordsPreview = res.words && res.words.length > 0 ? ` (${res.words.join(', ')})` : "";
-                                    new Notice(t('ADAPTIVE_SUCCESS', { count: res.count }) + wordsPreview);
-                                    renderStopwordsChips();
-                                    this.plugin.radar?.invalidateForSettingsChange();
-                                    this.plugin.queueAdaptiveRefresh();
-                                    await this.plugin.checkConnection({ silent: true });
-                                } else if (res === null) {
-                                    new Notice(t('STOPWORDS_FAILED'));
-                                }
-                            } finally {
-                                btn.setButtonText(t('BTN_CALCULATE_STOPWORDS'));
-                                btn.setDisabled(false);
-                            }
-                        }));
-
-                this.adaptiveStatusEl = drawerEl.createDiv({ cls: 'semantix-adaptive-status', attr: { role: 'status' } });
-                this.updateAdaptiveStatus();
-
-                const chipsContainer = drawerEl.createDiv({ cls: 'semantix-stopwords-container' });
-                const renderStopwordsChips = () => {
-                    chipsContainer.empty();
-                    const header = chipsContainer.createDiv({ cls: 'semantix-stopwords-header' });
-                    header.createSpan({ 
-                        cls: 'semantix-stopwords-title', 
-                        text: `${t('ADAPTIVE_STOPWORDS_TITLE')} (${this.plugin.vaultStopwords?.length || 0}):` 
-                    });
-                    const stats = this.stopwordDetails;
-                    const indexedDocs = this.dbMetrics?.total_indexed_docs;
-                    chipsContainer.createDiv({
-                        cls: 'semantix-stopwords-empty',
-                        text: stats
-                            ? t('ADAPTIVE_STATS_EXACT', { docs: stats.total_docs, cutoff: stats.min_doc_freq, percent: Math.round(stats.threshold * 100) })
-                            : indexedDocs !== undefined
-                                ? t('ADAPTIVE_STATS_ESTIMATE', { docs: indexedDocs, cutoff: Math.max(2, Math.ceil(indexedDocs * 0.3)) })
-                                : t('ADAPTIVE_STATS_RULE')
-                    });
-                    const listEl = chipsContainer.createDiv({ cls: 'semantix-stopwords-chips' });
-                    if (this.plugin.vaultStopwords && this.plugin.vaultStopwords.length > 0) {
-                        for (const word of this.plugin.vaultStopwords) {
-                            listEl.createSpan({ cls: 'semantix-stopword-chip', text: word });
-                        }
-                    } else {
-                        listEl.createSpan({ 
-                            cls: 'semantix-stopwords-empty', 
-                            text: t('ADAPTIVE_STOPWORDS_EMPTY') 
-                        });
-                    }
-                };
-                renderStopwordsChips();
-                this.refreshStopwordsList = () => {
-                    updatePanelButton();
-                    renderStopwordsChips();
-                };
-
-                new Setting(drawerEl)
-                    .setName(t('CUSTOM_STOPWORDS_NAME'))
-                    .setDesc(t('CUSTOM_STOPWORDS_DESC'))
-                    .addTextArea(text => text
-                        .setPlaceholder(t('CUSTOM_STOPWORDS_PLACEHOLDER'))
-                        .setValue(this.plugin.settings.customStopwords || "")
-                        .onChange(async (val) => {
-                            this.plugin.settings.customStopwords = val;
-                            await this.plugin.onSearchSettingChanged('customStopwords');
-                        }));
-            }
-        };
-
-        renderDrawer();
-    }
-
-    private async applyAdaptiveFiltering(val: boolean): Promise<void> {
-        this.plugin.radar?.invalidateForSettingsChange();
-        this.plugin.queueAdaptiveRefresh();
-        this.plugin.settings.enableAdaptiveFiltering = val;
-        this.plugin.resetAdaptiveFilteringPreparation();
-        await this.plugin.saveSettings();
-        await this.plugin.checkConnection({ silent: true });
-        if (val && !this.plugin.isAdaptiveFilteringEffective()
-            && !this.plugin.isAdaptiveFilteringPreparing()) new Notice(t('ADAPTIVE_INACTIVE'));
-    }
-
     /**
-     * 4. 模块 3: 服务引擎与连接模式 (Engine)
+     * 第 3 层：高级与维护（默认折叠 <details>）
      */
+    private renderAdvancedDetails(containerEl: HTMLElement): void {
+        const details = containerEl.createEl('details', { cls: 'semantix-settings-advanced' });
+        details.createEl('summary', { cls: 'semantix-advanced-summary', text: t('SEC_ADVANCED_GROUP') });
+        const content = details.createDiv({ cls: 'semantix-advanced-content' });
+
+        this.renderEngineCard(content);
+        this.renderTuningCard(content);
+        this.renderMaintenanceCard(content);
+    }
+
     private renderEngineCard(containerEl: HTMLElement): void {
         const card = containerEl.createDiv({ cls: 'semantix-settings-card' });
         const header = card.createDiv({ cls: 'semantix-settings-card-header' });
@@ -789,6 +585,19 @@ export class SemantixSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                     this.refreshStatusDisplay();
                     this.renderEngineBranch(branchSlotEl);
+                }));
+
+        new Setting(card)
+            .setName(t('MODEL_PROFILE_NAME'))
+            .setDesc(t('MODEL_PROFILE_DESC'))
+            .addDropdown(drop => drop
+                .addOption('auto', t('MODEL_PROFILE_AUTO'))
+                .addOption('gpu_m3', t('MODEL_PROFILE_GPU_M3'))
+                .addOption('cpu_light', t('MODEL_PROFILE_CPU_LIGHT'))
+                .setValue(this.plugin.settings.modelProfile || 'auto')
+                .onChange(async (val) => {
+                    this.plugin.settings.modelProfile = val as 'auto' | 'gpu_m3' | 'cpu_light';
+                    await this.plugin.saveSettings();
                 }));
 
         this.renderEngineBranch(branchSlotEl);
@@ -897,23 +706,69 @@ export class SemantixSettingTab extends PluginSettingTab {
                         await this.plugin.saveSettings();
                     });
                 });
-
-            new Setting(slotEl)
-                .setName(t('ENABLE_MOBILE_NAME'))
-                .setDesc(t('ENABLE_MOBILE_DESC'))
-                .addToggle(toggle => toggle
-                    .setValue(this.plugin.settings.enableOnMobile)
-                    .onChange(async (val) => {
-                        this.plugin.settings.enableOnMobile = val;
-                        await this.plugin.saveSettings();
-                        new Notice(t('MOBILE_RESTART_NOTICE'));
-                    }));
         }
     }
 
-    /**
-     * 5. 模块 4: 存储维护与系统诊断 (Maintenance & Diagnostics)
-     */
+    private renderTuningCard(containerEl: HTMLElement): void {
+        const card = containerEl.createDiv({ cls: 'semantix-settings-card' });
+        const header = card.createDiv({ cls: 'semantix-settings-card-header' });
+        header.createDiv({ cls: 'semantix-settings-card-title', text: t('ADVANCED_ALGO_HEADER') });
+
+        new Setting(card)
+            .setName(t('MMR_LAMBDA_NAME'))
+            .setDesc(t('MMR_LAMBDA_DESC'))
+            .addSlider(slider => slider
+                .setLimits(0.2, 0.9, 0.05)
+                .setValue(this.plugin.settings.mmrLambda ?? 0.65)
+                .setDynamicTooltip()
+                .onChange(async (val) => {
+                    this.plugin.settings.mmrLambda = val;
+                    await this.plugin.onSearchSettingChanged('mmrLambda');
+                }));
+
+        const debounceSetting = new Setting(card)
+            .setName(t('DEBOUNCE_DEPENDENT_NAME'))
+            .setDesc(t('DEBOUNCE_DEPENDENT_DESC'))
+            .addSlider(slider => slider
+                .setLimits(200, 2000, 50)
+                .setValue(this.plugin.settings.debounceDelay || 400)
+                .setDynamicTooltip()
+                .onChange(async (val) => {
+                    this.plugin.settings.debounceDelay = val;
+                    await this.plugin.saveSettings();
+                }));
+
+        this.debounceSettingEl = debounceSetting.settingEl;
+        this.debounceSettingEl.addClass('semantix-setting-dependent');
+        if (!this.plugin.settings.autoTrigger) {
+            this.debounceSettingEl.addClass('is-disabled');
+        }
+
+        new Setting(card)
+            .setName(t('SYNC_INTERVAL_SEC_NAME'))
+            .setDesc(t('SYNC_INTERVAL_SEC_DESC'))
+            .addText(text => text
+                .setValue(this.plugin.settings.syncBatchInterval.toString())
+                .onChange(async (val) => {
+                    const parsed = parseInt(val, 10);
+                    if (!isNaN(parsed) && parsed >= 5 && parsed <= 600) {
+                        this.plugin.settings.syncBatchInterval = parsed;
+                        await this.plugin.saveSettings();
+                    }
+                }));
+
+        new Setting(card)
+            .setName(t('CUSTOM_STOPWORDS_NAME'))
+            .setDesc(t('CONTINUOUS_IDF_DESC'))
+            .addTextArea(text => text
+                .setPlaceholder(t('CUSTOM_STOPWORDS_PLACEHOLDER'))
+                .setValue(this.plugin.settings.customStopwords || "")
+                .onChange(async (val) => {
+                    this.plugin.settings.customStopwords = val;
+                    await this.plugin.onSearchSettingChanged('customStopwords');
+                }));
+    }
+
     private getStorageDescription(): string {
         const size = this.dbMetrics?.db_size_bytes === undefined
             ? t('STATUS_UNKNOWN') : this.formatBytes(this.dbMetrics.db_size_bytes);
@@ -973,9 +828,11 @@ export class SemantixSettingTab extends PluginSettingTab {
 
         const health = this.plugin.apiClient.lastHealthResponse;
         if (health) {
+            const dimStr = health.embedding_dim ? `${health.embedding_dim}d` : '';
+            const precStr = health.embedding_precision ? ` ${health.embedding_precision}` : '';
             new Setting(card)
                 .setName(t('ENGINE_DIAGNOSTICS_NAME'))
-                .setDesc(`Engine: v${health.engine_version || '0.9.1'} · API: v${health.api_version || '1'} · Model: ${health.embedding_model || 'bge-small-zh-v1.5'}`);
+                .setDesc(`Engine: v${health.engine_version || '?'} · API: v${health.api_version || '?'} · Profile: ${health.model_profile || '?'} · Model: ${health.embedding_model || '?'} (${dimStr}${precStr})`);
         }
 
         // 危险操作区

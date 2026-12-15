@@ -2,12 +2,15 @@ import os
 import sys
 import logging
 import threading
-import time
-from typing import List, Dict, Any, Optional
+from typing import List, Optional
 import torch
 from sentence_transformers import CrossEncoder
 from services.device_service import device_manager
-from config.model_config import get_reranker_model, reranker_load_options
+from config.model_config import (
+    get_reranker_model,
+    resolve_model_profile,
+    reranker_load_options,
+)
 
 logger = logging.getLogger("semantix")
 
@@ -15,14 +18,17 @@ logger = logging.getLogger("semantix")
 class RerankerService:
     """
     负责基于 CrossEncoder 的精排重打分服务。
-    支持 GPU 优先加速与 CPU 容错回退。
+    支持 GPU FP16 优先加速与 CPU FP32 容错回退。
     """
 
     def __init__(self, model_name: Optional[str] = None):
+        preferred = device_manager.get_preferred_device()
+        self.profile = resolve_model_profile(preferred)
         self.model_name = model_name or get_reranker_model()
         self.model_revision = reranker_load_options(self.model_name).get("revision")
         self._model: Optional[CrossEncoder] = None
         self.active_device: Optional[str] = None
+        self.precision: str = "fp32"
         self._loading = False
         self._load_error: Optional[Exception] = None
         self._lock = threading.Lock()
@@ -42,30 +48,42 @@ class RerankerService:
     def _load_model(self):
         try:
             target_device = device_manager.get_preferred_device()
-            logger.info("Loading reranker model: %s on %s...", self.model_name, target_device)
+            self.profile = resolve_model_profile(target_device)
+            use_fp16 = target_device != "cpu" and self.profile.use_fp16_on_gpu
+            logger.info(
+                "Loading reranker model: %s on %s (fp16=%s)...",
+                self.model_name,
+                target_device,
+                use_fp16,
+            )
             try:
-                self._model = CrossEncoder(self.model_name, device=target_device, **reranker_load_options(self.model_name))
+                opts = reranker_load_options(self.model_name, device=target_device, use_fp16=use_fp16)
+                self._model = CrossEncoder(self.model_name, device=target_device, **opts)
                 self.active_device = target_device
+                self.precision = "fp16" if use_fp16 else "fp32"
             except Exception as load_err:
                 if target_device != "cpu":
                     logger.warning(
-                        "Failed to initialize reranker on %s (%s). Falling back to CPU.",
+                        "Failed to initialize reranker on %s (%s). Falling back to CPU (fp32).",
                         target_device,
                         load_err,
                     )
                     if target_device.startswith("cuda") and torch.cuda.is_available():
                         torch.cuda.empty_cache()
-                    self._model = CrossEncoder(self.model_name, device="cpu", **reranker_load_options(self.model_name))
+                    cpu_opts = reranker_load_options(self.model_name, device="cpu", use_fp16=False)
+                    self._model = CrossEncoder(self.model_name, device="cpu", **cpu_opts)
                     self.active_device = "cpu"
+                    self.precision = "fp32"
                     device_manager.mark_fallback("reranker", str(load_err))
                 else:
                     raise
 
             self._load_error = None
-            logger.info("Reranker model loaded successfully on %s.", self.active_device)
+            logger.info("Reranker model loaded successfully on %s (%s).", self.active_device, self.precision)
         except Exception as e:
             self._model = None
             self.active_device = None
+            self.precision = "fp32"
             self._load_error = e
             logger.error("Failed to load reranker: %s", e)
         finally:
@@ -105,7 +123,7 @@ class RerankerService:
         except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
             if self.active_device and self.active_device != "cpu":
                 logger.warning(
-                    "Error during reranker inference on %s (%s). Purging cache and falling back to CPU.",
+                    "Error during reranker inference on %s (%s). Purging cache and falling back to CPU (fp32).",
                     self.active_device,
                     e,
                 )
@@ -114,7 +132,10 @@ class RerankerService:
                 try:
                     if hasattr(self._model, "model"):
                         self._model.model = self._model.model.to("cpu")
+                        if hasattr(self._model.model, "float"):
+                            self._model.model = self._model.model.float()
                     self.active_device = "cpu"
+                    self.precision = "fp32"
                     device_manager.mark_fallback("reranker", f"Runtime inference failure: {e}")
                     raw_scores = self._model.predict(pairs, activation_fn=torch.nn.Identity())
                     return [float(s) for s in raw_scores]
@@ -123,9 +144,9 @@ class RerankerService:
             self._load_error = e
             self._model = None
             self.active_device = None
+            self.precision = "fp32"
             logger.error("Reranker inference unavailable: %s", e)
             return None
-
 
 
 # 默认单例

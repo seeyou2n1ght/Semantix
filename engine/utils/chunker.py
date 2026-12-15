@@ -2,12 +2,22 @@ import re
 from typing import List, Tuple
 
 
+def _is_table_block(block: str) -> bool:
+    lines = [line.strip() for line in block.splitlines() if line.strip()]
+    return bool(lines) and all(line.startswith("|") for line in lines)
+
+
+def _is_code_block(block: str) -> bool:
+    stripped = block.strip()
+    return stripped.startswith("```")
+
+
 def split_into_chunks(
-    text: str, max_child_length: int = 400, overlap: int = 50, min_child_length: int = 20
+    text: str, max_child_length: int = 400, overlap: int = 50, min_child_length: int = 120
 ) -> List[Tuple[str, str, int, str]]:
     """
     基于流式行级状态机切分 Markdown 文本，提取各级结构与正文段落。
-    完全摆脱外部 HTML/DOM 解析器，性能大幅提升并完整覆盖引用块与表格。
+    在同一标题作用域下贪心合并过短的相邻普通段落，降低碎片率并保留代码块与表格完整边界。
 
     Returns:
         List of (parent_text, child_text, parent_index, headers_str) tuples.
@@ -18,32 +28,21 @@ def split_into_chunks(
         raise ValueError("Chunk length must be positive and overlap smaller than chunk length")
 
     lines = text.splitlines()
-    results: List[Tuple[str, str, int, str]] = []
+    raw_blocks: List[Tuple[str, str]] = []  # (block_text, header_str)
     header_stack: List[Tuple[int, str]] = []
-    parent_idx = 0
 
     buffer: List[str] = []
     in_code_block = False
 
-    def flush_buffer():
-        nonlocal parent_idx
+    def flush_raw_block():
         if not buffer:
             return
-        parent_text = "\n".join(buffer).strip()
+        block_text = "\n".join(buffer).strip()
         buffer.clear()
-        if not parent_text:
+        if not block_text:
             return
-
-        current_headers = [title for _, title in header_stack]
-        header_str = " > ".join(current_headers)
-        if len(parent_text) <= max_child_length:
-            results.append((parent_text, parent_text, parent_idx, header_str))
-        else:
-            chunks = _sliding_window_split(parent_text, max_child_length, overlap)
-            for child_text in chunks:
-                if child_text:
-                    results.append((parent_text, child_text, parent_idx, header_str))
-        parent_idx += 1
+        header_str = " > ".join(title for _, title in header_stack)
+        raw_blocks.append((block_text, header_str))
 
     heading_pattern = re.compile(r"^(#{1,6})\s+(.+)$")
 
@@ -52,11 +51,13 @@ def split_into_chunks(
 
         # 代码块边界检测
         if stripped.startswith("```"):
-            buffer.append(line)
             if in_code_block:
+                buffer.append(line)
                 in_code_block = False
-                flush_buffer()
+                flush_raw_block()
             else:
+                flush_raw_block()
+                buffer.append(line)
                 in_code_block = True
             continue
 
@@ -67,23 +68,53 @@ def split_into_chunks(
         # 标题行匹配
         h_match = heading_pattern.match(stripped)
         if h_match:
-            flush_buffer()
+            flush_raw_block()
             level = len(h_match.group(1))
             heading_title = h_match.group(2).strip()
-            # 维护真实标题层级栈：弹出所有层级 >= 当前层级的同级或子级标题
             while header_stack and header_stack[-1][0] >= level:
                 header_stack.pop()
             header_stack.append((level, heading_title))
             continue
 
-        # 空行视为自然段落分界
+        # 空行视为段落边界
         if not stripped:
-            flush_buffer()
+            flush_raw_block()
             continue
 
         buffer.append(line)
 
-    flush_buffer()
+    flush_raw_block()
+
+    # 同标题下贪心合并过短的相邻普通段落，保护代码块与表格独立边界
+    merged_blocks: List[Tuple[str, str]] = []
+    target_merge_max = min(max_child_length, max(min_child_length * 2, 340))
+    for block_text, header_str in raw_blocks:
+        is_special = _is_code_block(block_text) or _is_table_block(block_text)
+        if (
+            merged_blocks
+            and not is_special
+            and min_child_length > 0
+            and merged_blocks[-1][1] == header_str
+            and not _is_code_block(merged_blocks[-1][0])
+            and not _is_table_block(merged_blocks[-1][0])
+            and len(merged_blocks[-1][0]) < min_child_length
+            and len(merged_blocks[-1][0]) + 2 + len(block_text) <= target_merge_max
+        ):
+            prev_text, prev_header = merged_blocks[-1]
+            merged_blocks[-1] = (f"{prev_text}\n\n{block_text}", prev_header)
+        else:
+            merged_blocks.append((block_text, header_str))
+
+    results: List[Tuple[str, str, int, str]] = []
+    for parent_idx, (parent_text, header_str) in enumerate(merged_blocks):
+        if len(parent_text) <= max_child_length:
+            results.append((parent_text, parent_text, parent_idx, header_str))
+        else:
+            chunks = _sliding_window_split(parent_text, max_child_length, overlap)
+            for child_text in chunks:
+                if child_text:
+                    results.append((parent_text, child_text, parent_idx, header_str))
+
     return results
 
 
@@ -100,16 +131,13 @@ def _sliding_window_split(text: str, max_len: int, overlap: int) -> List[str]:
         end = start + max_len
         chunk = text[start:end]
 
-        # 尝试在句末符号处截断，避免截断语义
         if end < text_len:
-            # 查找最后一个句号、感叹号或换行符
             last_punc = -1
             for punc in ["。", "！", "？", ".", "!", "?", "\n"]:
                 pos = chunk.rfind(punc)
                 if pos > last_punc:
                     last_punc = pos
 
-            # 如果在后 20% 的范围内找到了标点，则在该处截断
             if last_punc > (max_len * 0.8):
                 end = start + last_punc + 1
                 chunk = text[start:end]
@@ -119,7 +147,6 @@ def _sliding_window_split(text: str, max_len: int, overlap: int) -> List[str]:
             break
         start = end - overlap
 
-        # 防止死循环（如果 overlap >= max_len）
         if overlap >= max_len:
             start = end
 

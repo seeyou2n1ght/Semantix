@@ -2,7 +2,11 @@ import logging
 import os
 from typing import List, Dict, Any, Optional, Callable
 from utils.vectors import cosine_similarity
-from services.lexical import query_terms, highlight_terms, lexical_evidence_strength
+from services.lexical import (
+    select_weighted_query_terms,
+    highlight_terms,
+    lexical_idf_coverage,
+)
 from storage.lancedb_storage import LanceDBStorage
 from storage.arrow_rows import recall_rows
 from config import ranking_config
@@ -30,6 +34,7 @@ class RetrievalCandidate:
         source_text: str = "",
         lexical_evidence_strength: float = 1.0,
         lexical_source: str = "",
+        alt_lexical_passage: Optional["RetrievalCandidate"] = None,
     ):
         self.path = path
         self.title = title
@@ -48,6 +53,7 @@ class RetrievalCandidate:
         self.source_text = source_text
         self.lexical_evidence_strength = lexical_evidence_strength
         self.lexical_source = lexical_source
+        self.alt_lexical_passage = alt_lexical_passage
 
     @property
     def matched_terms(self) -> List[str]:
@@ -63,8 +69,6 @@ class RetrievalCandidate:
         self._matched_terms_factory = None
 
     def defer_matched_terms(self, query: str, terms: List[str]) -> None:
-        # Capture the selected display passage and effective recall terms;
-        # ranking evidence remains independent of this cached display value.
         snippet = self.snippet
         self._matched_terms_factory = lambda: highlight_terms(query, snippet, terms)
 
@@ -72,7 +76,7 @@ class RetrievalCandidate:
 class RetrievalService:
     """
     负责多路召回（Vector + FTS）以及候选分块向笔记级实体的聚合。
-    按配置补足各通道的文档候选池，不决定最终展示与分流。
+    结合 Vault 连续 IDF 做长 Query 瘦身，并保留按需双块精排候选。
     """
 
     def __init__(self, storage: LanceDBStorage):
@@ -107,7 +111,6 @@ class RetrievalService:
         max_per_doc: int = ranking_config.MAX_CHUNKS_PER_DOC_RECALL,
         target_limit: int = ranking_config.RECALL_CANDIDATE_LIMIT,
     ) -> List[Dict[str, Any]]:
-        """Retain at most target_limit documents and max_per_doc chunks each."""
         if target_limit <= 0:
             return []
         counts: Dict[str, int] = {}
@@ -129,7 +132,6 @@ class RetrievalService:
         warnings: Optional[List[str]] = None,
         channel: str = "recall",
     ) -> List[Dict[str, Any]]:
-        """Refill with unseen documents; bound work even for chunk-heavy notes."""
         rows: List[Dict[str, Any]] = []
         seen_paths: set[str] = set()
         fetch_limit = max(candidate_limit, ranking_config.RECALL_OVERFETCH_LIMIT)
@@ -145,7 +147,6 @@ class RetrievalService:
             except Exception:
                 if not rows:
                     raise
-                # An optional refill failure must not discard the valid first batch.
                 if warnings is not None:
                     warnings.append(f"{channel}_refill_incomplete")
                 logger.warning("%s recall refill failed; retaining collected candidates", channel)
@@ -167,13 +168,18 @@ class RetrievalService:
         enable_adaptive_filtering: bool = True,
         custom_stopwords: Optional[List[str]] = None,
         warnings: Optional[List[str]] = None,
+        title: Optional[str] = None,
+        heading: Optional[str] = None,
+        meta_out: Optional[Dict[str, Any]] = None,
     ) -> List[RetrievalCandidate]:
         """
         执行 Vector 与 FTS 独立召回并通过标准 Reciprocal Rank Fusion (RRF) 融合。
-        彻底消除 128 字符硬切断与分数语义混淆，按文档路径聚合并输出优质候选。
+        使用 Vault 连续 IDF 进行长 Query 瘦身与词面覆盖率计算。
         """
         if self.storage.table is None:
             raise RuntimeError("Search index is unavailable")
+        if getattr(self.storage, "schema_incompatible_reason", None):
+            raise RuntimeError(self.storage.schema_incompatible_reason)
         if candidate_limit <= 0:
             return []
         warnings = warnings if warnings is not None else []
@@ -201,18 +207,31 @@ class RetrievalService:
                 vector_failed = True
                 warnings.append("vector_unavailable")
 
-            # 2. 独立全文检索召回 (FTS/BM25 Recall)
+            # 2. 独立全文检索召回 (FTS/BM25 Recall with Vault-IDF Query Reduction)
             fts_rows: List[Dict[str, Any]] = []
             stops = set(custom_stopwords or [])
-            frequent_terms = (self.storage.get_vault_stopwords(vault_id)
-                              if enable_adaptive_filtering else set())
-            terms = query_terms(query_text or "", stops)
+            vault_idf = self.storage.get_vault_idf(vault_id) if hasattr(self.storage, "get_vault_idf") else {}
+            terms, display_terms = select_weighted_query_terms(
+                query_text or "",
+                vault_idf=vault_idf,
+                stopwords=stops,
+                title=title,
+                heading=heading,
+            )
+            if meta_out is not None:
+                meta_out["query_terms"] = display_terms
+
             fts_succeeded = False
             if terms:
                 try:
                     fts_search_str = " ".join(terms)
                     def fetch_fts(scoped_filter: str, limit: int) -> List[Dict[str, Any]]:
-                        return recall_rows(self.storage.table.search(fts_search_str, query_type="fts").limit(limit).where(scoped_filter).to_arrow())
+                        return recall_rows(
+                            self.storage.table.search(fts_search_str, query_type="fts")
+                            .limit(limit)
+                            .where(scoped_filter)
+                            .to_arrow()
+                        )
 
                     fts_rows = self._recall_documents(fetch_fts, filter_expr, candidate_limit, warnings, "lexical")
                     fts_succeeded = True
@@ -223,7 +242,7 @@ class RetrievalService:
             if vector_failed and not fts_succeeded:
                 raise RuntimeError("No retrieval channel is available")
 
-            # 4. 执行 RRF 融合与文档分块聚合
+            # 3. 执行 RRF 融合与文档分块聚合
             candidates = self._fuse_and_aggregate(
                 vector_rows=vector_rows,
                 fts_rows=fts_rows,
@@ -231,11 +250,16 @@ class RetrievalService:
                 query_vector=query_vector,
             )
             for candidate in candidates:
-                # The selected indexed passage and its metadata support the
-                # score; expanded parent context and UI highlighting do not.
-                candidate.lexical_evidence_strength = lexical_evidence_strength(
-                    candidate.lexical_source, terms, frequent_terms)
+                candidate.lexical_evidence_strength = lexical_idf_coverage(
+                    candidate.lexical_source, terms, vault_idf
+                )
                 candidate.defer_matched_terms(query_text or "", terms)
+                if candidate.alt_lexical_passage is not None:
+                    alt = candidate.alt_lexical_passage
+                    alt.lexical_evidence_strength = lexical_idf_coverage(
+                        alt.lexical_source, terms, vault_idf
+                    )
+                    alt.defer_matched_terms(query_text or "", terms)
             return candidates
         except Exception as e:
             logger.error("Error during candidate retrieval: %s", e)
@@ -277,7 +301,6 @@ class RetrievalService:
         for key, row in chunk_dict.items():
             path = row["path"]
 
-            # 计算本分块的纯向量余弦分
             if "_distance" in row:
                 similarity = max(0.0, 1.0 - float(row["_distance"]))
             elif query_vector is not None and row.get("vector"):
@@ -285,14 +308,11 @@ class RetrievalService:
             else:
                 similarity = 0.0
 
-            # 纯向量模式门槛过滤
             if min_similarity > 0 and key in vec_rank_map and similarity < min_similarity:
                 continue
 
-            # 计算纯词面 BM25 分 (从 fts_scores 取真实分数，避免重叠 chunk 丢失词面分)
             lexical = fts_scores.get(key, 0.0)
 
-            # 计算 RRF 分数
             rrf_score = 0.0
             if key in vec_rank_map:
                 rrf_score += 1.0 / (rrf_k + vec_rank_map[key])
@@ -308,20 +328,26 @@ class RetrievalService:
             links = row.get("links", [])
 
             passages_by_path.setdefault(path, []).append(RetrievalCandidate(
-                path=path, title=os.path.splitext(os.path.basename(path))[0],
-                snippet=self._create_snippet(full_text, chunk_text), source_text=chunk_text,
-                lexical_source=(row.get('fts_tokens') or LanceDBStorage.tokenize_for_fts(
+                path=path,
+                title=os.path.splitext(os.path.basename(path))[0],
+                snippet=self._create_snippet(full_text, chunk_text),
+                source_text=chunk_text,
+                lexical_source=(row.get("fts_tokens") or LanceDBStorage.tokenize_for_fts(
                     f"{os.path.splitext(os.path.basename(path))[0]} {chunk_text}")),
-                vector=vector, semantic_score=similarity, lexical_score=lexical,
-                matched_chunk_index=chunk_idx, tags=tags, links=links,
-                full_path=full_path, rrf_score=rrf_score,
+                vector=vector,
+                semantic_score=similarity,
+                lexical_score=lexical,
+                matched_chunk_index=chunk_idx,
+                tags=tags,
+                links=links,
+                full_path=full_path,
+                rrf_score=rrf_score,
             ))
 
             document = doc_map.setdefault(path, {"hit_count": 0, "rrf_score": 0.0})
             document["hit_count"] += 1
             document["rrf_score"] += rrf_score
 
-        # 多分块 Hit Bonus：同一文档命中多块时轻微奖励，提升整篇代表性
         for doc in doc_map.values():
             if doc["hit_count"] >= 2:
                 hit_bonus = min(
@@ -333,10 +359,15 @@ class RetrievalService:
         candidates = []
         for path, item in doc_map.items():
             passages = passages_by_path[path]
-            # RRF orders documents; select one coherent content passage.
             semantic_best = max(passages, key=lambda p: (p.semantic_score, p.rrf_score))
+            lexical_best = max(passages, key=lambda p: (p.lexical_score, p.rrf_score))
             semantic_best.rrf_score = item["rrf_score"]
             semantic_best.hit_count = item["hit_count"]
+            if (
+                lexical_best.matched_chunk_index != semantic_best.matched_chunk_index
+                and lexical_best.lexical_score > 0
+            ):
+                semantic_best.alt_lexical_passage = lexical_best
             candidates.append(semantic_best)
         candidates.sort(key=lambda c: c.rrf_score, reverse=True)
         return candidates

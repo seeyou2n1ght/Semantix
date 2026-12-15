@@ -9,7 +9,7 @@ Semantix is a local-first Obsidian plugin that indexes Markdown notes and return
 - **Related**: the most directly relevant notes for the active context.
 - **Discover**: relevant but diverse notes intended to surface less obvious connections.
 
-The released plugin is desktop-only (`manifest.json`). Desktop users can run a local Python sidecar or a user-configured private remote engine. Mobile guards/settings are retained for future support work; mobile usage is not a supported release capability.
+The released plugin is desktop-only (`manifest.json`). Desktop users can run a local Python sidecar or a user-configured private remote engine. Mobile usage is not supported and legacy mobile hibernation settings have been removed.
 
 ### Core use cases
 
@@ -149,14 +149,13 @@ When `SEMANTIX_API_TOKEN` is configured, the global FastAPI dependency requires 
 | POST | `/index/batch`, `/index/delete` | Replace indexed documents or delete paths. |
 | POST | `/index/clear/request`, `/index/clear/confirm` | Two-step Vault-scoped destructive clear. |
 | POST | `/index/compute-stopwords`, `/index/rebuild-fts` | Recompute lexical filters and rebuild FTS. |
-| POST | `/search/radar` | Primary Related/Discover query. |
+| POST | `/search/radar` | Primary Focus/Search query (`query_mode: focus \| search`), returning `query_terms` and context-adaptive Related/Discover streams. |
+| POST | `/search/note-scan` | Single-request multi-part whole-note scan with consensus aggregation and global MMR (advertised via `note_scan_batch` capability). |
 | POST | `/maintenance/run` | Engine-wide physical maintenance; manual and scheduled runs use the configured retention (at least one day). |
 
-The reranker defaults to official `BAAI/bge-reranker-v2-m3` revision `953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`, safetensors, no remote code, and at most 512 tokens per query/passage pair. Explicit `SEMANTIX_RERANKER_MODEL=BAAI/bge-reranker-base` retains legacy resource compatibility; GPU failure falls back to CPU using the same selected model, never silently to base. Embedding/profile/index and ranking weights/thresholds are unchanged.
+Model profiles are managed through `engine/config/model_config.py` (`SEMANTIX_MODEL_PROFILE=auto|gpu_m3|cpu_light`): `gpu_m3` defaults to `BAAI/bge-m3` (1024d, FP16) + pinned `BAAI/bge-reranker-v2-m3` (FP16) on CUDA, while `cpu_light` uses `BAAI/bge-small-zh-v1.5` (512d, FP32) + `BAAI/bge-reranker-base` (FP32) on pure CPU. `/health` exposes `model_profile`, `embedding_dim`, `embedding_precision`, `reranker_precision`, `requires_rebuild`, and `schema_error`; vector dimension mismatches surface visibly for explicit rebuild instead of silently deleting indexes.
 
-Unavailable reranking returns semantic fallback with explicit response warnings, as specified by ADR-0008. `/health` and `/ready` add selected reranker model/revision/status/device. Top-level `ok` denotes available semantic retrieval; the message reports degraded reranking until ready. Permanent loading or CPU inference failure stops automatic retries until engine restart. Permanent embedding initialization failure returns an error health state and is shown to the user rather than waiting indefinitely.
-
-Health also advertises `adaptive_lexical_soft_discount` in `capabilities`. The plugin sends adaptive=true only after that capability is observed and a Vault-scoped frequent-term recalculation succeeds on the current endpoint; older engines, offline state and failed preparation use adaptive=false with visible inactive status. Endpoint identity and request generation prevent late responses from an earlier engine connection from enabling the setting.
+Continuous Vault-scoped smoothed IDF and dynamic Vault domain terms (`vault_lexical_stats.json`) replace the retired 30% binary adaptive-stopword toggle. Health advertises `["vault_indexed_paths", "continuous_idf", "query_mode", "note_scan_batch"]`.
 
 ## 6. Storage and isolation
 

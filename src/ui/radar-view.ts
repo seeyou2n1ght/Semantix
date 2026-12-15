@@ -13,8 +13,10 @@ export class RadarView extends ItemView implements HoverParent {
     hoverPopover: HoverPopover | null = null;
     private indicatorEl!: HTMLElement;
     private statusTextEl!: HTMLElement;
-    private contextBreadcrumbEl!: HTMLElement;
     private scanNoteBtnEl!: HTMLButtonElement;
+    private searchInputEl!: HTMLInputElement;
+    private searchClearBtnEl!: HTMLButtonElement;
+    private chipsContainerEl!: HTMLElement;
     private scanBarEl!: HTMLElement;
     private searchErrorEl!: HTMLElement;
     private searchInfoEl!: HTMLElement;
@@ -26,7 +28,9 @@ export class RadarView extends ItemView implements HoverParent {
     private progressTextEl!: HTMLElement;
     private progressCountEl!: HTMLElement;
     private progressBarEl!: HTMLElement;
+    private relatedHeaderEl!: HTMLElement;
     private relatedContainerEl!: HTMLElement;
+    private discoverSectionEl!: HTMLElement;
     private discoverContainerEl!: HTMLElement;
     private popoverPreview: PopoverPreview;
 
@@ -58,14 +62,6 @@ export class RadarView extends ItemView implements HoverParent {
 
         container.empty();
 
-        if (this.plugin.isMobileHibernating) {
-            container.createDiv({ cls: "semantix-hibernating" }).createEl("p", {
-                text: t('MOBILE_HIBERNATING'),
-                cls: "semantix-empty-text"
-            });
-            return;
-        }
-
         const wrapper = container.createDiv({ cls: "semantix-sidebar-wrapper" });
 
         // --- 顶部状态与上下文信息栏 ---
@@ -79,7 +75,7 @@ export class RadarView extends ItemView implements HoverParent {
         });
         this.contextSourceEl = statusGroup.createSpan({ cls: 'semantix-context-source is-hidden' });
 
-        // 临时 Note Mode 扫描按钮
+        // Note Mode 扫描按钮
         this.scanNoteBtnEl = topBar.createEl("button", {
             cls: "semantix-btn-scan-note",
             text: t('BTN_SCAN_NOTE'),
@@ -90,34 +86,81 @@ export class RadarView extends ItemView implements HoverParent {
             else void this.plugin.radar.triggerNoteScan();
         });
 
-        // 实时检索微光扫描条 (常驻顶栏下方，检索时优雅渐显，无 DOM 重排跳动)
+        // --- 常驻语义搜索框 (主动检索 / 清空即回写作伴随) ---
+        const searchRow = wrapper.createDiv({ cls: "semantix-search-row" });
+        this.searchInputEl = searchRow.createEl("input", {
+            cls: "semantix-search-input",
+            attr: {
+                type: "search",
+                placeholder: t('SEARCH_PLACEHOLDER'),
+                "aria-label": t('SEARCH_PLACEHOLDER')
+            }
+        });
+        this.searchClearBtnEl = searchRow.createEl("button", {
+            cls: "semantix-search-clear is-hidden",
+            text: "×",
+            attr: {
+                type: "button",
+                title: t('SEARCH_CLEAR'),
+                "aria-label": t('SEARCH_CLEAR')
+            }
+        });
+
+        const initialQuery = this.plugin.radar?.getActiveSearchQuery?.() || '';
+        if (initialQuery) {
+            this.searchInputEl.value = initialQuery;
+            this.searchClearBtnEl.removeClass('is-hidden');
+        }
+
+        this.searchInputEl.addEventListener("input", () => {
+            const val = this.searchInputEl.value;
+            this.searchClearBtnEl.toggleClass('is-hidden', val.trim().length === 0);
+            this.plugin.radar.scheduleActiveSearch(val);
+        });
+        this.searchInputEl.addEventListener("keydown", (e: KeyboardEvent) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                void this.plugin.radar.triggerActiveSearch(this.searchInputEl.value);
+            } else if (e.key === "Escape") {
+                e.preventDefault();
+                this.plugin.radar.clearActiveSearch();
+            }
+        });
+        this.searchClearBtnEl.addEventListener("click", () => {
+            this.plugin.radar.clearActiveSearch();
+        });
+
+        // --- 上下文关键词 Chips 透明层 ---
+        this.chipsContainerEl = wrapper.createDiv({ cls: "semantix-context-chips is-hidden" });
+
+        // 实时检索微光扫描条
         this.scanBarEl = wrapper.createDiv({ cls: "semantix-scan-bar" });
         this.searchErrorEl = wrapper.createDiv({ cls: "semantix-search-error is-hidden", attr: { role: "alert" } });
         this.searchInfoEl = wrapper.createDiv({ cls: "semantix-search-info is-hidden", attr: { role: "status" } });
 
-        // --- 动态进度反馈条 (全量索引与增量同步，仅展示分数/计数，不展示百分比) ---
-        this.progressContainerEl = wrapper.createDiv({ 
-            cls: "semantix-indexing-progress-container is-hidden" 
+        // --- 动态进度反馈条 ---
+        this.progressContainerEl = wrapper.createDiv({
+            cls: "semantix-indexing-progress-container is-hidden"
         });
         const progressHeader = this.progressContainerEl.createDiv({ cls: "semantix-progress-header" });
-        this.progressTextEl = progressHeader.createSpan({ 
+        this.progressTextEl = progressHeader.createSpan({
             cls: "semantix-progress-text",
-            text: "" 
+            text: ""
         });
-        this.progressCountEl = progressHeader.createSpan({ 
-            cls: "semantix-progress-count", 
-            text: "" 
+        this.progressCountEl = progressHeader.createSpan({
+            cls: "semantix-progress-count",
+            text: ""
         });
         const progressTrack = this.progressContainerEl.createDiv({ cls: "semantix-progress-track" });
         this.progressBarEl = progressTrack.createDiv({ cls: "semantix-progress-bar" });
 
-        // --- 主双流卡片区 ---
+        // --- 主双流 / 统一搜索卡片区 ---
         const contentArea = wrapper.createDiv({ cls: "semantix-content-area" });
 
-        // 1. Related 区域
+        // 1. Related / Search Results 区域
         const relatedSection = contentArea.createDiv({ cls: "semantix-section" });
-        relatedSection.createDiv({ 
-            cls: "semantix-section-header", 
+        this.relatedHeaderEl = relatedSection.createDiv({
+            cls: "semantix-section-header",
             text: t('STREAM_RELATED_TITLE'),
             attr: { "title": t('STREAM_RELATED_TOOLTIP') }
         });
@@ -127,14 +170,14 @@ export class RadarView extends ItemView implements HoverParent {
             cls: "semantix-empty-text"
         });
 
-        // 2. Discover 区域
-        const discoverSection = contentArea.createDiv({ cls: "semantix-section" });
-        discoverSection.createDiv({ 
-            cls: "semantix-section-header", 
+        // 2. Discover 区域 (Focus 模式下自动折叠空态；Search 模式下隐藏)
+        this.discoverSectionEl = contentArea.createDiv({ cls: "semantix-section" });
+        this.discoverSectionEl.createDiv({
+            cls: "semantix-section-header",
             text: t('STREAM_DISCOVER_TITLE'),
             attr: { "title": t('STREAM_DISCOVER_TOOLTIP') }
         });
-        this.discoverContainerEl = discoverSection.createDiv({ cls: "semantix-card-list" });
+        this.discoverContainerEl = this.discoverSectionEl.createDiv({ cls: "semantix-card-list" });
         this.discoverContainerEl.createEl("p", {
             text: t('DISCOVER_INITIAL'),
             cls: "semantix-empty-text"
@@ -150,6 +193,58 @@ export class RadarView extends ItemView implements HoverParent {
 
     async onClose() {
         this.popoverPreview.destroy();
+    }
+
+    public setSearchInputValue(value: string): void {
+        if (!this.searchInputEl) return;
+        if (this.searchInputEl.value !== value) {
+            this.searchInputEl.value = value;
+        }
+        this.searchClearBtnEl?.toggleClass('is-hidden', value.trim().length === 0);
+    }
+
+    public focusSearchInput(): void {
+        this.searchInputEl?.focus();
+        this.searchInputEl?.select();
+    }
+
+    private renderQueryChips(terms: string[]): void {
+        if (!this.chipsContainerEl) return;
+        this.chipsContainerEl.empty();
+        const unique = [...new Set(terms.map(term => term.trim()).filter(Boolean))].slice(0, 6);
+        if (unique.length === 0) {
+            this.chipsContainerEl.addClass('is-hidden');
+            return;
+        }
+        this.chipsContainerEl.removeClass('is-hidden');
+        for (const term of unique) {
+            const chip = this.chipsContainerEl.createDiv({ cls: "semantix-context-chip" });
+            const labelBtn = chip.createEl("button", {
+                cls: "semantix-chip-label",
+                text: term,
+                attr: {
+                    type: "button",
+                    title: t('CHIP_FOCUS_TOOLTIP', { term }),
+                    "aria-label": t('CHIP_FOCUS_TOOLTIP', { term })
+                }
+            });
+            labelBtn.addEventListener("click", () => {
+                this.plugin.radar.focusChipTerm(term);
+            });
+            const dismissBtn = chip.createEl("button", {
+                cls: "semantix-chip-dismiss",
+                text: "×",
+                attr: {
+                    type: "button",
+                    title: t('CHIP_EXCLUDE_TOOLTIP', { term }),
+                    "aria-label": t('CHIP_EXCLUDE_TOOLTIP', { term })
+                }
+            });
+            dismissBtn.addEventListener("click", (e: MouseEvent) => {
+                e.stopPropagation();
+                this.plugin.radar.excludeChipTerm(term);
+            });
+        }
     }
 
     public updateContextBreadcrumb(filePath?: string, heading?: string,
@@ -204,6 +299,9 @@ export class RadarView extends ItemView implements HoverParent {
                 const emptyText = container === this.relatedContainerEl
                     ? t('STREAM_RELATED_EMPTY') : t('STREAM_DISCOVER_EMPTY');
                 container.createEl("p", { text: emptyText, cls: "semantix-empty-text" });
+                if (container === this.discoverContainerEl) {
+                    this.discoverSectionEl?.addClass('is-hidden');
+                }
             }
         }
     }
@@ -216,13 +314,22 @@ export class RadarView extends ItemView implements HoverParent {
         queryText?: string,
         warnings: string[] = [],
         partial = false,
-        sourceKind?: 'selection' | 'line' | 'paragraph' | 'note'
+        sourceKind?: 'selection' | 'line' | 'paragraph' | 'note',
+        queryMode: 'focus' | 'search' = 'focus',
+        queryTerms: string[] = []
     ) {
         if (!partial) this.clearLoading();
         this.searchErrorEl?.addClass("is-hidden");
         this.relatedContainerEl?.removeClass("is-stale");
         this.discoverContainerEl?.removeClass("is-stale");
-        this.updateContextBreadcrumb(contextPath, contextHeading, sourceKind, queryText);
+        this.updateContextBreadcrumb(
+            queryMode === 'search' ? undefined : contextPath,
+            queryMode === 'search' ? undefined : contextHeading,
+            queryMode === 'search' ? undefined : sourceKind,
+            queryText
+        );
+        this.renderQueryChips(queryTerms);
+
         if (this.searchInfoEl) {
             const messages = warnings.length ? [t('SEARCH_DEGRADED')] : [];
             if (partial) messages.unshift(t('SEARCH_PARTIAL'));
@@ -230,11 +337,18 @@ export class RadarView extends ItemView implements HoverParent {
             this.searchInfoEl.toggleClass('is-hidden', messages.length === 0);
         }
 
-        // 渲染 Related
-        this.renderCardList(this.relatedContainerEl, related, t('STREAM_RELATED_EMPTY'));
-
-        // 渲染 Discover
-        this.renderCardList(this.discoverContainerEl, discover, t('STREAM_DISCOVER_EMPTY'));
+        if (queryMode === 'search') {
+            this.relatedHeaderEl?.setText(t('SEARCH_RESULTS_TITLE'));
+            this.renderCardList(this.relatedContainerEl, related, t('SEARCH_RESULTS_EMPTY'));
+            this.discoverSectionEl?.addClass('is-hidden');
+            this.renderCardList(this.discoverContainerEl, [], t('STREAM_DISCOVER_EMPTY'));
+        } else {
+            this.relatedHeaderEl?.setText(t('STREAM_RELATED_TITLE'));
+            this.renderCardList(this.relatedContainerEl, related, t('STREAM_RELATED_EMPTY'));
+            // Focus 模式下 Discover 为空时自动折叠，避免占据半屏空白
+            this.discoverSectionEl?.toggleClass('is-hidden', discover.length === 0);
+            this.renderCardList(this.discoverContainerEl, discover, t('STREAM_DISCOVER_EMPTY'));
+        }
     }
 
     public showSearchError(retry: () => void) {
@@ -252,6 +366,9 @@ export class RadarView extends ItemView implements HoverParent {
     public resetForContext() {
         if (this.relatedContainerEl) this.renderedItems.delete(this.relatedContainerEl);
         if (this.discoverContainerEl) this.renderedItems.delete(this.discoverContainerEl);
+        this.renderQueryChips([]);
+        this.relatedHeaderEl?.setText(t('STREAM_RELATED_TITLE'));
+        this.discoverSectionEl?.removeClass('is-hidden');
         this.searchInfoEl?.addClass('is-hidden');
         this.updateContextBreadcrumb();
         this.searchErrorEl?.addClass('is-hidden');
@@ -310,7 +427,6 @@ export class RadarView extends ItemView implements HoverParent {
         for (const item of items) {
             const card = container.createDiv({ cls: "semantix-radar-card" });
             card.setAttribute('data-path', item.path);
-            // A11y: 支持键盘导航与屏幕阅读器
             card.setAttribute("tabindex", "0");
             card.setAttribute("role", "button");
 
@@ -325,7 +441,7 @@ export class RadarView extends ItemView implements HoverParent {
 
             const rightGroup = headerRow.createDiv({ cls: "semantix-card-header-right" });
 
-            // 悬浮淡现的唯一“引用”按钮
+            // 悬浮淡现的“引用”按钮
             const insertBtn = rightGroup.createEl("button", {
                 cls: "semantix-card-action-btn mod-insert",
                 text: "🔗",
@@ -338,10 +454,24 @@ export class RadarView extends ItemView implements HoverParent {
                 this.handleInsertLink(item);
             });
 
-            // 内容行 (摘要行，高亮关键词与自适应降噪)
+            // 一键忽略此笔记（加入排除规则并立即移除）
+            const ignoreBtn = rightGroup.createEl("button", {
+                cls: "semantix-card-action-btn mod-ignore",
+                text: "✕",
+                attr: {
+                    "title": t('CARD_IGNORE_NOTE'),
+                    "aria-label": t('CARD_IGNORE_NOTE')
+                }
+            });
+            ignoreBtn.addEventListener("click", (e: MouseEvent) => {
+                e.stopPropagation();
+                void this.plugin.addExclusionRule(item.path);
+            });
+
+            // 内容行 (摘要行，高亮关键词)
             this.renderHighlightedSnippet(card, item.snippet, item.matched_terms || []);
 
-            // 底部行 (召回原因标签行：严格限制至多展示 1 个高熵徽章)
+            // 底部行 (召回原因标签行：至多 1 个高熵徽章)
             if (item.labels && item.labels.length > 0) {
                 const labelRow = card.createDiv({ cls: "semantix-badge-row" });
                 for (const code of item.labels.slice(0, 1)) {
@@ -353,7 +483,7 @@ export class RadarView extends ItemView implements HoverParent {
                 }
             }
 
-            // 悬浮 Popover 预览 (支持 200ms 防抖调度与 Mod+Hover 原生 Page Preview)
+            // 悬浮 Popover 预览
             card.addEventListener("mouseenter", (e: MouseEvent) => {
                 if (Keymap.isModifier(e, 'Mod')) {
                     this.popoverPreview.hide();
@@ -394,18 +524,15 @@ export class RadarView extends ItemView implements HoverParent {
                 this.popoverPreview.scheduleHide();
             });
 
-            // 点击卡片直接打开笔记并定位段落（支持普通点击当前窗口，Shift+点击新标签页）
             card.addEventListener("click", (e: MouseEvent) => {
                 void this.handleJumpToNote(item, e);
             });
-            // 鼠标中键直接在新标签页打开
             card.addEventListener("auxclick", (e: MouseEvent) => {
                 if (e.button === 1) {
                     e.preventDefault();
                     void this.handleJumpToNote(item, e);
                 }
             });
-            // A11y: 键盘 Enter/Space 打开；Mod+Enter 快捷插入双向链接
             card.addEventListener("keydown", (e: KeyboardEvent) => {
                 if (e.key === "Escape") {
                     this.popoverPreview.hide();
@@ -439,7 +566,6 @@ export class RadarView extends ItemView implements HoverParent {
             case 'TOPIC_TAG': return t('LABEL_TOPIC_TAG');
             case 'SAME_FOLDER': return t('LABEL_SAME_FOLDER');
             case 'SHARED_TAGS': return t('LABEL_SHARED_TAGS');
-            // Legacy fallbacks for compatibility
             case 'KEYWORD_MATCH': return t('LABEL_KEYWORD_MATCH');
             case 'DEEP_SEMANTIC': return t('LABEL_DEEP_SEMANTIC');
             case 'CROSS_TOPIC': return t('LABEL_CROSS_TOPIC');
@@ -457,18 +583,15 @@ export class RadarView extends ItemView implements HoverParent {
         const file = this.plugin.app.vault.getAbstractFileByPath(item.path);
         if (!file || !(file instanceof TFile)) return;
 
-        // 根据修饰键、Shift 键或中键决策打开位置
         const isShift = event ? Boolean((event as MouseEvent).shiftKey) : false;
         const paneType = Keymap.isModEvent(event);
         let leaf: WorkspaceLeaf | null = null;
 
         if (isShift || paneType === 'tab') {
-            // Shift+点击 或 显式中键/Mod 点击：在新标签页打开
             leaf = this.plugin.app.workspace.getLeaf('tab');
         } else if (paneType) {
             leaf = this.plugin.app.workspace.getLeaf(paneType);
         } else {
-            // 普通点击：在当前窗口打开。优先在当前活动的 Markdown 视图直接呈现
             const activeView = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
             if (activeView && activeView.leaf && !(activeView.leaf.view instanceof RadarView)) {
                 leaf = activeView.leaf;
@@ -493,7 +616,6 @@ export class RadarView extends ItemView implements HoverParent {
         await leaf.openFile(file);
         this.plugin.app.workspace.setActiveLeaf(leaf, { focus: true });
 
-        // 定位匹配段落并滚动高亮，无论是否匹配均聚焦编辑器
         if (leaf.view instanceof MarkdownView) {
             const editor = leaf.view.editor;
             editor.focus();
@@ -585,9 +707,6 @@ export class RadarView extends ItemView implements HoverParent {
         this.statusTextEl.setText(text);
     }
 
-    /**
-     * 更新索引与同步进度视觉指示器
-     */
     public updateIndexingProgress(state: IndexingState) {
         if (!this.progressContainerEl || !this.progressBarEl || !this.progressTextEl || !this.progressCountEl) {
             return;

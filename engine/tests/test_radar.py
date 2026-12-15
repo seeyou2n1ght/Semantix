@@ -169,7 +169,7 @@ def test_related_relevance_rejection_gate():
     )
     c_direct = RetrievalCandidate(
         path="direct.md", title="Direct", snippet="direct", vector=[0.1]*5,
-        semantic_score=0.30, lexical_score=0.0, matched_chunk_index=0, tags=[], links=[], full_path="direct"
+        semantic_score=0.36, lexical_score=0.0, matched_chunk_index=0, tags=[], links=[], full_path="direct"
     )
 
     feat_low = CandidateFeatures(
@@ -178,7 +178,7 @@ def test_related_relevance_rejection_gate():
     )
     # relevance = 0.50 * 0.30 + 0.35 * 0.30 = 0.255 (满足 >= 0.22 豁免，但不满足 >= 0.35)
     feat_direct = CandidateFeatures(
-        candidate=c_direct, semantic_norm=0.30, rerank_norm=0.30, lexical_norm=0.0,
+        candidate=c_direct, semantic_norm=0.36, rerank_norm=0.36, lexical_norm=0.0,
         is_direct_link=True, is_same_folder=False, tag_overlap=0
     )
 

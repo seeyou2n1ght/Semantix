@@ -64,7 +64,7 @@ def test_health_exposes_reranker_state_without_breaking_semantic_health(monkeypa
 def test_downloader_uses_shared_selection_and_reports_partial_failure(monkeypatch, capsys, failure):
     import scripts.download_models as downloader
     monkeypatch.setenv("SEMANTIX_RERANKER_MODEL", LEGACY_RERANKER_MODEL)
-    def embedding(model):
+    def embedding(model, **kwargs):
         if failure == "embedding": raise RuntimeError("controlled")
     def reranker(model, **kwargs):
         assert model == LEGACY_RERANKER_MODEL

@@ -60,9 +60,9 @@ class FeatureBuilder:
         if not candidates:
             return []
 
-        # 1. 词面分批次归一化
+        # 1. 词面分批次归一化并结合连续 IDF 覆盖率
         raw_lexicals = [c.lexical_score for c in candidates]
-        norm_lexicals = ScoreNormalizer.normalize_evidence_lexical(
+        lex_norms = ScoreNormalizer.combine_lexical_with_coverage(
             raw_lexicals, [c.lexical_evidence_strength for c in candidates],
         )
 
@@ -96,7 +96,7 @@ class FeatureBuilder:
             else:
                 rr_norm = sem_norm
 
-            lex_norm = norm_lexicals[i] * c.lexical_evidence_strength
+            lex_norm = lex_norms[i]
 
             # 链接关系检测：精准规范路径优先，无路径别名才允许 basename 兜底
             cand_links_exact = set(c.links or [])

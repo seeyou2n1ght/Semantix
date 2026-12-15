@@ -7,39 +7,45 @@ import tempfile
 from typing import List, Dict, Any, Set, Optional
 import pyarrow as pa
 import lancedb
-import jieba
 
 logger = logging.getLogger("semantix")
 
 COLLECTION_NAME = "semantix_notes"
-INDEX_SCHEMA_VERSION = 1
+INDEX_SCHEMA_VERSION = 2
 
 
 class LanceDBStorage:
     """
-    LanceDB 底层存储引擎：负责数据表初始化、Arrow Schema 版本校验、
-    FTS 索引维护、增删改查以及物理压缩优化。
+    LanceDB 底层存储引擎：负责数据表初始化、Arrow Schema 与向量维度校验、
+    FTS 索引维护、Vault 词法统计持久化、增删改查以及物理压缩优化。
     """
 
     @staticmethod
     def tokenize_for_fts(text: str) -> str:
-        """使用 jieba.cut_for_search 针对搜索倒排索引分词"""
-        if not text:
-            return ""
-        return " ".join(jieba.cut_for_search(text))
+        """带技术符号词保护与 Vault 领域词典的 FTS 搜索分词"""
+        from services.lexical import tokenize_for_fts as lexical_tokenize_for_fts
+        return lexical_tokenize_for_fts(text)
 
-    def __init__(self, db_path: str = "./semantix_lance", dim: int = 512):
+    def __init__(self, db_path: str = "./semantix_lance", dim: int = 512, allow_dim_mismatch: bool = False):
         logger.info("Initializing LanceDBStorage at %s (dim=%d, schema_version=%d)...", db_path, dim, INDEX_SCHEMA_VERSION)
         self.db_path = db_path
         self.dim = dim
+        self.allow_dim_mismatch = allow_dim_mismatch
+        self.schema_incompatible_reason: Optional[str] = None
         self.db = lancedb.connect(db_path)
         self._fts_rebuild_lock = threading.Lock()
         self._fts_rebuild_in_progress = False
         self._fts_dirty = False
         self._last_fts_rebuild_at = 0.0
         self.stopword_file = os.path.join(db_path, "custom_stopwords.json")
+        self.lexical_stats_file = os.path.join(db_path, "vault_lexical_stats.json")
         self._stopword_lock = threading.Lock()
         self.vault_stopwords: Dict[str, Set[str]] = self._load_custom_stopwords()
+        self.vault_lexical_stats: Dict[str, Dict[str, Any]] = self._load_lexical_stats()
+        for entry in self.vault_lexical_stats.values():
+            if isinstance(entry, dict) and entry.get("domain_terms"):
+                from services.lexical import register_domain_terms
+                register_domain_terms(entry["domain_terms"])
         self.table = None
         self._init_collection()
 
@@ -60,12 +66,12 @@ class LanceDBStorage:
                 pa.field("path", pa.string()),
                 pa.field("chunk_index", pa.int32()),
                 pa.field("vector", pa.list_(pa.float32(), self.dim)),
-                pa.field("text", pa.string()),          # 子块内容 (核心向量化目标)
-                pa.field("parent_text", pa.string()),   # 父块内容 (展示与上下文)
-                pa.field("full_path", pa.string()),     # 语义路径
-                pa.field("tags", pa.list_(pa.string())),# 标签列表
-                pa.field("links", pa.list_(pa.string())),# 出链列表
-                pa.field("fts_tokens", pa.string()),   # 全文检索分词内容 (支持中英文词级召回)
+                pa.field("text", pa.string()),
+                pa.field("parent_text", pa.string()),
+                pa.field("full_path", pa.string()),
+                pa.field("tags", pa.list_(pa.string())),
+                pa.field("links", pa.list_(pa.string())),
+                pa.field("fts_tokens", pa.string()),
             ]
         )
         existing_tables = self.db.list_tables().tables
@@ -73,7 +79,6 @@ class LanceDBStorage:
         if COLLECTION_NAME in existing_tables:
             self.table = self.db.open_table(COLLECTION_NAME)
             existing_fields = {field.name for field in self.table.schema}
-            # 如果缺少必要字段，触发重建
             if any(f not in existing_fields for f in ["parent_text", "full_path", "tags", "links"]):
                 raise RuntimeError("Incompatible index schema; back up and explicitly rebuild the index")
             if "fts_tokens" not in existing_fields and hasattr(self.table, "add_columns"):
@@ -81,31 +86,102 @@ class LanceDBStorage:
                     self.table.add_columns({"fts_tokens": "text"})
                 except Exception as e:
                     logger.warning("Could not add fts_tokens column to existing table: %s", e)
+            vector_field = self.table.schema.field("vector") if "vector" in existing_fields else None
+            existing_dim = getattr(vector_field.type, "list_size", None) if vector_field is not None else None
+            if existing_dim is not None and existing_dim != self.dim:
+                reason = (
+                    f"Incompatible vector dimension: existing index uses {existing_dim}d, "
+                    f"active model profile requires {self.dim}d. Please rebuild the index."
+                )
+                if not self.allow_dim_mismatch:
+                    raise RuntimeError(reason)
+                self.schema_incompatible_reason = reason
+                logger.warning("%s", reason)
+            else:
+                self.schema_incompatible_reason = None
             logger.info("Table %s opened with verified schema.", COLLECTION_NAME)
         else:
             logger.info("Creating table %s with dim %d...", COLLECTION_NAME, self.dim)
             self.table = self.db.create_table(COLLECTION_NAME, schema=schema)
+            self.schema_incompatible_reason = None
             logger.info("Table %s created successfully.", COLLECTION_NAME)
 
+    def recreate_table_for_dim(self, new_dim: int):
+        """Explicitly recreate table after user-confirmed clear when switching embedding dimensions."""
+        if self.db is None:
+            raise RuntimeError("Database connection is closed")
+        self.dim = new_dim
+        if COLLECTION_NAME in self.db.list_tables().tables:
+            self.db.drop_table(COLLECTION_NAME)
+        self.schema_incompatible_reason = None
+        self._init_collection()
+
     def _escape_sql_string(self, s: str) -> str:
-        """
-        转义 SQL 字符串字面量中的危险字符。
-        LanceDB 的 where/delete 仅接受字符串谓词，无法参数化，
-        因此需严格防御：剥离 null bytes、转义单引号与反斜杠。
-        """
-        s = s.replace("\x00", "")     # 剥离 null bytes
-        s = s.replace("\\", "\\\\")   # 转义反斜杠
-        s = s.replace("'", "''")      # 转义单引号
+        s = s.replace("\x00", "")
+        s = s.replace("\\", "\\\\")
+        s = s.replace("'", "''")
         return s
 
     def _validate_identifier(self, value: str, name: str = "value") -> str:
-        """校验标识符（vault_id / path）不含明显的注入载荷"""
         if not value or not isinstance(value, str):
             raise ValueError(f"Invalid {name}: must be a non-empty string")
-        # 拒绝包含 SQL 关键字与危险字符的输入
         if any(ch in value for ch in [";", "--", "/*", "*/"]):
             raise ValueError(f"Invalid {name}: contains disallowed characters")
         return value
+
+    def _load_lexical_stats(self) -> Dict[str, Dict[str, Any]]:
+        if os.path.exists(self.lexical_stats_file):
+            try:
+                with open(self.lexical_stats_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+            except Exception as e:
+                logger.error("Failed to load vault lexical stats: %s", e)
+        return {}
+
+    def _save_lexical_stats(self, stats_by_vault: Dict[str, Dict[str, Any]]):
+        temporary_path = None
+        try:
+            os.makedirs(self.db_path, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.db_path,
+                                             prefix="lexical-stats-", suffix=".tmp", delete=False) as f:
+                temporary_path = f.name
+                json.dump(stats_by_vault, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, self.lexical_stats_file)
+        except Exception as e:
+            logger.error("Failed to save vault lexical stats: %s", e)
+            raise
+        finally:
+            if temporary_path is not None and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+
+    def get_vault_idf(self, vault_id: str) -> Dict[str, float]:
+        with self._stopword_lock:
+            entry = self.vault_lexical_stats.get(vault_id, {})
+            idf = entry.get("idf", {})
+            return dict(idf) if isinstance(idf, dict) else {}
+
+    def get_vault_domain_terms(self, vault_id: str) -> List[str]:
+        with self._stopword_lock:
+            entry = self.vault_lexical_stats.get(vault_id, {})
+            terms = entry.get("domain_terms", [])
+            return list(terms) if isinstance(terms, list) else []
+
+    def set_vault_lexical_stats(self, vault_id: str, idf: Dict[str, float], domain_terms: List[str], total_docs: int):
+        with self._stopword_lock:
+            updated = {
+                **self.vault_lexical_stats,
+                vault_id: {
+                    "total_docs": total_docs,
+                    "idf": idf,
+                    "domain_terms": domain_terms,
+                },
+            }
+            self._save_lexical_stats(updated)
+            self.vault_lexical_stats = updated
 
     def _load_custom_stopwords(self) -> Dict[str, Set[str]]:
         if os.path.exists(self.stopword_file):
@@ -144,7 +220,6 @@ class LanceDBStorage:
             return set(self.vault_stopwords.get(vault_id, set()))
 
     def set_vault_stopwords(self, vault_id: str, words: List[str]):
-        # 重算结果是当前语料的完整快照，必须替换旧集合，避免陈旧噪音词永久残留。
         with self._stopword_lock:
             updated = {**self.vault_stopwords, vault_id: set(words)}
             self._save_custom_stopwords(updated)
@@ -206,19 +281,20 @@ class LanceDBStorage:
         try:
             self.table.delete(f"vault_id = '{self._escape_sql_string(vault_id)}'")
             self.set_vault_stopwords(vault_id, [])
+            self.set_vault_lexical_stats(vault_id, {}, [], 0)
+            # If the table is now completely empty and was dimension-mismatched, migrate schema safely
+            if self.schema_incompatible_reason and self.table.count_rows() == 0:
+                self.recreate_table_for_dim(self.dim)
             logger.info("Cleared all notes for vault_id=%s", vault_id)
         except Exception as e:
             logger.error("Error clearing vault: %s", e)
             raise
 
     def replace_documents(self, rows: List[Dict[str, Any]], paths_by_vault: Dict[str, Set[str]]):
-        """Replace only successfully encoded documents in one Lance transaction.
-
-        The scoped delete removes old surplus chunks when a note shrinks, while
-        a failed merge leaves its previous version available.
-        """
         if self.table is None:
             raise RuntimeError("Index table is unavailable")
+        if self.schema_incompatible_reason:
+            raise RuntimeError(self.schema_incompatible_reason)
         scopes = []
         for vault_id, paths in paths_by_vault.items():
             formatted = ", ".join(f"'{self._escape_sql_string(p)}'" for p in sorted(paths))
@@ -281,8 +357,6 @@ class LanceDBStorage:
             if retention_days < 1:
                 raise ValueError("Database optimization requires at least one day of history retention")
             logger.info("Starting database optimization (retention: %d days)...", retention_days)
-            # Keep a grace period for readers on older snapshots. Unverified files
-            # may belong to an in-progress write, so retain LanceDB's safe default.
             self.table.optimize(
                 cleanup_older_than=timedelta(days=retention_days),
                 delete_unverified=False

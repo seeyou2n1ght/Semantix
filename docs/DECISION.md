@@ -19,6 +19,7 @@ This file records durable decisions and their trade-offs. Current implementation
 | ADR-0011 | Use strength-aware lexical normalization and preserve alphanumeric query tokens | Accepted as a bounded invariant repair | 2026-10-28 |
 | ADR-0012 | Retain a bounded history window during database maintenance | Accepted for local implementation | 2026-10-29 |
 | ADR-0013 | Reconcile indexed paths without clearing valid documents first | Accepted for local implementation | 2026-10-30 |
+| ADR-0014 | Dual-M3 model profiles, continuous IDF, adaptive dual-stream and active search | Accepted on feature branch | 2026-12-16 |
 
 ## ADR-0001: Local sidecar with explicit private-remote option
 
@@ -257,3 +258,22 @@ Expose an explicitly Vault-scoped indexed-path inventory, keep successful local 
 Coordinate reconciliation, full rebuild and clear within the plugin instance, and wait for in-flight incremental work before the clear boundary. A successful clear may discard earlier queued work, while later file events remain eligible for sync. Failed clear retains pending work. This coordination is not a distributed lock for independent clients or processes.
 
 Local mtime/size signatures detect ordinary filesystem changes; they do not prove content identity when another tool preserves both values. An explicit full rebuild remains the repair path for that case. Host acceptance and representative real-Vault cost must be measured separately from controlled regression tests. The shared rerank shortlist and relevance gates remain unchanged; whole-note stream identity is repaired without claiming a new global semantic MMR pass.
+
+## ADR-0014: Dual-M3 model profiles, continuous IDF, adaptive dual-stream and active search
+
+**Status:** Accepted on feature branch (`feat/retrieval-ux-refactor`)
+**Date:** 2026-12-16
+
+### Context and alternatives
+
+1. **Embedding & inference**: `bge-small-zh-v1.5` (512d) had weak bilingual/code/long-context recall, and FP32 reranking on GPU cost ~150–210 ms per query. Upgrading unconditionally to `bge-m3` (1024d) would hurt pure-CPU machines, while silently dropping mismatched tables would violate index integrity.
+2. **Lexical weighting**: The 30% binary adaptive-stopword threshold, manual drawer, capability-negotiation state machine, and hardcoded weak-word/POS lists added disproportionate complexity for fragile lexical scoring.
+3. **Product & UX**: Passive writing-only follow lacked a direct semantic search entry, forced empty Discover sections to occupy half the sidebar, and exposed 15+ settings across 4 cards including dead mobile hibernation code.
+
+### Decision and consequences
+
+- **Hardware-aware Model Profiles (`engine/config/model_config.py`)**: Default to `gpu_m3` (`BAAI/bge-m3` 1024d + `BAAI/bge-reranker-v2-m3`, FP16 on CUDA) when CUDA is available, and `cpu_light` (`BAAI/bge-small-zh-v1.5` 512d + `BAAI/bge-reranker-base`, FP32) on pure CPU, overridable via `SEMANTIX_MODEL_PROFILE` or Settings. Vector dimension mismatches surface `requires_rebuild=true` in `/health` rather than silently deleting stored tables.
+- **Continuous Vault IDF & protected symbols**: Replace the 30% binary adaptive stopword state machine, hardcoded weak-term lists, and `jieba.posseg` heuristics with Vault-scoped smoothed IDF (`vault_lexical_stats.json`), dynamic Vault domain dictionary registration, protected technical symbol tokens (`C++`, `C#`, `Next.js`, etc.), and IDF-weighted query reduction for long paragraphs.
+- **Context-adaptive dual-stream & Discover recovery**: Keep Related + Discover in `focus` mode with an independent Discover rerank overflow budget (`DISCOVER_EXTRA_RERANK_BUDGET=6`), reranker rejection floor (`DISCOVER_MIN_RERANK_NORM=0.05`), and UI auto-collapse when Discover is empty. In `search` mode, return a single unified high-relevance list (`discover: []`). Add `POST /search/note-scan` for single-request multi-part consensus + global MMR.
+- **Equal focus on writing follow + active search & 3-tier settings**: Paragraph-first Focus context (260-char cursor-centered window), permanent sidebar semantic search box (Esc/clear returns to Focus), interactive Context Chips (`query_terms`), one-click card ignore, and a 3-tier Settings layout (Health+Index overview, 4-item Daily Settings, collapsed Advanced & Maintenance). Retired `enableOnMobile` and adaptive-stopword UI/preparation code.
+- **Trade-offs**: Upgrading from `INDEX_VERSION=1` (512d) to `gpu_m3` (1024d) requires a one-time index rebuild and downloading `BAAI/bge-m3` weights. Real-Vault human relevance labeling and Obsidian host UI acceptance remain separate verification steps.

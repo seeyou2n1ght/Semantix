@@ -1,15 +1,15 @@
-"""Request-scoped lexical filtering shared by recall and snippet evidence."""
+"""Lexical tokenization, technical symbol protection, Vault-IDF query reduction, and snippet highlights."""
+import math
 import re
-from functools import lru_cache
-from typing import Iterable, List
+from collections import Counter
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import jieba
-import jieba.posseg
 
 from config import ranking_config
 
 
-# Function words only: domain vocabulary remains eligible for recall.
+# Pure function words only: domain vocabulary is weighted continuously via Vault IDF.
 BASE_STOPWORDS = frozenset("""
 的 了 在 是 和 与 或 也 都 就 不 有 这 那 我 你 他 她 它 们 个 上 下 中 来 去 到 说 要 会 能 对 着 过 从 把 给 向 而 但 如 所 以
 为 于 之 其 者 等 时 地 得 啊 吗 呢 吧 呀 哦 哈 嗯 哎 唉 且 并 若 况 非 莫 既 怎么 如何 什么 为什么 哪里 什么时候 这样 那样 哪个 哪些
@@ -21,159 +21,223 @@ is are was were be been being do does did have has had this that these those
 it its i me my we our you your he she they them their not no so very also
 """.split())
 
-# Display-only: these words can still contribute to lexical recall. In a
-# snippet, highlighting them usually explains little about the relationship.
-LOW_VALUE_HIGHLIGHTS = frozenset("""
-需要 通过 问题 方法 使用 进行 解决 作为 一种 我们 这个 不是 没有 时候 其他 之后 然后
-""".split())
+# Protected technical symbols mapped symmetrically between indexing and querying.
+_TECH_SYMBOL_REPLACEMENTS: Tuple[Tuple[re.Pattern, str, str], ...] = (
+    (re.compile(r"(?<![a-zA-Z0-9_])c\+\+(?![a-zA-Z0-9_])", re.IGNORECASE), " tokcpp ", "C++"),
+    (re.compile(r"(?<![a-zA-Z0-9_])c#(?![a-zA-Z0-9_])", re.IGNORECASE), " tokcsharp ", "C#"),
+    (re.compile(r"(?<![a-zA-Z0-9_])f#(?![a-zA-Z0-9_])", re.IGNORECASE), " tokfsharp ", "F#"),
+    (re.compile(r"(?<![a-zA-Z0-9_])\.net(?![a-zA-Z0-9_])", re.IGNORECASE), " tokdotnet ", ".NET"),
+    (re.compile(r"(?<![a-zA-Z0-9_])next\.js(?![a-zA-Z0-9_])", re.IGNORECASE), " toknextjs ", "Next.js"),
+    (re.compile(r"(?<![a-zA-Z0-9_])node\.js(?![a-zA-Z0-9_])", re.IGNORECASE), " toknodejs ", "Node.js"),
+    (re.compile(r"(?<![a-zA-Z0-9_])vue\.js(?![a-zA-Z0-9_])", re.IGNORECASE), " tokvuejs ", "Vue.js"),
+)
 
-# These modifiers explain little on their own, but remain valid recall terms
-# and can be useful in a complete shared expression (e.g. 可靠传输).
-WEAK_STANDALONE_MODIFIERS = frozenset("""
-灵活 高效 可靠 重要 简单 复杂 良好 明显 有效 最终
-""".split())
+_TOKEN_TO_DISPLAY: Dict[str, str] = {
+    "tokcpp": "C++",
+    "tokcsharp": "C#",
+    "tokfsharp": "F#",
+    "tokdotnet": ".NET",
+    "toknextjs": "Next.js",
+    "toknodejs": "Node.js",
+    "tokvuejs": "Vue.js",
+}
+for _protected_tok in _TOKEN_TO_DISPLAY:
+    jieba.add_word(_protected_tok, freq=100000)
 
-# Ranking policy is independent of which terms the UI chooses to display.
-WEAK_LEXICAL_TERMS = frozenset("""
-需要 通过 问题 方法 使用 进行 解决 作为 一种 我们 这个 不是 没有 时候 其他 之后 然后
-灵活 高效 可靠 重要 简单 复杂 良好 明显 有效 最终
-""".split())
+_REGISTERED_DOMAIN_TERMS: Set[str] = set()
 
-# Established compounds whose dictionary POS is ambiguous (派=v, 高=a).
-# This bounded glossary preserves existing technical examples; it is not a
-# general rule that arbitrary adjacent Chinese tokens form a meaningful term.
-DOMAIN_COMPOUNDS = frozenset({'树莓派', '高可用'})
-
-
-@lru_cache(maxsize=4096)
-def _term_flag(term: str) -> str:
-    parts = list(jieba.posseg.cut(term))
-    return parts[0].flag if len(parts) == 1 else ''
+_MARKDOWN_EMPHASIS_RE = re.compile(r"\*\*([^*]{2,40})\*\*|`([^`]{2,40})`|\[\[([^\]|]{2,40})(?:\|[^\]]+)?\]\]")
 
 
-def _basic_weak_term(term: str) -> bool:
-    flag = _term_flag(term)
-    return (term in BASE_STOPWORDS | WEAK_LEXICAL_TERMS
-            or flag in {'d', 'ad', 'p', 'c', 'e', 'y', 'o'}
-            or flag.startswith(('r', 'm', 'q', 'u')))
+def normalize_tech_symbols(text: str) -> str:
+    """Replace protected technical symbols with analyzer-safe tokens symmetrically."""
+    if not text:
+        return ""
+    result = text
+    for pattern, token, _ in _TECH_SYMBOL_REPLACEMENTS:
+        result = pattern.sub(token, result)
+    return result
 
 
-def is_weak_lexical_term(term: str) -> bool:
-    if _basic_weak_term(term):
-        return True
-    # Jieba can emit a whole generic expression as a noun (解决问题).
-    # Require every proper component to be weak; never remove substrings from
-    # an informative word such as 操作系统.
-    components = {part for part in jieba.cut_for_search(term)
-                  if part != term and len(part) >= 2}
-    if not components or not all(_basic_weak_term(part) for part in components):
-        return False
-    # A proper substring alone does not establish the meaning of the whole
-    # term (一致 is tagged ad, but does not cover the noun 一致性).
-    covered = {0}
-    for start in range(len(term)):
-        if start in covered:
-            covered.update(start + len(part) for part in components
-                           if term.startswith(part, start))
-    return len(term) in covered
+def display_token(term: str) -> str:
+    """Convert an internal protected token back to its readable form for UI display."""
+    return _TOKEN_TO_DISPLAY.get(term.lower(), term)
 
 
-def lexical_evidence_strength(text: str, terms: Iterable[str],
-                              frequent_terms: Iterable[str] = ()) -> float:
-    """Qualify final lexical credit without changing BM25 recall or its score."""
-    matches = matching_terms(text, terms, include_single_ascii=True)
-    if not matches:
-        return 0.0
-    frequent = {term.strip().lower() for term in frequent_terms}
-    strengths = [ranking_config.LEXICAL_WEAK_TERM_STRENGTH
-                 if is_weak_lexical_term(term)
-                 else ranking_config.LEXICAL_FREQUENT_TERM_STRENGTH
-                 if term in frequent else 1.0 for term in matches]
-    # Additional weak overlaps must not reduce already informative evidence.
-    # One informative overlap is enough for ordinary BM25 credit; this is an
-    # evidence cap, not a calibrated measure of whole-note relevance.
-    return max(strengths)
+def register_domain_terms(terms: Iterable[str]) -> int:
+    """Inject Vault-derived titles/headings/wikilinks into jieba without hardcoding glossaries."""
+    added = 0
+    for raw in terms:
+        term = (raw or "").strip()
+        if not term or len(term) < 2 or len(term) > 16:
+            continue
+        key = term.lower()
+        if key in _REGISTERED_DOMAIN_TERMS or key in BASE_STOPWORDS:
+            continue
+        if not any(ch.isalpha() for ch in term):
+            continue
+        jieba.add_word(term)
+        _REGISTERED_DOMAIN_TERMS.add(key)
+        added += 1
+    return added
+
+
+def tokenize_for_fts(text: str) -> str:
+    """Tokenize text for LanceDB FTS with technical symbol protection and jieba search mode."""
+    if not text:
+        return ""
+    protected = normalize_tech_symbols(text)
+    return " ".join(part.strip() for part in jieba.cut_for_search(protected) if part.strip())
 
 
 def query_terms(text: str, stopwords: Iterable[str] = ()) -> List[str]:
-    stops = BASE_STOPWORDS | {word.strip().lower() for word in stopwords}
-    terms = []
-    seen = set()
-    for part in jieba.cut(text):
+    """Extract deduplicated, stopword-filtered query tokens preserving technical symbols."""
+    stops = BASE_STOPWORDS | {word.strip().lower() for word in stopwords if word and word.strip()}
+    protected = normalize_tech_symbols(text or "")
+    terms: List[str] = []
+    seen: Set[str] = set()
+    for part in jieba.cut(protected):
         token = part.strip().lower()
         if not token or token in stops or token in seen:
             continue
         if not any(char.isalpha() for char in token):
             continue
-        if not all(char.isalnum() or char == '_' for char in token):
+        if not all(char.isalnum() or char == "_" for char in token):
             continue
         terms.append(token)
         seen.add(token)
     return terms
 
 
-def matching_terms(snippet: str, terms: Iterable[str], *,
-                   include_single_ascii: bool = False) -> List[str]:
-    # Chinese segmentation can differ between query and snippet. Match the
-    # visible text, while ASCII boundaries prevent art matching partial.
-    # Single-letter identifiers are valid recall evidence (C, R), while the
-    # card display retains its two-character minimum. Never relax Hanzi.
-    terms = [term for term in terms if len(term) >= 2
-             or (include_single_ascii and re.fullmatch(r'[a-zA-Z]', term))]
-    if not terms:
+def _extract_structural_boost_terms(
+    raw_text: str,
+    title: Optional[str] = None,
+    heading: Optional[str] = None,
+) -> Set[str]:
+    boosted: Set[str] = set()
+    for source in (title or "", heading or ""):
+        if source:
+            boosted.update(query_terms(source))
+    for match in _MARKDOWN_EMPHASIS_RE.finditer(raw_text or ""):
+        span = match.group(1) or match.group(2) or match.group(3) or ""
+        if span:
+            boosted.update(query_terms(span))
+    return boosted
+
+
+def select_weighted_query_terms(
+    text: str,
+    vault_idf: Optional[Dict[str, float]] = None,
+    stopwords: Iterable[str] = (),
+    title: Optional[str] = None,
+    heading: Optional[str] = None,
+    max_terms: int = ranking_config.QUERY_REDUCTION_MAX_TERMS,
+    trigger_terms: int = ranking_config.QUERY_REDUCTION_TRIGGER_TERMS,
+) -> Tuple[List[str], List[str]]:
+    """
+    Select FTS query terms and top display terms using Markdown structure prior * Vault IDF.
+
+    Returns:
+        (fts_terms, top_display_terms)
+    """
+    stops = BASE_STOPWORDS | {word.strip().lower() for word in stopwords if word and word.strip()}
+    protected = normalize_tech_symbols(text or "")
+    raw_tokens: List[str] = []
+    for part in jieba.cut(protected):
+        token = part.strip().lower()
+        if not token or token in stops:
+            continue
+        if not any(char.isalpha() for char in token):
+            continue
+        if not all(char.isalnum() or char == "_" for char in token):
+            continue
+        raw_tokens.append(token)
+
+    if not raw_tokens:
+        return [], []
+
+    tf = Counter(raw_tokens)
+    unique_terms = list(dict.fromkeys(raw_tokens))
+    idf_map = vault_idf or {}
+    default_idf = (max(idf_map.values()) if idf_map else 2.0)
+    structural_boost = _extract_structural_boost_terms(text or "", title=title, heading=heading)
+
+    def term_weight(term: str) -> float:
+        base_idf = idf_map.get(term, default_idf)
+        struct_mult = 1.6 if term in structural_boost else 1.0
+        len_mult = 1.15 if len(display_token(term)) >= 2 else 0.7
+        tf_mult = 1.0 + 0.25 * math.log1p(tf[term])
+        return base_idf * struct_mult * len_mult * tf_mult
+
+    scored = sorted(unique_terms, key=lambda t: (-term_weight(t), unique_terms.index(t)))
+    fts_terms = scored[:max_terms] if len(unique_terms) > trigger_terms else unique_terms
+    display_terms = [
+        display_token(t)
+        for t in scored
+        if len(display_token(t)) >= 2 or t in _TOKEN_TO_DISPLAY
+    ][:5]
+    return fts_terms, display_terms
+
+
+def matching_terms(snippet: str, terms: Iterable[str], *, include_single_ascii: bool = False) -> List[str]:
+    """Find query terms present in snippet or pretokenized FTS text with safe ASCII boundaries."""
+    normalized_snippet = normalize_tech_symbols(snippet or "")
+    filtered = [
+        term for term in terms
+        if len(term) >= 2 or (include_single_ascii and re.fullmatch(r"[a-zA-Z]", term))
+    ]
+    if not filtered:
         return []
-    matches = []
-    for term in terms:
+    matches: List[str] = []
+    for term in filtered:
         if len(term) == 1:
-            # Ranking reads pretokenized FTS evidence. Its analyzer conflates
-            # C/C++/C#, so require the exact whitespace-delimited source token.
-            if re.search(r'(?<!\S)' + re.escape(term) + r'(?!\S)', snippet, re.IGNORECASE):
+            if re.search(r"(?<!\S)" + re.escape(term) + r"(?!\S)", normalized_snippet, re.IGNORECASE):
                 matches.append(term)
             continue
-        left = r'(?<![a-zA-Z0-9_])' if re.match(r'[a-zA-Z0-9_]', term[0]) else ''
-        right = r'(?![a-zA-Z0-9_])' if re.match(r'[a-zA-Z0-9_]', term[-1]) else ''
-        if re.search(left + re.escape(term) + right, snippet, re.IGNORECASE):
+        left = r"(?<![a-zA-Z0-9_])" if re.match(r"[a-zA-Z0-9_]", term[0]) else ""
+        right = r"(?![a-zA-Z0-9_])" if re.match(r"[a-zA-Z0-9_]", term[-1]) else ""
+        if re.search(left + re.escape(term) + right, normalized_snippet, re.IGNORECASE):
             matches.append(term)
     return matches
 
 
-def highlight_terms(query: str, snippet: str, terms: Iterable[str]) -> List[str]:
-    """Choose a small set of truthful, informative overlaps for the card UI.
-
-    Promote noun/name compounds and a bounded technical glossary only when
-    the complete span occurs in both query and displayed snippet. Adjacency
-    alone does not justify joining a function word or an arbitrary verb.
+def lexical_idf_coverage(
+    text: str,
+    terms: Iterable[str],
+    vault_idf: Optional[Dict[str, float]] = None,
+) -> float:
     """
-    effective = set(terms)
-    matches = [term for term in matching_terms(snippet, effective)
-               if term not in LOW_VALUE_HIGHLIGHTS
-               and not is_weak_lexical_term(term)]
-    promoted = []
-    parts = list(jieba.tokenize(query))
-    for (left, _, left_end), (right, right_start, _) in zip(parts, parts[1:]):
-        if left_end != right_start:
-            continue
-        phrase = left + right
-        noun_pair = (_term_flag(left).startswith('n')
-                     and _term_flag(right).startswith('n'))
-        is_compound = (sorted((len(left), len(right))) == [1, 2]
-                       and (phrase in DOMAIN_COMPOUNDS
-                            or (noun_pair and not is_weak_lexical_term(left)
-                                and not is_weak_lexical_term(right))))
-        is_modified_term = (left in WEAK_STANDALONE_MODIFIERS
-                            and not is_weak_lexical_term(right)
-                            and _term_flag(right).startswith(('n', 'v'))
-                            and 2 <= len(right) <= 5)
-        if not (is_compound or is_modified_term):
-            continue
-        if not re.fullmatch(r'[\u4e00-\u9fff]+', left + right):
-            continue
-        if not effective.issuperset((left.lower(), right.lower())):
-            continue
-        if phrase in snippet and phrase not in promoted:
-            promoted.append(phrase)
+    Compute continuous IDF-weighted lexical coverage in [0, 1].
+    Prevents a single ubiquitous/generic word from claiming full lexical credit.
+    """
+    term_list = list(dict.fromkeys(terms))
+    if not term_list or not text:
+        return 0.0
+    matches = matching_terms(text, term_list, include_single_ascii=True)
+    if not matches:
+        return 0.0
+    idf_map = vault_idf or {}
+    default_idf = (max(idf_map.values()) if idf_map else 2.0)
 
-    candidates = promoted + [term for term in matches
-                             if not any(term in phrase for phrase in promoted)]
-    # The query's own order breaks ties; whole terms take priority over parts.
-    return sorted(candidates, key=lambda term: (-len(term), query.lower().find(term.lower())))[:6]
+    def _idf(t: str) -> float:
+        return max(0.15, float(idf_map.get(t, default_idf)))
+
+    total_idf = sum(_idf(t) for t in term_list)
+    if total_idf <= 0:
+        return 0.0
+    matched_idf = sum(_idf(t) for t in matches)
+    # Smooth saturation: matching most informative terms reaches 1.0,
+    # while a single weak/frequent term receives proportionate partial credit.
+    ratio = matched_idf / total_idf
+    return min(1.0, round(ratio * 1.35, 6))
+
+
+def highlight_terms(query: str, snippet: str, terms: Iterable[str]) -> List[str]:
+    """Select concise, truthful overlapping terms for card UI highlighting."""
+    matches = matching_terms(snippet, terms, include_single_ascii=False)
+    readable = list(dict.fromkeys(display_token(t) for t in matches))
+    q_lower = (query or "").lower()
+    return sorted(
+        readable,
+        key=lambda term: (-len(term), q_lower.find(term.lower()) if term.lower() in q_lower else 10**6),
+    )[:6]

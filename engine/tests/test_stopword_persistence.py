@@ -52,8 +52,8 @@ def test_stopword_api_propagates_persistence_failure(tmp_path, monkeypatch):
     def fail_save(*args):
         raise OSError("controlled persistence failure")
 
-    monkeypatch.setattr(storage, "_save_custom_stopwords", fail_save)
+    monkeypatch.setattr(storage, "_save_lexical_stats", fail_save)
     response = TestClient(main.app).post("/index/compute-stopwords", json={"vault_id": "a"})
     assert response.status_code == 500
-    assert storage.get_vault_stopwords("a") == set()
+    assert storage.get_vault_idf("a") == {}
     storage.close()

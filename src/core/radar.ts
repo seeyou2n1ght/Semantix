@@ -8,7 +8,7 @@ import { QueryChangeGate } from './query-gate';
 import { ResultStabilizer } from './result-stabilizer';
 import { mergeNoteResults, splitNoteQueries } from './note-scan';
 
-import { RadarCardItem, RadarSearchRequest, RadarSearchResponse } from '../api/types';
+import { NoteScanRequest, RadarCardItem, RadarSearchRequest, RadarSearchResponse } from '../api/types';
 
 export class RadarEngine {
     plugin: SemantixPlugin;
@@ -22,6 +22,9 @@ export class RadarEngine {
     private refreshScopeAfterSettingsChange: string | undefined;
     private requestInFlight: Promise<RadarSearchResponse | null> | null = null;
     private cursorActivityTimer: number | null = null;
+    private activeSearchTimer: number | null = null;
+    private activeSearchQuery: string = '';
+    private sessionExcludedTerms: string[] = [];
     public debouncedSearch: Debouncer<[], void>;
 
     constructor(plugin: SemantixPlugin) {
@@ -30,6 +33,14 @@ export class RadarEngine {
         this.queryGate = new QueryChangeGate();
         this.stabilizer = new ResultStabilizer();
         this.setupDebounce();
+    }
+
+    public isInActiveSearch(): boolean {
+        return this.activeSearchQuery.trim().length > 0;
+    }
+
+    public getActiveSearchQuery(): string {
+        return this.activeSearchQuery;
     }
 
     public setupDebounce() {
@@ -47,12 +58,18 @@ export class RadarEngine {
             window.clearTimeout(this.cursorActivityTimer);
             this.cursorActivityTimer = null;
         }
+        if (this.activeSearchTimer !== null) {
+            window.clearTimeout(this.activeSearchTimer);
+            this.activeSearchTimer = null;
+        }
         this.debouncedSearch?.cancel();
     }
 
     public onAutoTriggerDisabled(): void {
         this.cancelDebounceTimers();
-        if (this.activeSearch?.scope !== 'note') this.invalidateActiveSearch();
+        if (this.activeSearch?.scope !== 'note' && !this.isInActiveSearch()) {
+            this.invalidateActiveSearch();
+        }
     }
 
     public getCursorActivityExtension(): Extension {
@@ -77,13 +94,23 @@ export class RadarEngine {
         return leaf?.view instanceof MarkdownView ? leaf.view : null;
     }
 
+    private getEffectiveStopwords(): string[] {
+        const configured = (this.plugin.settings.customStopwords || '').split(/[\s,，]+/).filter(Boolean);
+        if (!this.sessionExcludedTerms.length) return configured;
+        return [...new Set([...configured, ...this.sessionExcludedTerms])];
+    }
+
     public onFileOpen(file: TFile | null): void {
-        // 同步失效当前在途请求并清理状态
+        // Keep active search results stable when user clicks a search result to open it.
+        if (this.isInActiveSearch()) {
+            return;
+        }
         this.cancelDebounceTimers();
         this.currentSearchId++;
         this.activeSearch = null;
         this.lastRenderedScope = undefined;
         this.refreshScopeAfterSettingsChange = undefined;
+        this.sessionExcludedTerms = [];
         this.clearLoading();
         this.queryGate.reset();
         this.contextEngine.reset();
@@ -96,6 +123,7 @@ export class RadarEngine {
 
         // 切换笔记时让渡微任务与渲染帧，确保 Obsidian 核心完成编辑器挂载与焦点初始化
         window.setTimeout(() => {
+            if (this.isInActiveSearch()) return;
             const activeView = this.getCurrentMarkdownView();
             if (activeView && activeView.file && activeView.file.path === file.path) {
                 void this.handleFocusTrigger(true);
@@ -108,7 +136,6 @@ export class RadarEngine {
         const wasNoteScan = this.activeSearch.scope === 'note';
         this.currentSearchId++;
         this.activeSearch = null;
-        // The gate previously admitted a request that can no longer be displayed.
         this.queryGate.reset();
         this.clearLoading();
         if (wasNoteScan) {
@@ -117,6 +144,7 @@ export class RadarEngine {
     }
 
     public onEditorChange(_editor: Editor, view: MarkdownView): void {
+        if (this.isInActiveSearch()) return;
         if (view !== this.getCurrentMarkdownView()) return;
         this.invalidateActiveSearch();
         if (this.plugin.settings.autoTrigger === false) {
@@ -127,9 +155,9 @@ export class RadarEngine {
     }
 
     public onCursorActivity(): void {
+        if (this.isInActiveSearch()) return;
         const view = this.getCurrentMarkdownView();
         if (!view || !view.file) return;
-        // Moving the cursor does not change the text of an explicit whole-note scan.
         if (this.activeSearch?.scope === 'note') return;
         this.invalidateActiveSearch();
         if (this.plugin.settings.autoTrigger === false) {
@@ -141,16 +169,165 @@ export class RadarEngine {
             window.clearTimeout(this.cursorActivityTimer);
         }
 
-        // 光标位移轻量 300ms 防抖
         this.cursorActivityTimer = window.setTimeout(() => {
             void this.handleFocusTrigger(false);
         }, 300);
     }
 
     /**
+     * 侧栏主动语义搜索（200ms 防抖）
+     */
+    public scheduleActiveSearch(query: string): void {
+        if (this.activeSearchTimer !== null) {
+            window.clearTimeout(this.activeSearchTimer);
+            this.activeSearchTimer = null;
+        }
+        const trimmed = query.trim();
+        if (!trimmed) {
+            this.clearActiveSearch();
+            return;
+        }
+        this.activeSearchQuery = trimmed;
+        this.activeSearchTimer = window.setTimeout(() => {
+            this.activeSearchTimer = null;
+            void this.triggerActiveSearch(trimmed);
+        }, 200);
+    }
+
+    /**
+     * 立即执行主动语义搜索（统一高相关列表模式）
+     */
+    public async triggerActiveSearch(query: string): Promise<void> {
+        if (this.activeSearchTimer !== null) {
+            window.clearTimeout(this.activeSearchTimer);
+            this.activeSearchTimer = null;
+        }
+        const trimmed = query.trim();
+        if (!trimmed) {
+            this.clearActiveSearch();
+            return;
+        }
+        this.activeSearchQuery = trimmed;
+        this.forEachView(view => view.setSearchInputValue?.(trimmed));
+
+        const searchId = ++this.currentSearchId;
+        this.activeSearch = null;
+        if (this.plugin.getConnectionStatus() !== 'connected') {
+            this.clearLoading();
+            this.showActiveSearchError(trimmed);
+            return;
+        }
+
+        this.activeSearch = { id: searchId, scope: 'search' };
+        this.showLoading();
+
+        const excludes = this.plugin.getExcludedPathsForQuery();
+        const contextId = `search:${searchId}`;
+        const activeFile = this.getCurrentMarkdownView()?.file;
+        const topK = Math.max(6, (this.plugin.settings.topNResults || 4) * 2);
+
+        try {
+            const response = await this.requestLatest({
+                vault_id: this.plugin.vaultId,
+                context_id: contextId,
+                query_mode: 'search',
+                context: {
+                    path: activeFile?.path,
+                    title: activeFile?.basename,
+                    text: trimmed,
+                    scope: 'focus'
+                },
+                top_k_related: topK,
+                top_k_discover: 0,
+                ranking_mode: this.plugin.settings.rankingMode || 'balanced',
+                exclude_paths: excludes,
+                custom_stopwords: this.getEffectiveStopwords(),
+                mmr_lambda: this.plugin.settings.mmrLambda ?? 0.65
+            }, searchId);
+
+            if (searchId !== this.currentSearchId) return;
+            if (!response || response.context_id !== contextId) {
+                this.showActiveSearchError(trimmed);
+                return;
+            }
+
+            this.lastRenderedScope = 'search';
+            this.renderResults(
+                response.related || [],
+                [],
+                undefined,
+                undefined,
+                trimmed,
+                response.warnings,
+                false,
+                undefined,
+                'search',
+                response.query_terms || []
+            );
+        } catch (e) {
+            console.error("Radar active search error:", e);
+            if (searchId === this.currentSearchId) this.showActiveSearchError(trimmed);
+        } finally {
+            if (searchId === this.currentSearchId) {
+                this.activeSearch = null;
+                this.clearLoading();
+            }
+        }
+    }
+
+    /**
+     * 清空主动搜索并无缝切回写作 Focus 伴随模式
+     */
+    public clearActiveSearch(): void {
+        if (this.activeSearchTimer !== null) {
+            window.clearTimeout(this.activeSearchTimer);
+            this.activeSearchTimer = null;
+        }
+        this.activeSearchQuery = '';
+        this.sessionExcludedTerms = [];
+        this.currentSearchId++;
+        this.activeSearch = null;
+        this.queryGate.reset();
+        this.stabilizer.resetAll();
+        this.clearLoading();
+        this.forEachView(view => {
+            view.setSearchInputValue?.('');
+            view.resetForContext();
+        });
+        void this.handleFocusTrigger(true);
+    }
+
+    /**
+     * 点击上下文 Chip 的 ×：在当前会话中抑制噪音词并重查
+     */
+    public excludeChipTerm(term: string): void {
+        const normalized = term.trim();
+        if (!normalized) return;
+        if (!this.sessionExcludedTerms.includes(normalized)) {
+            this.sessionExcludedTerms.push(normalized);
+        }
+        if (this.isInActiveSearch()) {
+            void this.triggerActiveSearch(this.activeSearchQuery);
+        } else {
+            void this.triggerFocusScan();
+        }
+    }
+
+    /**
+     * 点击上下文 Chip 词本身：以该词聚焦主动搜索
+     */
+    public focusChipTerm(term: string): void {
+        const normalized = term.trim();
+        if (!normalized) return;
+        this.forEachView(view => view.setSearchInputValue?.(normalized));
+        void this.triggerActiveSearch(normalized);
+    }
+
+    /**
      * 核心触发逻辑：Focus 模式
      */
     private async handleFocusTrigger(isJump: boolean = false) {
+        if (this.isInActiveSearch()) return;
         if (this.activeSearch?.scope === 'note') return;
         if (!isJump && this.plugin.settings.autoTrigger === false) {
             return;
@@ -166,7 +343,10 @@ export class RadarEngine {
             return;
         }
 
-        const isContextJump = isJump || snapshot.transitionType !== 'SAME_PARAGRAPH';
+        const isContextJump = isJump || (
+            snapshot.transitionType !== 'SAME_PARAGRAPH'
+            && snapshot.transitionType !== 'LINE_CHANGE'
+        );
         const decision = this.queryGate.evaluate(snapshot.cleanedText, isContextJump);
         if (!decision.shouldTrigger) {
             return;
@@ -180,6 +360,10 @@ export class RadarEngine {
      */
     public async triggerNoteScan() {
         this.cancelDebounceTimers();
+        if (this.isInActiveSearch()) {
+            this.activeSearchQuery = '';
+            this.forEachView(view => view.setSearchInputValue?.(''));
+        }
         const view = this.getCurrentMarkdownView();
         if (!view || !view.file) return;
 
@@ -196,6 +380,10 @@ export class RadarEngine {
 
     /** Re-run the visible scope after a search setting changes. */
     public async refreshCurrentScope() {
+        if (this.isInActiveSearch()) {
+            await this.triggerActiveSearch(this.activeSearchQuery);
+            return;
+        }
         const scope = this.refreshScopeAfterSettingsChange || this.activeSearch?.scope || this.lastRenderedScope;
         this.refreshScopeAfterSettingsChange = undefined;
         if (scope === 'note') await this.triggerNoteScan();
@@ -215,8 +403,6 @@ export class RadarEngine {
     }
 
     private async requestLatest(request: RadarSearchRequest, searchId: number): Promise<RadarSearchResponse | null> {
-        // requestUrl cannot cancel model inference. Keep one request in flight and
-        // discard superseded waiters before they reach the engine.
         if (this.requestInFlight) {
             try { await this.requestInFlight; } catch { /* The owning search reports failure. */ }
         }
@@ -230,10 +416,28 @@ export class RadarEngine {
         }
     }
 
+    private async requestLatestNoteScan(request: NoteScanRequest, searchId: number): Promise<RadarSearchResponse | null> {
+        if (this.requestInFlight) {
+            try { await this.requestInFlight; } catch { /* The owning search reports failure. */ }
+        }
+        if (searchId !== this.currentSearchId) return null;
+        const pending = this.plugin.apiClient.noteScan(request);
+        this.requestInFlight = pending;
+        try {
+            return await pending;
+        } finally {
+            if (this.requestInFlight === pending) this.requestInFlight = null;
+        }
+    }
+
     /**
      * 用户主动快捷触发“扫描当前焦点 / 选区”
      */
     public async triggerFocusScan() {
+        if (this.isInActiveSearch()) {
+            this.activeSearchQuery = '';
+            this.forEachView(view => view.setSearchInputValue?.(''));
+        }
         const view = this.getCurrentMarkdownView();
         if (!view || !view.file) return;
 
@@ -263,61 +467,90 @@ export class RadarEngine {
         this.activeSearch = { id: searchId, scope: snapshot.context.scope };
         this.showLoading();
 
-        let excludes: string[] = snapshot.context.path ? [snapshot.context.path] : [];
+        const excludes: string[] = snapshot.context.path ? [snapshot.context.path] : [];
         const extraExcludes = this.plugin.getExcludedPathsForQuery();
         for (const p of extraExcludes) {
             if (!excludes.includes(p)) excludes.push(p);
         }
 
+        const effectiveStopwords = this.getEffectiveStopwords();
+
         try {
             const queries = snapshot.context.scope === 'note'
                 ? splitNoteQueries(snapshot.cleanedText) : [snapshot.cleanedText];
-            if (snapshot.context.scope === 'note') this.showNoteScanProgress(0, queries.length);
-            const responses = [];
-            for (const [index, query] of queries.entries()) {
-                const contextId = queries.length === 1 ? snapshot.contextId : `${snapshot.contextId}#${index}`;
-                const response = await this.requestLatest({
+
+            let response: RadarSearchResponse | null = null;
+
+            if (
+                snapshot.context.scope === 'note'
+                && queries.length > 1
+                && this.plugin.apiClient.supportsNoteScanBatch()
+            ) {
+                this.showNoteScanProgress(0, queries.length);
+                response = await this.requestLatestNoteScan({
                     vault_id: this.plugin.vaultId,
-                    context_id: contextId,
-                    context: { ...snapshot.context, text: query },
+                    context_id: snapshot.contextId,
+                    path: snapshot.context.path,
+                    title: snapshot.context.title,
+                    parts: queries,
+                    tags: snapshot.context.tags,
+                    links: snapshot.context.links,
                     top_k_related: this.plugin.settings.topNResults || 4,
                     top_k_discover: this.plugin.settings.topNResults || 4,
                     ranking_mode: this.plugin.settings.rankingMode || 'balanced',
                     exclude_paths: excludes,
-                    enable_adaptive_filtering: this.plugin.isAdaptiveFilteringEffective(),
-                    custom_stopwords: (this.plugin.settings.customStopwords || '').split(/[\s,，]+/).filter(Boolean),
+                    custom_stopwords: effectiveStopwords,
                     mmr_lambda: this.plugin.settings.mmrLambda ?? 0.65
                 }, searchId);
                 if (searchId !== this.currentSearchId) return;
-                if (!response) {
+                if (!response || response.context_id !== snapshot.contextId) {
                     this.showSearchError(snapshot);
                     return;
                 }
-                if (response.context_id !== contextId) {
-                    this.showSearchError(snapshot);
-                    return;
-                }
-                responses.push(response);
-                if (snapshot.context.scope === 'note') {
-                    const currentView = this.getCurrentMarkdownView();
-                    if (!currentView || currentView.file?.path !== snapshot.context.path
-                        || this.contextEngine.captureNoteSnapshot(currentView)?.cleanedText !== snapshot.cleanedText) return;
-                    if (index + 1 < queries.length) {
-                        const partial = mergeNoteResults(responses, this.plugin.settings.topNResults || 4);
-                        this.renderResults(partial.related, partial.discover, snapshot.context.path,
-                            snapshot.context.heading, undefined, partial.warnings, true, snapshot.sourceKind);
+                this.showNoteScanProgress(queries.length, queries.length);
+            } else {
+                if (snapshot.context.scope === 'note') this.showNoteScanProgress(0, queries.length);
+                const responses: RadarSearchResponse[] = [];
+                for (const [index, query] of queries.entries()) {
+                    const contextId = queries.length === 1 ? snapshot.contextId : `${snapshot.contextId}#${index}`;
+                    const partResponse = await this.requestLatest({
+                        vault_id: this.plugin.vaultId,
+                        context_id: contextId,
+                        query_mode: 'focus',
+                        context: { ...snapshot.context, text: query },
+                        top_k_related: this.plugin.settings.topNResults || 4,
+                        top_k_discover: this.plugin.settings.topNResults || 4,
+                        ranking_mode: this.plugin.settings.rankingMode || 'balanced',
+                        exclude_paths: excludes,
+                        custom_stopwords: effectiveStopwords,
+                        mmr_lambda: this.plugin.settings.mmrLambda ?? 0.65
+                    }, searchId);
+                    if (searchId !== this.currentSearchId) return;
+                    if (!partResponse || partResponse.context_id !== contextId) {
+                        this.showSearchError(snapshot);
+                        return;
                     }
-                    this.showNoteScanProgress(index + 1, queries.length);
+                    responses.push(partResponse);
+                    if (snapshot.context.scope === 'note') {
+                        const currentView = this.getCurrentMarkdownView();
+                        if (!currentView || currentView.file?.path !== snapshot.context.path
+                            || this.contextEngine.captureNoteSnapshot(currentView)?.cleanedText !== snapshot.cleanedText) return;
+                        if (index + 1 < queries.length) {
+                            const partial = mergeNoteResults(responses, this.plugin.settings.topNResults || 4);
+                            this.renderResults(partial.related, partial.discover, snapshot.context.path,
+                                snapshot.context.heading, undefined, partial.warnings, true, snapshot.sourceKind,
+                                'focus', partResponse.query_terms || []);
+                        }
+                        this.showNoteScanProgress(index + 1, queries.length);
+                    }
                 }
+                response = responses.length === 1 ? (responses[0] ?? null)
+                    : { context_id: snapshot.contextId, ...mergeNoteResults(responses, this.plugin.settings.topNResults || 4) };
             }
-            const response = responses.length === 1 ? responses[0]
-                : { context_id: snapshot.contextId, ...mergeNoteResults(responses, this.plugin.settings.topNResults || 4) };
 
-            // 丢弃陈旧请求结果，核验请求序列号与 context_id
             if (searchId !== this.currentSearchId) {
                 return;
             }
-            // 核验当前活动视图是否仍与请求上下文相符（若用户已切换文件则丢弃渲染）
             const activeView = this.getCurrentMarkdownView();
             if (!activeView?.file || activeView.file.path !== snapshot.context.path) {
                 return;
@@ -329,7 +562,6 @@ export class RadarEngine {
 
             if (response) {
                 this.lastRenderedScope = snapshot.context.scope;
-                // Keep current cards in stable positions without retaining old evidence.
                 const stabilized = this.stabilizer.stabilize(
                     response.related || [],
                     response.discover || [],
@@ -344,7 +576,9 @@ export class RadarEngine {
                     snapshot.context.scope === 'note' ? undefined : snapshot.cleanedText,
                     response.warnings,
                     false,
-                    snapshot.sourceKind
+                    snapshot.sourceKind,
+                    'focus',
+                    response.query_terms || []
                 );
             }
         } catch (e) {
@@ -377,6 +611,22 @@ export class RadarEngine {
         });
     }
 
+    private showActiveSearchError(query: string) {
+        this.forEachView(view => {
+            view.showSearchError(() => {
+                void (async () => {
+                    try {
+                        await this.plugin.checkConnection({ silent: true });
+                        await this.triggerActiveSearch(query);
+                    } catch (error) {
+                        console.error('Semantix: Active search retry failed.', error);
+                        this.showActiveSearchError(query);
+                    }
+                })();
+            });
+        });
+    }
+
     private showSearchError(snapshot: ContextSnapshot) {
         const activeView = this.getCurrentMarkdownView();
         if (activeView?.file?.path !== snapshot.context.path) return;
@@ -404,7 +654,9 @@ export class RadarEngine {
         queryText?: string,
         warnings?: string[],
         partial = false,
-        sourceKind?: ContextSnapshot['sourceKind']
+        sourceKind?: ContextSnapshot['sourceKind'],
+        queryMode: 'focus' | 'search' = 'focus',
+        queryTerms: string[] = []
     ) {
         const matcher = this.plugin.getExclusionMatcher();
         const available = (item: RadarCardItem) => !matcher.isExcluded(item.path)
@@ -420,7 +672,9 @@ export class RadarEngine {
                 queryText,
                 warnings,
                 partial,
-                sourceKind
+                sourceKind,
+                queryMode,
+                queryTerms
             );
         });
     }
