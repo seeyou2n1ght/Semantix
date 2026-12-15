@@ -22,6 +22,22 @@ export interface ContextSnapshot {
     rawExcerpt?: string;
 }
 
+export function extractTagsFromMetadata(metadata: CachedMetadata | null | undefined): string[] {
+    const tags: string[] = [];
+    if (metadata?.tags) {
+        metadata.tags.forEach((t: TagCache) => tags.push(t.tag.replace(/^#/, '')));
+    }
+    if (metadata?.frontmatter?.tags) {
+        const fTags: unknown = metadata.frontmatter.tags;
+        if (Array.isArray(fTags)) {
+            fTags.forEach((t: unknown) => tags.push(String(t).replace(/^#/, '')));
+        } else if (typeof fTags === 'string') {
+            fTags.split(',').forEach((t: string) => tags.push(t.trim().replace(/^#/, '')));
+        }
+    }
+    return [...new Set(tags)];
+}
+
 export class ContextEngine {
     private lastFilePath: string | null = null;
     private lastHeading: string | null = null;
@@ -62,18 +78,20 @@ export class ContextEngine {
         if (isSelectionActive) {
             cleanedText = selectionClean;
             sourceKind = 'selection';
+        } else if (paragraphClean.length >= 3) {
+            sourceKind = 'paragraph';
+            cleanedText = this.windowParagraphAroundCursor(editor, cursor.line, paragraphInfo, paragraphClean, 260);
         } else {
-            // 优先以当前光标所在行作为核心语义 Focus，若当前行为空或过短则回退至整段
-            sourceKind = currentLineClean.length >= 4 ? 'line' : 'paragraph';
-            cleanedText = sourceKind === 'line' ? currentLineClean : paragraphClean;
+            sourceKind = 'line';
+            cleanedText = currentLineClean;
         }
 
         const isTooShort = cleanedText.length < 3;
         const rawExcerpt = isSelectionActive
             ? selectionClean
-            : (currentLineClean || paragraphClean || currentLineRaw.trim());
+            : (cleanedText || currentLineClean || currentLineRaw.trim());
 
-        const heading = this.findClosestHeading(editor, cursor.line, view);
+        const heading = this.findHeadingHierarchy(editor, cursor.line, view);
         const filePath = file.path;
 
         let transitionType: ContextTransitionType = 'SAME_PARAGRAPH';
@@ -97,14 +115,14 @@ export class ContextEngine {
         this.lastParagraphLine = paragraphInfo.startLine;
         this.lastCursorLine = cursor.line;
 
-        // 生成稳定的前端 context_id，选区时包含选区标记
+        // 生成稳定的前端 context_id：同段落内移动光标保持稳定，避免高频抖动
         const safeHeading = (heading || 'root').replace(/[#^[\]|{}\\/<>:;`]/g, '_');
         const contextId = isSelectionActive
             ? `${filePath}#${safeHeading}#SEL_L${cursor.line}`
-            : `${filePath}#${safeHeading}#L${cursor.line}`;
+            : `${filePath}#${safeHeading}#P${paragraphInfo.startLine}`;
 
         const metadata = view.app.metadataCache.getFileCache(file);
-        const tags = this.extractTags(metadata);
+        const tags = extractTagsFromMetadata(metadata);
         const resolved = view.app.metadataCache.resolvedLinks[filePath];
         const links = resolved ? Object.keys(resolved) : [];
 
@@ -146,7 +164,7 @@ export class ContextEngine {
         const contextId = `${filePath}#full_note`;
 
         const metadata = view.app.metadataCache.getFileCache(file);
-        const tags = this.extractTags(metadata);
+        const tags = extractTagsFromMetadata(metadata);
         const resolved = view.app.metadataCache.resolvedLinks[filePath];
         const links = resolved ? Object.keys(resolved) : [];
 
@@ -172,25 +190,6 @@ export class ContextEngine {
     }
 
     /**
-     * 统一提取笔记标签（去除 # 前缀，并兼顾 inline 与 frontmatter tags）
-     */
-    private extractTags(metadata: CachedMetadata | null | undefined): string[] {
-        const tags: string[] = [];
-        if (metadata?.tags) {
-            metadata.tags.forEach((t: TagCache) => tags.push(t.tag.replace(/^#/, '')));
-        }
-        if (metadata?.frontmatter?.tags) {
-            const fTags: unknown = metadata.frontmatter.tags;
-            if (Array.isArray(fTags)) {
-                fTags.forEach((t: unknown) => tags.push(String(t).replace(/^#/, '')));
-            } else if (typeof fTags === 'string') {
-                fTags.split(',').forEach((t: string) => tags.push(t.trim().replace(/^#/, '')));
-            }
-        }
-        return [...new Set(tags)];
-    }
-
-    /**
      * 提取光标所在段落（向上向下寻找空行边界）
      */
     private extractParagraph(editor: Editor, cursorLine: number): { text: string; startLine: number; endLine: number } {
@@ -198,7 +197,6 @@ export class ContextEngine {
         let startLine = cursorLine;
         let endLine = cursorLine;
 
-        // 向上寻找段落起始
         let curr = cursorLine - 1;
         while (curr >= 0) {
             const line = editor.getLine(curr);
@@ -208,7 +206,6 @@ export class ContextEngine {
             curr--;
         }
 
-        // 向下寻找段落结束
         curr = cursorLine + 1;
         const total = editor.lineCount();
         while (curr < total) {
@@ -223,39 +220,79 @@ export class ContextEngine {
     }
 
     /**
-     * 寻找离光标最近的 Heading：优先利用 metadataCache 二分查找，无缓存时回退向上扫描
+     * 对超长段落以光标所在行为中心截取对称语义窗口，避免语义漂移或尾部截断
      */
-    private findClosestHeading(editor: Editor, cursorLine: number, view?: MarkdownView): string | null {
+    private windowParagraphAroundCursor(
+        editor: Editor,
+        cursorLine: number,
+        paragraphInfo: { text: string; startLine: number; endLine: number },
+        cleanedFull: string,
+        maxLen: number = 260
+    ): string {
+        if (cleanedFull.length <= maxLen) {
+            return cleanedFull;
+        }
+        const lines: string[] = [];
+        for (let l = paragraphInfo.startLine; l <= paragraphInfo.endLine; l++) {
+            lines.push(cleanMarkdown(editor.getLine(l)).trim());
+        }
+        const cursorIdx = Math.max(0, Math.min(lines.length - 1, cursorLine - paragraphInfo.startLine));
+        let acc = lines[cursorIdx] || '';
+        let up = cursorIdx - 1;
+        let down = cursorIdx + 1;
+        while (acc.length < maxLen && (up >= 0 || down < lines.length)) {
+            if (up >= 0) {
+                const candidate = lines[up] ? `${lines[up]}\n${acc}` : acc;
+                if (candidate.length <= maxLen || acc.length < 80) {
+                    acc = candidate;
+                }
+                up--;
+            }
+            if (down < lines.length && acc.length < maxLen) {
+                const candidate = lines[down] ? `${acc}\n${lines[down]}` : acc;
+                if (candidate.length <= maxLen || acc.length < 80) {
+                    acc = candidate;
+                }
+                down++;
+            }
+        }
+        return acc.length > maxLen ? acc.slice(0, maxLen).trim() : acc.trim();
+    }
+
+    /**
+     * 构建光标处的完整标题层级栈（如 "H1 > H2 > H3"），与索引端 chunker 完全对称
+     */
+    private findHeadingHierarchy(editor: Editor, cursorLine: number, view?: MarkdownView): string | null {
+        const stack: Array<{ level: number; heading: string }> = [];
         if (view && view.file) {
             const cache = view.app.metadataCache.getFileCache(view.file);
             const headings = cache?.headings;
             if (headings && headings.length > 0) {
-                let low = 0;
-                let high = headings.length - 1;
-                let candidate: string | null = null;
-                while (low <= high) {
-                    const mid = (low + high) >> 1;
-                    const h = headings[mid];
-                    if (h && h.position.start.line <= cursorLine) {
-                        candidate = h.heading;
-                        low = mid + 1;
-                    } else {
-                        high = mid - 1;
+                for (const h of headings) {
+                    if (h.position.start.line > cursorLine) break;
+                    while (stack.length > 0 && stack[stack.length - 1]!.level >= h.level) {
+                        stack.pop();
                     }
+                    stack.push({ level: h.level, heading: h.heading.trim() });
                 }
-                return candidate;
+                return stack.length > 0 ? stack.map(item => item.heading).join(' > ') : null;
             }
         }
 
-        // 回退逻辑：向上扫描最多 100 行，避免大文档无限回退
-        const minLine = Math.max(0, cursorLine - 100);
-        for (let l = cursorLine; l >= minLine; l--) {
+        // 回退逻辑：向上扫描最多 150 行重建标题层级
+        const minLine = Math.max(0, cursorLine - 150);
+        for (let l = minLine; l <= cursorLine; l++) {
             const line = editor.getLine(l).trim();
-            if (line.startsWith('#')) {
-                const match = line.match(/^#+\s+(.+)$/);
-                if (match && match[1]) return match[1].trim();
+            const match = line.match(/^(#{1,6})\s+(.+)$/);
+            if (match && match[1] && match[2]) {
+                const level = match[1].length;
+                const heading = match[2].trim();
+                while (stack.length > 0 && stack[stack.length - 1]!.level >= level) {
+                    stack.pop();
+                }
+                stack.push({ level, heading });
             }
         }
-        return null;
+        return stack.length > 0 ? stack.map(item => item.heading).join(' > ') : null;
     }
 }

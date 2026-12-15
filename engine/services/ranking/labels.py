@@ -10,53 +10,25 @@ class LabelResolver:
     """
 
     @staticmethod
-    def resolve_related_labels(feat: CandidateFeatures) -> List[str]:
-        labels: List[str] = []
-
-        # 1. 潜在双链 (优先级最高)
+    def _resolve(feat: CandidateFeatures, island_score: float, island_threshold: float) -> List[str]:
         if feat.is_title_mentioned and feat.relevance_score >= ranking_config.LABEL_MISSING_LINK_MIN_REL:
-            labels.append("MISSING_LINK")
-        # 2. 孤岛唤醒
-        elif feat.is_island and feat.relevance_score >= 0.50:
-            labels.append("ISLAND_WAKE")
-        # 3. 共同概念桥梁
-        elif feat.shared_links_count > 0 and not feat.is_direct_link:
+            return ["MISSING_LINK"]
+        if feat.is_island and island_score >= island_threshold:
+            return ["ISLAND_WAKE"]
+        if feat.shared_links_count > 0 and not feat.is_direct_link:
             if feat.concept_bridge_target:
-                labels.append(f"CONCEPT_BRIDGE:{feat.concept_bridge_target}")
-            else:
-                labels.append("CONCEPT_BRIDGE")
-        # 4. 跨顶层目录跨域
-        elif feat.is_cross_domain and feat.relevance_score >= ranking_config.LABEL_CROSS_DOMAIN_MIN_REL:
-            labels.append("CROSS_DOMAIN")
-        # 5. 标签关联
-        elif feat.tag_overlap > 0:
-            labels.append("TOPIC_TAG")
+                return [f"CONCEPT_BRIDGE:{feat.concept_bridge_target}"]
+            return ["CONCEPT_BRIDGE"]
+        if feat.is_cross_domain and feat.relevance_score >= ranking_config.LABEL_CROSS_DOMAIN_MIN_REL:
+            return ["CROSS_DOMAIN"]
+        if feat.tag_overlap > 0:
+            return ["TOPIC_TAG"]
+        return []
 
-        # 严格遵守单卡至多 1 个徽章，不输出空洞兜底标签
-        return labels[:1]
+    @staticmethod
+    def resolve_related_labels(feat: CandidateFeatures) -> List[str]:
+        return LabelResolver._resolve(feat, feat.relevance_score, 0.50)
 
     @staticmethod
     def resolve_discover_labels(feat: CandidateFeatures) -> List[str]:
-        labels: List[str] = []
-
-        # 1. 潜在双链
-        if feat.is_title_mentioned and feat.relevance_score >= ranking_config.LABEL_MISSING_LINK_MIN_REL:
-            labels.append("MISSING_LINK")
-        # 2. 孤岛唤醒
-        elif feat.is_island and feat.discover_score >= 0.40:
-            labels.append("ISLAND_WAKE")
-        # 3. 共同概念桥梁
-        elif feat.shared_links_count > 0 and not feat.is_direct_link:
-            if feat.concept_bridge_target:
-                labels.append(f"CONCEPT_BRIDGE:{feat.concept_bridge_target}")
-            else:
-                labels.append("CONCEPT_BRIDGE")
-        # 4. 跨域灵感 (不同顶层分类目录)
-        elif feat.is_cross_domain and feat.relevance_score >= ranking_config.LABEL_CROSS_DOMAIN_MIN_REL:
-            labels.append("CROSS_DOMAIN")
-        # 5. 标签关联
-        elif feat.tag_overlap > 0:
-            labels.append("TOPIC_TAG")
-
-        # 严格遵守单卡至多 1 个徽章，不输出空洞兜底标签
-        return labels[:1]
+        return LabelResolver._resolve(feat, feat.discover_score, 0.40)

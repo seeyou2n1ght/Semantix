@@ -12,8 +12,13 @@ reranking = importlib.import_module("services.reranker_service")
 
 def test_explicit_model_selection(monkeypatch):
     monkeypatch.delenv("SEMANTIX_RERANKER_MODEL", raising=False)
+    monkeypatch.delenv("SEMANTIX_MODEL_PROFILE", raising=False)
+    monkeypatch.setattr(reranking.device_manager, "get_preferred_device", lambda: "cuda")
     assert RerankerService().model_name == DEFAULT_RERANKER_MODEL
+    monkeypatch.setattr(reranking.device_manager, "get_preferred_device", lambda: "cpu")
+    assert RerankerService().model_name == LEGACY_RERANKER_MODEL
     monkeypatch.setenv("SEMANTIX_RERANKER_MODEL", LEGACY_RERANKER_MODEL)
+    monkeypatch.setattr(reranking.device_manager, "get_preferred_device", lambda: "cuda")
     assert RerankerService().model_name == LEGACY_RERANKER_MODEL
     monkeypatch.setenv("SEMANTIX_RERANKER_MODEL", "unknown/model")
     with pytest.raises(ValueError, match="SEMANTIX_RERANKER_MODEL"):
@@ -64,7 +69,7 @@ def test_health_exposes_reranker_state_without_breaking_semantic_health(monkeypa
 def test_downloader_uses_shared_selection_and_reports_partial_failure(monkeypatch, capsys, failure):
     import scripts.download_models as downloader
     monkeypatch.setenv("SEMANTIX_RERANKER_MODEL", LEGACY_RERANKER_MODEL)
-    def embedding(model):
+    def embedding(model, **kwargs):
         if failure == "embedding": raise RuntimeError("controlled")
     def reranker(model, **kwargs):
         assert model == LEGACY_RERANKER_MODEL

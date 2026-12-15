@@ -119,16 +119,16 @@ def test_multi_vault_stopwords_isolation(tmp_path):
     assert storage.get_vault_stopwords("vault_A") == {"新词"}
 
 
-def test_stopword_threshold_uses_ceiling_document_frequency():
-    """30% 阈值必须向上取整，避免 7 篇语料中仅出现 2 次的词被误判为噪音。"""
+def test_continuous_idf_suppresses_high_df_terms_and_extracts_domain_terms():
+    """高频泛化词获得更低连续 IDF 权重，同时提取 Vault 标题/双链作为领域词典。"""
     rows = [
-        {"path": "1.md", "text": "alpha beta"},
-        {"path": "2.md", "text": "alpha beta"},
-        {"path": "3.md", "text": "beta gamma"},
-        {"path": "4.md", "text": "delta"},
-        {"path": "5.md", "text": "epsilon"},
-        {"path": "6.md", "text": "zeta"},
-        {"path": "7.md", "text": "theta"},
+        {"path": "架构/最终一致性.md", "text": "alpha beta", "full_path": "架构 > 最终一致性", "links": ["幂等性.md"]},
+        {"path": "2.md", "text": "alpha beta", "full_path": "2", "links": []},
+        {"path": "3.md", "text": "beta gamma", "full_path": "3", "links": []},
+        {"path": "4.md", "text": "beta delta", "full_path": "4", "links": []},
+        {"path": "5.md", "text": "beta epsilon", "full_path": "5", "links": []},
+        {"path": "6.md", "text": "zeta", "full_path": "6", "links": []},
+        {"path": "7.md", "text": "theta", "full_path": "7", "links": []},
     ]
     query = MagicMock()
     query.where.return_value = query
@@ -141,11 +141,14 @@ def test_stopword_threshold_uses_ceiling_document_frequency():
     storage._escape_sql_string.return_value = "vault"
     index_svc = IndexService(storage=storage, embedding_svc=MagicMock())
 
-    details = index_svc.compute_vault_stopword_details("vault")
-
-    assert details["words"] == ["beta"]
-    storage.set_vault_stopwords.assert_called_once_with("vault", ["beta"])
-    assert details == {"words": ["beta"], "total_docs": 7, "min_doc_freq": 3, "threshold": 0.3}
+    stats = index_svc.compute_vault_lexical_stats("vault")
+    assert stats["total_docs"] == 7
+    args = storage.set_vault_lexical_stats.call_args.args
+    vault_id, idf_map, domain_terms, total_docs = args
+    assert vault_id == "vault" and total_docs == 7
+    assert idf_map["gamma"] > idf_map["beta"]
+    assert "最终一致性" in domain_terms
+    assert "幂等性" in domain_terms
 
 
 def test_database_optimization_keeps_recent_versions_and_unverified_files():

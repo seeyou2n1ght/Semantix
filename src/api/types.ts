@@ -32,7 +32,6 @@ export interface IndexStatusResponse {
     total_notes: number;
     last_updated?: string;
     vault_id?: string;
-    vault_stopwords?: string[];
 }
 
 export interface IndexPathsResponse {
@@ -47,10 +46,23 @@ export interface ClearIndexRequestResponse {
     scope: string;
 }
 
-export interface ClearIndexConfirmResponse {
+export interface RecreateSchemaRequestResponse {
     status: string;
     message: string;
-    cleared_at: string;
+    confirmation_token: string;
+    target_dim: number;
+    affected_vaults: string[];
+    reason: string;
+}
+
+export interface MaintenanceResponse {
+    status: string;
+    message?: string;
+    bytes_before?: number;
+    bytes_after?: number;
+    versions_removed?: number;
+    compacted?: boolean;
+    grace_seconds?: number | null;
 }
 
 // --- Radar Dual Stream Types ---
@@ -69,13 +81,29 @@ export interface RadarSearchRequest {
     vault_id: string;
     context_id: string;
     context: RadarContext;
+    query_mode?: 'focus' | 'search';
     top_k_related?: number;
     top_k_discover?: number;
     ranking_mode?: 'fast' | 'balanced' | 'high_quality';
     exclude_paths?: string[];
     mmr_lambda?: number;
-    enable_adaptive_filtering?: boolean;
     custom_stopwords?: string[];
+}
+
+export interface NoteScanRequest {
+    vault_id: string;
+    context_id: string;
+    path?: string;
+    title?: string;
+    parts: string[];
+    tags?: string[];
+    links?: string[];
+    top_k_related?: number;
+    top_k_discover?: number;
+    ranking_mode?: 'fast' | 'balanced' | 'high_quality';
+    exclude_paths?: string[];
+    custom_stopwords?: string[];
+    mmr_lambda?: number;
 }
 
 export interface RadarCardItem {
@@ -95,6 +123,8 @@ export interface RadarSearchResponse {
     related: RadarCardItem[];
     discover: RadarCardItem[];
     warnings?: string[];
+    query_terms?: string[];
+    query_mode?: 'focus' | 'search';
 }
 
 export interface HealthResponse {
@@ -103,11 +133,17 @@ export interface HealthResponse {
     engine_version?: string;
     api_version?: string;
     capabilities?: string[];
+    model_profile?: string;
     embedding_model?: string;
+    embedding_dim?: number;
+    embedding_precision?: string;
     reranker_model?: string;
     reranker_revision?: string | null;
     reranker_status?: 'not_loaded' | 'loading' | 'ready' | 'error';
     reranker_device?: string | null;
+    reranker_precision?: string | null;
     index_version?: string;
+    requires_rebuild?: boolean;
+    schema_error?: string | null;
 }
 

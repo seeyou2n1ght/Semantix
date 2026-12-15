@@ -14,16 +14,17 @@ from contextlib import asynccontextmanager
 
 # Local imports
 from models import (
-    IndexDocument,
     BatchIndexRequest,
     DeleteIndexRequest,
     IndexStatusResponse,
     IndexPathsResponse,
     MetricsResponse,
     ClearIndexConfirmRequest,
+    RecreateSchemaConfirmRequest,
     MaintenanceRequest,
     RadarSearchRequest,
     RadarSearchResponse,
+    NoteScanRequest,
     RadarCardItem,
 )
 from services.embedding_service import embedding_service
@@ -58,27 +59,26 @@ METRICS = {
 }
 
 _pending_clear_requests: Dict[str, Dict] = {}
+_pending_recreate_requests: Dict[str, Dict] = {}
 
 # --- Watchdog Configuration ---
 LAST_ACTIVITY = time.time()
 PARENT_PID = int(os.getenv("SEMANTIX_PARENT_PID", "0"))
-WATCHDOG_INTERVAL = 10  # µúÇµƒÑÚóæþÄç (þºÆ´╝îµø┤Õ┐½ÕôìÕ║ö Obsidian ÚÇÇÕç║)
-ACTIVITY_TIMEOUT = int(os.getenv("SEMANTIX_WATCHDOG_TIMEOUT", "600"))  # µùáÕôìÕ║öÞç¬µØÇÚÿêÕÇ╝ (þºÆ, <=0 ÕêÖþªüþö¿)
+WATCHDOG_INTERVAL = 10  # Parent/heartbeat check interval in seconds
+ACTIVITY_TIMEOUT = int(os.getenv("SEMANTIX_WATCHDOG_TIMEOUT", "600"))  # Idle shutdown timeout in seconds (<=0 disables)
 
 def is_process_running(pid: int) -> bool:
-    """ÞÀ¿Õ╣│ÕÅ░µúÇµƒÑÞ┐øþ¿ïµÿ»ÕÉªõ╗ìÕ£¿Þ┐ÉÞíî (þ▓¥ÕçåÕêñÕ«ÜÕ¡ÿµ┤╗µÇü)"""
+    """Cross-platform check for whether a parent PID is still alive."""
     if pid <= 0:
         return False
-        
-    # Windows Õ╣│ÕÅ░Õ«×þÄ░
+
     if os.name == 'nt':
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             return False
         try:
-            # Õ┐àÚí╗µúÇµƒÑÚÇÇÕç║õ╗úþáü´╝ÜSTILL_ACTIVE = 259 (0x103)
-            # ÞïÑþêÂÞ┐øþ¿ïÕÀ▓Þó½þ╗ôµØƒ´╝îÕÅÑµƒäÕ£¿Õ«îÕà¿ÚöÇµ»üÕëìÕÅ»Þâ¢õ╗ìþäÂÕÅ»Õ╝Ç´╝îõ¢å exit_code þ╗Øõ©ìµÿ» STILL_ACTIVE
+            # STILL_ACTIVE = 259 (0x103); handles can remain open briefly after process exit.
             exit_code = ctypes.c_ulong()
             if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return exit_code.value == 259
@@ -86,33 +86,29 @@ def is_process_running(pid: int) -> bool:
         finally:
             ctypes.windll.kernel32.CloseHandle(handle)
     else:
-        # Unix Õ╣│ÕÅ░Õ«×þÄ░
         try:
             os.kill(pid, 0)
             return True
         except PermissionError:
-            # Þ┐øþ¿ïÕ¡ÿÕ£¿õ¢åµùáµØâÚÖÉÕÅæÚÇüõ┐íÕÅÀ
             return True
         except OSError:
             return False
 
 def watchdog():
-    """ÕÉÄÕÅ░þøæµÄºþ║┐þ¿ï´╝ÜµúÇµƒÑÕ┐âÞÀ│ÞÂàµùÂµêûþêÂÞ┐øþ¿ïµÂêÕñ▒"""
+    """Background monitor: shuts down sidecar when parent exits or heartbeat times out."""
     global LAST_ACTIVITY
     logger.info("Watchdog monitoring started (Interval: %ds, Timeout: %ds, Parent PID: %d)", WATCHDOG_INTERVAL, ACTIVITY_TIMEOUT, PARENT_PID)
-    
+
     while True:
         time.sleep(WATCHDOG_INTERVAL)
         now = time.time()
-        
-        # 1. µúÇµƒÑþêÂÞ┐øþ¿ïÕ¡ÿµ┤╗ (õ╝ÿÕàêÕêñÕ«Ü Obsidian µÿ»ÕÉªÚÇÇÕç║/Õ┤®µ║â)
+
         if PARENT_PID > 0:
             if not is_process_running(PARENT_PID):
                 logger.warning("Parent process (PID %d) terminated. Sidecar initiating graceful self-shutdown...", PARENT_PID)
                 os.kill(os.getpid(), signal.SIGTERM)
                 break
 
-        # 2. µúÇµƒÑÕ┐âÞÀ│ÞÂàµùÂ (ÞïÑÚàìþ¢«õ║åµ£ëµòêµ¡úµò░ÞÂàµùÂ)
         if ACTIVITY_TIMEOUT > 0 and (now - LAST_ACTIVITY > ACTIVITY_TIMEOUT):
             logger.warning("Heartbeat timeout (%ds). Sidecar initiating self-shutdown...", ACTIVITY_TIMEOUT)
             os.kill(os.getpid(), signal.SIGTERM)
@@ -123,29 +119,27 @@ def verify_token(x_semantix_token: str | None = Header(default=None)):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-ENGINE_VERSION = "0.13.0"
-API_VERSION = "1"
-INDEX_VERSION = "1"
+ENGINE_VERSION = "0.14.0"
+API_VERSION = "2"
+INDEX_VERSION = "2"
 
 def maintenance_worker() -> None:
-    """ÕÉÄÕÅ░Õ«ÜµùÂþ╗┤µèñõ╗╗Õèí´╝Üµ©àþÉåÞ┐çµ£ƒþëêµ£¼´╝îõ╝ÿÕîûþúüþøÿþ®║Úù┤"""
+    """Periodic 24h storage optimization worker; defers first run so startup avoids I/O contention."""
     logger.info("Maintenance worker started.")
-    last_run = 0.0
+    last_run = time.time()
     while True:
+        time.sleep(1800)
         try:
-            # µ»Å 24 Õ░ÅµùÂµëºÞíîõ©Çµ¼í (86400 þºÆ)
             now = time.time()
             if now - last_run > 86400:
                 retention = int(METRICS.get("current_retention_days", 7))
                 storage.optimize_database(retention_days=retention)
+                storage.ensure_query_indices()
                 METRICS["last_maintenance_at"] = datetime.now().isoformat()
                 METRICS["db_size_bytes"] = storage.get_storage_metrics()
                 last_run = now
         except Exception as e:
             logger.error("Error in maintenance worker: %s", e)
-
-        # µ»Å 30 ÕêåÚÆƒµúÇµƒÑõ©Çµ¼íµÿ»ÕÉªÚ£ÇÞªüµëºÞíî´╝êÚü┐ÕàìÚò┐µ£ƒÕìáþö¿ CPU´╝ë
-        time.sleep(1800)
 
 
 @asynccontextmanager
@@ -213,44 +207,58 @@ def health_check():
         "reranker_revision": reranker_service.model_revision,
         "reranker_status": reranker_service.status,
         "reranker_device": reranker_service.active_device,
+        "reranker_precision": getattr(reranker_service, "precision", "fp32"),
     }
-    capabilities = ["adaptive_lexical_soft_discount", "vault_indexed_paths"]
+    profile_info = {
+        "model_profile": getattr(embedding_service, "profile_name", "unknown"),
+        "embedding_dim": getattr(embedding_service, "configured_dim", 512),
+        "embedding_precision": getattr(embedding_service, "precision", "fp32"),
+        "requires_rebuild": bool(getattr(storage, "schema_incompatible_reason", None)),
+        "schema_error": getattr(storage, "schema_incompatible_reason", None),
+    }
+    capabilities = [
+        "vault_indexed_paths",
+        "continuous_idf",
+        "query_mode",
+        "note_scan_batch",
+        "schema_recreate",
+    ]
 
-    if embedding_service.load_error is not None:
-        return {
-            **reranker_info,
-            "capabilities": capabilities,
-            "status": "error",
-            "message": "Embedding model failed to load. Check the engine logs and restart after correcting the cause.",
-            "engine_version": ENGINE_VERSION,
-            "api_version": API_VERSION,
-            "embedding_model": embedding_service.model_name,
-            "index_version": INDEX_VERSION,
-            "hardware": hardware_info,
-        }
-    if not embedding_service.is_ready:
-        return {
-            **reranker_info,
-            "capabilities": capabilities,
-            "status": "loading",
-            "message": "Model is loading...",
-            "engine_version": ENGINE_VERSION,
-            "api_version": API_VERSION,
-            "embedding_model": embedding_service.model_name,
-            "index_version": INDEX_VERSION,
-            "hardware": hardware_info,
-        }
-    return {
+    base_payload = {
         **reranker_info,
+        **profile_info,
         "capabilities": capabilities,
-        "status": "ok",
-        "message": ("Semantix backend is ready." if reranker_service.is_ready else
-                    f"Semantic retrieval is ready; reranker is {reranker_service.status}. Reranking requests use degraded semantic results until it is ready."),
         "engine_version": ENGINE_VERSION,
         "api_version": API_VERSION,
         "embedding_model": embedding_service.model_name,
         "index_version": INDEX_VERSION,
         "hardware": hardware_info,
+    }
+
+    if embedding_service.load_error is not None:
+        return {
+            **base_payload,
+            "status": "error",
+            "message": "Embedding model failed to load. Check the engine logs and restart after correcting the cause.",
+        }
+    if not embedding_service.is_ready:
+        return {
+            **base_payload,
+            "status": "loading",
+            "message": "Model is loading...",
+        }
+    return {
+        **base_payload,
+        "status": "ok",
+        "message": (
+            profile_info["schema_error"]
+            if profile_info["requires_rebuild"]
+            else (
+                "Semantix backend is ready."
+                if reranker_service.is_ready
+                else f"Semantic retrieval is ready; reranker is {reranker_service.status}. Reranking requests use degraded semantic results until it is ready."
+            )
+        ),
     }
 
 
@@ -289,22 +297,33 @@ def get_indexed_paths(vault_id: str = "default"):
 
 @app.get("/metrics", response_model=MetricsResponse, tags=["Status"])
 def get_metrics(vault_id: Optional[str] = None):
-    # Õ«×µùÂÕêÀµû░µò░µì«Õ║ôÕñºÕ░Åµîçµáç
     METRICS["db_size_bytes"] = storage.get_storage_metrics()
     return MetricsResponse(**{**METRICS, "total_indexed_docs": storage.count_notes(vault_id)})
 
 @app.post("/maintenance/run", tags=["Maintenance"])
 def run_maintenance(request: Optional[MaintenanceRequest] = None):
-    """Run physical maintenance with the requested or current retention period."""
+    """Run physical maintenance with the requested retention period, or safe 60s grace reclaim when reclaim_now=True."""
     try:
         retention_days = request.retention_days if request is not None else int(METRICS["current_retention_days"])
-        storage.optimize_database(retention_days=retention_days)
+        reclaim_now = bool(request.reclaim_now) if request is not None else False
+        if reclaim_now:
+            stats = storage.optimize_database(retention_days=retention_days, grace_seconds=60) or {}
+        else:
+            stats = storage.optimize_database(retention_days=retention_days) or {}
         METRICS["current_retention_days"] = retention_days
         
         METRICS["last_maintenance_at"] = datetime.now().isoformat()
         METRICS["db_size_bytes"] = storage.get_storage_metrics()
         
-        return {"status": "ok", "message": "Manual maintenance completed."}
+        return {
+            "status": "ok",
+            "message": "Manual maintenance completed.",
+            "bytes_before": stats.get("bytes_before", METRICS["db_size_bytes"]),
+            "bytes_after": stats.get("bytes_after", METRICS["db_size_bytes"]),
+            "versions_removed": stats.get("versions_removed", 0),
+            "compacted": stats.get("compacted", False),
+            "grace_seconds": stats.get("grace_seconds", 60 if reclaim_now else None),
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -317,7 +336,6 @@ def batch_index(request: BatchIndexRequest, background_tasks: BackgroundTasks):
 
     start = time.perf_counter()
 
-    # ÕçåÕñçµûçµíúµò░µì«´╝êõ©ìÕ£¿µ¡ñÕñä encode´╝îupsert_documents ÕåàÚâ¿µîë chunk þ▓ÆÕ║ª encode´╝ë
     data_to_insert = [
         {
             "vault_id": doc.vault_id,
@@ -331,9 +349,12 @@ def batch_index(request: BatchIndexRequest, background_tasks: BackgroundTasks):
 
     try:
         upsert_res = index_service.upsert_documents(data_to_insert)
-        # 标记 FTS 脏位，由节流逻辑决定是否真正 rebuild
+        # 标记 FTS 与 Vault 连续 IDF 脏位，由节流后台任务异步刷新
         storage.mark_fts_dirty()
         background_tasks.add_task(storage.maybe_rebuild_fts_index)
+        for vid in {doc.vault_id for doc in request.documents if doc.vault_id}:
+            index_service.mark_vault_lexical_dirty(vid)
+        background_tasks.add_task(index_service.maybe_refresh_vault_lexical_stats)
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Database insertion failed: {str(e)}"
@@ -367,6 +388,8 @@ def delete_index(request: DeleteIndexRequest, background_tasks: BackgroundTasks)
         storage.delete_by_paths(request.vault_id, request.paths)
         storage.mark_fts_dirty()
         background_tasks.add_task(storage.maybe_rebuild_fts_index)
+        index_service.mark_vault_lexical_dirty(request.vault_id)
+        background_tasks.add_task(index_service.maybe_refresh_vault_lexical_stats)
         return {"status": "success", "deleted": len(request.paths)}
     except Exception as e:
         raise HTTPException(
@@ -454,13 +477,80 @@ def confirm_clear_index(request: ClearIndexConfirmRequest):
     }
 
 
+@app.post("/index/recreate-schema/request", tags=["Index"])
+def request_recreate_schema():
+    """
+    Step 1: Request explicit schema recreation when vector dimensions are incompatible.
+    Refuses with 409 if the active table schema is already compatible.
+    """
+    reason = getattr(storage, "schema_incompatible_reason", None)
+    if not reason:
+        raise HTTPException(
+            status_code=409,
+            detail="Index schema is already compatible; schema recreation is not permitted.",
+        )
+
+    token = secrets.token_urlsafe(16)
+    affected_vaults = storage.get_all_vault_ids()
+    _pending_recreate_requests[token] = {
+        "target_dim": embedding_service.configured_dim,
+        "created_at": datetime.now(),
+        "expires_at": datetime.now() + timedelta(minutes=5),
+    }
+    logger.warning(
+        "Schema recreation requested (target_dim=%d, affected_vaults=%d). Token: %s...",
+        embedding_service.configured_dim,
+        len(affected_vaults),
+        token[:8],
+    )
+    return {
+        "status": "confirmation_required",
+        "message": "Recreating the vector table drops existing incompatible embeddings for all vaults sharing this database.",
+        "confirmation_token": token,
+        "target_dim": embedding_service.configured_dim,
+        "affected_vaults": affected_vaults,
+        "reason": reason,
+    }
+
+
+@app.post("/index/recreate-schema/confirm", tags=["Index"])
+def confirm_recreate_schema(request: RecreateSchemaConfirmRequest):
+    """
+    Step 2: Confirm explicit schema recreation with the issued single-use token.
+    """
+    reason = getattr(storage, "schema_incompatible_reason", None)
+    if not reason:
+        raise HTTPException(
+            status_code=409,
+            detail="Index schema is already compatible; schema recreation is not permitted.",
+        )
+
+    pending = _pending_recreate_requests.pop(request.confirmation_token, None)
+    if not pending:
+        raise HTTPException(status_code=400, detail="Invalid or expired confirmation token")
+    if datetime.now() > pending["expires_at"]:
+        raise HTTPException(status_code=400, detail="Confirmation token expired")
+
+    target_dim = int(pending["target_dim"])
+    storage.recreate_table_for_dim(target_dim)
+    METRICS["db_size_bytes"] = storage.get_storage_metrics()
+    logger.warning(
+        "Schema recreated for dim=%d by token %s... at %s",
+        target_dim,
+        request.confirmation_token[:8],
+        datetime.now(),
+    )
+    return {
+        "status": "success",
+        "message": f"Index table recreated for {target_dim}d vectors.",
+        "dim": storage.dim,
+        "recreated_at": datetime.now().isoformat(),
+    }
+
+
 @app.post("/search/radar", response_model=RadarSearchResponse, tags=["Search"])
 def radar_search(request: RadarSearchRequest):
-    """
-    Semantix Radar µá©Õ┐âÕÅîµÁüþ½»þé╣´╝Ü
-    ÕÉîµùÂÞ«íþ«ù Related (Õ╝║þø©Õà│) õ©Ä Discover (µäÅÕñûÕà│Þüö) õ©ñÞÀ»þ╗ôµ×£´╝î
-    þö▒Õëìþ½»þöƒµêÉ context_id Õ╣ÂÕÄƒµáÀ Echo´╝îµö»µîü fast / balanced / high_quality þ▓¥µÄÆÒÇé
-    """
+    """Primary dual-stream Radar endpoint returning Related and Discover results."""
     start = time.perf_counter()
     ctx = request.context
     query_text = ctx.text.strip() if ctx.text else ""
@@ -487,6 +577,7 @@ def radar_search(request: RadarSearchRequest):
             top_k_discover=request.top_k_discover or 4,
             ranking_mode=request.ranking_mode or "balanced",
             mmr_lambda=request.mmr_lambda if request.mmr_lambda is not None else 0.65,
+            query_mode=request.query_mode,
         )
     except Exception as e:
         logger.error("Radar search failed: %s", e)
@@ -502,7 +593,56 @@ def radar_search(request: RadarSearchRequest):
         context_id=request.context_id,
         related=[RadarCardItem(**item) for item in radar_result.get("related", [])],
         discover=[RadarCardItem(**item) for item in radar_result.get("discover", [])],
+        query_terms=radar_result.get("query_terms", []),
+        query_mode=radar_result.get("query_mode", request.query_mode),
         warnings=radar_result.get("warnings", []),
+    )
+
+
+@app.post("/search/note-scan", response_model=RadarSearchResponse, tags=["Search"])
+def note_scan_search(request: NoteScanRequest):
+    """单次批量全篇扫描，聚合多段共识度并在 Discover 合并池上执行全局 MMR。"""
+    start = time.perf_counter()
+    if not request.parts:
+        return RadarSearchResponse(
+            context_id=request.context_id,
+            related=[],
+            discover=[],
+            query_terms=[],
+            query_mode="focus",
+        )
+    try:
+        scan_result = radar_pipeline.execute_note_scan(
+            vault_id=request.vault_id,
+            parts=request.parts,
+            current_path=request.path,
+            title=request.title,
+            current_tags=request.tags,
+            current_links=request.links,
+            exclude_paths=request.exclude_paths,
+            top_k_related=request.top_k_related or 4,
+            top_k_discover=request.top_k_discover or 4,
+            ranking_mode=request.ranking_mode or "balanced",
+            mmr_lambda=request.mmr_lambda if request.mmr_lambda is not None else 0.65,
+            custom_stopwords=request.custom_stopwords,
+        )
+    except Exception as e:
+        logger.error("Note scan search failed: %s", e)
+        raise HTTPException(status_code=500, detail=f"Note scan failed: {str(e)}")
+
+    duration_ms = (time.perf_counter() - start) * 1000
+    METRICS["total_searches"] += 1
+    METRICS["last_search_at"] = datetime.now().isoformat()
+    METRICS["last_search_ms"] = duration_ms
+    logger.info("Note scan [%s] (%d parts) completed in %.2fms", request.context_id, len(request.parts), duration_ms)
+
+    return RadarSearchResponse(
+        context_id=request.context_id,
+        related=[RadarCardItem(**item) for item in scan_result.get("related", [])],
+        discover=[RadarCardItem(**item) for item in scan_result.get("discover", [])],
+        query_terms=scan_result.get("query_terms", []),
+        query_mode="focus",
+        warnings=scan_result.get("warnings", []),
     )
 
 
@@ -519,9 +659,10 @@ def compute_stopwords_api(request: MaintenanceRequest):
 
 @app.post("/index/rebuild-fts", tags=["Index"])
 def rebuild_fts_api():
-    """全量重构完成后显式触发 FTS 倒排索引构建，无需等待后台 30s 节流"""
+    """全量重构完成后显式触发 FTS 倒排索引与 Vault 连续 IDF 词法统计构建"""
     try:
         storage.rebuild_fts_index()
+        index_service.refresh_all_vault_lexical_stats()
         return {"status": "success", "message": "FTS inverted index rebuilt successfully."}
     except Exception as e:
         logger.error("Explicit rebuild FTS failed: %s", e)

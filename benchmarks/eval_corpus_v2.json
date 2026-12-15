@@ -1,0 +1,687 @@
+{
+  "schema_version": 2,
+  "description": "45-query multi-scenario evaluation corpus covering Focus paragraphs, active search, bilingual/code symbols, paraphrases, hard negatives, and 2-hop/cross-domain Discover.",
+  "documents": [
+    {
+      "id": "n01",
+      "path": "后端/分布式/最终一致性与事件溯源.md",
+      "tags": ["分布式", "架构", "一致性"],
+      "links": ["后端/分布式/幂等性设计.md", "后端/消息队列/Kafka顺序消费.md"],
+      "text": "# 最终一致性与事件溯源\n\n## 核心原理\n订单服务写入主库后，通过本地消息表投递到消息队列，异步更新只读副本。\n\n短时间内副本可能读到旧状态，但在没有新写入且消息最终送达的前提下，所有节点会收敛到一致状态。\n\n## 版本号防乱序\n消费者必须校验单调递增的版本号，丢弃过期事件，避免网络抖动导致的回退覆盖。"
+    },
+    {
+      "id": "n02",
+      "path": "后端/分布式/幂等性设计.md",
+      "tags": ["分布式", "可靠性"],
+      "links": ["后端/数据库/唯一索引约束.md"],
+      "text": "# 幂等性设计\n\n## 支付与重试\n在网络超时场景下，客户端或消息队列的重试会导致同一请求多次到达服务端。\n\n通过全局幂等键（Idempotency-Key）结合数据库唯一索引，可以确保重复提交不会产生多笔扣款。\n\n## 状态机校验\n除了去重表，业务状态机也应拒绝非法状态跃迁，例如已关闭订单不能再次支付。"
+    },
+    {
+      "id": "n03",
+      "path": "后端/消息队列/Kafka顺序消费.md",
+      "tags": ["消息队列", "Kafka", "架构"],
+      "links": ["后端/分布式/幂等性设计.md"],
+      "text": "# Kafka 顺序消费实践\n\n## 分区键路由\nKafka 只保证单个 Partition 内的消息有序。按订单号或用户 ID 做 Partition Key 哈希，可确保同一实体的变更落入同一分区。\n\n## 消费端并发\n若消费端开启多线程池处理，必须按 Key 在内存队列中再次串行化，否则会破坏分区有序性。"
+    },
+    {
+      "id": "n04",
+      "path": "后端/数据库/唯一索引约束.md",
+      "tags": ["数据库", "MySQL"],
+      "links": [],
+      "text": "# 唯一索引与并发冲突\n\n## 死锁与间隙锁\n在 MySQL InnoDB 的可重复读隔离级别下，唯一索引冲突检测可能触发临键锁与死锁。\n\n高并发写入幂等表时，建议缩短事务长度，捕获 Duplicate Key 异常后直接返回已有结果。"
+    },
+    {
+      "id": "n05",
+      "path": "后端/网络/TCP可靠传输与重传.md",
+      "tags": ["网络", "TCP"],
+      "links": ["后端/网络/拥塞控制算法.md"],
+      "text": "# TCP 可靠传输机制\n\n## 确认应答与超时重传\nTCP 通过序列号、ACK 确认和动态估算 RTT 来维护重传定时器（RTO）。\n\n当数据包丢失时，发送端触发快速重传或超时重传，接收端按序列号重组并去重，保证字节流按序交付。"
+    },
+    {
+      "id": "n06",
+      "path": "后端/网络/拥塞控制算法.md",
+      "tags": ["网络", "TCP", "性能"],
+      "links": ["后端/网络/TCP可靠传输与重传.md"],
+      "text": "# TCP 拥塞控制与 BBR\n\n## 慢启动与拥塞避免\n传统 Cubic 依赖丢包作为拥塞信号，在高延迟广域网下容易造成吞吐震荡。\n\nBBR 通过周期性探测瓶颈带宽与最小 RTT，在不把路由器队列填满的前提下维持高吞吐与低排队延迟。"
+    },
+    {
+      "id": "n07",
+      "path": "语言/C++/智能指针与RAII.md",
+      "tags": ["C++", "内存管理"],
+      "links": ["语言/Rust/所有权与借用检查.md"],
+      "text": "# C++ 智能指针与 RAII\n\n## 资源即初始化\n在 C++ 中，利用局部对象析构函数自动释放堆内存、文件句柄和互斥锁，避免异常路径下的资源泄漏。\n\n## unique_ptr 与 shared_ptr\n优先使用 `std::unique_ptr` 表达独占所有权，仅在确实需要共享生命周期时使用 `std::shared_ptr`，并警惕循环引用导致内存无法回收。"
+    },
+    {
+      "id": "n08",
+      "path": "语言/C#/异步任务与async_await.md",
+      "tags": ["C#", "异步编程"],
+      "links": [],
+      "text": "# C# 异步编程最佳实践\n\n## Task 与同步上下文\n在 C# 中编写类库代码时，使用 `ConfigureAwait(false)` 可以避免不必要的上下文切换与死锁。\n\n切忌在异步方法外调用 `.Result` 或 `.Wait()` 阻塞线程池线程，以免引发线程池饥饿。"
+    },
+    {
+      "id": "n09",
+      "path": "语言/Rust/所有权与借用检查.md",
+      "tags": ["Rust", "内存管理"],
+      "links": ["语言/C++/智能指针与RAII.md"],
+      "text": "# Rust 所有权模型\n\n## 编译期内存安全\nRust 不依赖垃圾回收器，通过所有权移动（Move）与借用规则（同时只能存在一个可变引用或多个不可变引用）在编译期杜绝悬垂指针与数据竞争。"
+    },
+    {
+      "id": "n10",
+      "path": "语言/C/指针与结构体内存对齐.md",
+      "tags": ["C", "底层"],
+      "links": [],
+      "text": "# C 语言结构体内存对齐\n\n## 对齐规则\n在纯 C 语言中，结构体成员按自身对齐模数排布，合理调整字段顺序可以减少 Padding 字节浪费。\n\n使用 `offsetof` 宏可以验证成员在内存中的真实偏移。"
+    },
+    {
+      "id": "n11",
+      "path": "前端/Next.js/AppRouter缓存策略.md",
+      "tags": ["Next.js", "React", "前端"],
+      "links": ["前端/React/服务端组件渲染流程.md"],
+      "text": "# Next.js App Router 缓存机制\n\n## 四层缓存\nNext.js 在 App Router 中区分 Request Memoization、Data Cache、Full Route Cache 与 Router Cache。\n\n使用 `revalidateTag` 或 `revalidatePath` 可以在数据变更后精准失效静态缓存，避免页面展示陈旧数据。"
+    },
+    {
+      "id": "n12",
+      "path": "前端/React/服务端组件渲染流程.md",
+      "tags": ["React", "前端", "性能"],
+      "links": ["前端/Next.js/AppRouter缓存策略.md"],
+      "text": "# React Server Components (RSC)\n\n## 零客户端打包体积\n服务端组件只在服务器运行，可以直接查询数据库或读取文件系统，不会把依赖打包到浏览器端 JS Bundle 中。\n\n需要交互状态的部分通过 `'use client'` 声明客户端边界。"
+    },
+    {
+      "id": "n13",
+      "path": "前端/TypeScript/类型体操与判别联合.md",
+      "tags": ["TypeScript", "前端"],
+      "links": [],
+      "text": "# TypeScript 判别联合类型\n\n## 穷尽性检查\n通过共享的字面量 `kind` 或 `status` 字段构造判别联合，并在 `switch` 的 `default` 分支使用 `never` 断言，可以让编译器在新增状态分支时自动报错提醒。"
+    },
+    {
+      "id": "n14",
+      "path": "运维/Docker/多阶段构建瘦身.md",
+      "tags": ["Docker", "运维", "CI"],
+      "links": ["运维/Kubernetes/Pod优雅终止.md"],
+      "text": "# Docker 多阶段构建\n\n## 减小镜像体积\n在 Dockerfile 中使用 `FROM node:22 AS builder` 完成编译打包，再将产物复制到 `distroless` 或 `alpine` 运行时镜像中。\n\n这样可以剔除编译器、测试依赖与缓存目录，把镜像从 1.2GB 缩减到 80MB。"
+    },
+    {
+      "id": "n15",
+      "path": "运维/Kubernetes/Pod优雅终止.md",
+      "tags": ["Kubernetes", "运维", "可靠性"],
+      "links": ["运维/Docker/多阶段构建瘦身.md", "后端/分布式/幂等性设计.md"],
+      "text": "# Kubernetes Pod 优雅终止\n\n## SIGTERM 与 preStop\nPod 删除时，kubelet 发送 SIGTERM 信号，同时 Endpoints 移除存在异步传播延迟。\n\n在容器内配置 `preStop` 钩子等待数秒，并让 HTTP 服务停止接收新连接、等待在途请求完成后退出，可实现零报错滚动发布。"
+    },
+    {
+      "id": "n16",
+      "path": "AI/检索/混合检索与RRF融合.md",
+      "tags": ["RAG", "检索", "AI"],
+      "links": ["AI/检索/CrossEncoder精排原理.md", "AI/存储/LanceDB向量与全文索引.md"],
+      "text": "# 混合检索与倒数排名融合 (RRF)\n\n## 为什么结合稠密向量与 BM25\n纯向量检索擅长语义意译，但对精确型号、人名和代码符号容易漏召回；BM25 擅长精确词面匹配但缺乏语义泛化。\n\nReciprocal Rank Fusion 通过 `1 / (k + rank)` 将两路排名融合，无需对齐不同量纲的原始分数。"
+    },
+    {
+      "id": "n17",
+      "path": "AI/检索/CrossEncoder精排原理.md",
+      "tags": ["RAG", "检索", "AI"],
+      "links": ["AI/检索/混合检索与RRF融合.md"],
+      "text": "# Cross-Encoder 精排与 FP16 加速\n\n## 全注意力交互\n与双塔 Bi-Encoder 独立编码不同，Cross-Encoder 将 Query 和 Passage 拼接后共同输入 Transformer，逐词计算交叉注意力，对否定词、反向意图与细粒度语义判断更准确。\n\n在 GPU 上开启 FP16 半精度推理，通常能在几乎不损精度的前提下将显存占用与延迟减半。"
+    },
+    {
+      "id": "n18",
+      "path": "AI/存储/LanceDB向量与全文索引.md",
+      "tags": ["LanceDB", "数据库", "AI"],
+      "links": ["AI/检索/混合检索与RRF融合.md"],
+      "text": "# LanceDB 嵌入式向量存储\n\n## 列式存储与版本快照\nLanceDB 基于 Lance 列式格式，无需独立数据库服务进程即可在本地目录运行。\n\n支持 `merge_insert` 原子替换、Tantivy 全文 FTS 索引以及基于保留天数的时间旅行快照清理。"
+    },
+    {
+      "id": "n19",
+      "path": "AI/Agent/上下文工程与防漂移.md",
+      "tags": ["Agent", "架构", "AI"],
+      "links": ["后端/分布式/最终一致性与事件溯源.md"],
+      "text": "# Agent 上下文工程\n\n## 保持上下文精简与事实一致\n过长的系统提示词和陈旧规则会稀释模型注意力。应将确定性约束交给测试与 Linter，文档只保留非显然的架构不变量与决策边界。"
+    },
+    {
+      "id": "n20",
+      "path": "日记/雨后沿河散步与情绪恢复.md",
+      "tags": ["日记", "情绪"],
+      "links": ["心理/长期低落时的自我照护.md"],
+      "text": "# 雨后沿河散步\n\n周二傍晚，林舟陪我沿着河边慢慢走了四十分钟。持续几周的沉重感终于松动了一些，胸口像卸下一块石头。\n\n我没有一下子变得特别开心，只是重新有力气洗衣服、做晚饭，也愿意写下明天的安排。"
+    },
+    {
+      "id": "n21",
+      "path": "日记/周末和林舟挑选书架.md",
+      "tags": ["日记", "居家"],
+      "links": [],
+      "text": "# 和林舟去挑书架\n\n周六下午和林舟一起逛家居店，量了书房墙面宽度，最后选了白橡木两层落地书架，预约下周三送货安装。\n\n全程都在对比板材厚度、承重和收纳尺寸，顺路买了两盆绿萝。"
+    },
+    {
+      "id": "n22",
+      "path": "心理/长期低落时的自我照护.md",
+      "tags": ["心理", "情绪"],
+      "links": ["日记/雨后沿河散步与情绪恢复.md"],
+      "text": "# 情绪低落期的微小行动\n\n陷入持续低迷时，强迫自己立刻制定宏大计划往往会加重挫败感。\n\n更有用的是把动作拆小到“出门走十分钟”“洗完水池里的碗”，借由可完成的微小日常重建掌控感。"
+    },
+    {
+      "id": "n23",
+      "path": "心理/考前焦虑与呼吸放松.md",
+      "tags": ["心理", "睡眠"],
+      "links": [],
+      "text": "# 考试前焦虑与夜间醒来放松\n\n面对重要考试时心跳加快、反复翻看复习清单，甚至凌晨三点醒来难以再次入睡。\n\n可以尝试渐进式肌肉放松配合 4-7-8 慢呼气，同时把卧室灯光调暗、醒来后不要刷手机。"
+    },
+    {
+      "id": "n24",
+      "path": "园艺/阳台番茄黄叶与积水排查.md",
+      "tags": ["园艺", "植物"],
+      "links": [],
+      "text": "# 番茄下层叶片发黄处理\n\n阳台盆栽番茄连日阴雨后出现下层叶片发黄，检查盆底发现排水孔被陶粒堵住导致根部缺氧烂根。\n\n立即疏通排水孔、停止浇水三天并移至通风处，观察新抽出的顶叶是否恢复翠绿。"
+    },
+    {
+      "id": "n25",
+      "path": "厨房/番茄炒蛋火候与调味.md",
+      "tags": ["厨房", "食谱"],
+      "links": [],
+      "text": "# 番茄炒蛋的做法\n\n鸡蛋加少许盐和温水打散，热锅宽油滑炒至刚凝固即盛出。番茄去皮切块中小火炒出红油汤汁，倒回鸡蛋快速翻匀，最后加一小撮白糖提鲜。"
+    },
+    {
+      "id": "n26",
+      "path": "硬件/树莓派家庭NAS搭建.md",
+      "tags": ["树莓派", "硬件", "运维"],
+      "links": ["运维/Docker/多阶段构建瘦身.md"],
+      "text": "# 树莓派 5 搭建低功耗 NAS\n\n使用树莓派搭配外接双盘位硬盘盒与 OpenMediaVault，通过 Docker 部署照片备份与局域网 SMB 共享。\n\n务必使用独立供电的硬盘盒，避免 USB 供电不足引发磁盘频繁掉线与文件系统损坏。"
+    },
+    {
+      "id": "n27",
+      "path": "工作/反感无效加班的复盘.md",
+      "tags": ["工作", "复盘"],
+      "links": [],
+      "text": "# 关于拒绝无效加班的思考\n\n这周连续三天开会到晚上九点，实际产出反而不如上午专注两小时。我决定严格划定下班边界，拒绝用形式主义的熬夜来掩盖白天优先级不清的问题。"
+    },
+    {
+      "id": "n28",
+      "path": "工作/冲刺上线主动加班安排.md",
+      "tags": ["工作", "项目"],
+      "links": [],
+      "text": "# 版本发布前主动加班值守清单\n\n为了确保大促前核心支付链路平稳上线，周末我主动安排了加班压测与灰度监控值守，提前把回滚脚本和告警联系人核对完毕。"
+    },
+    {
+      "id": "n29",
+      "path": "模板/每周例行检查模板.md",
+      "tags": ["模板"],
+      "links": [],
+      "text": "# 每周例行整理\n\n## 第1周\n今天需要整理一下问题，看看自己的计划和方法，把重要的事情记录下来，方便后续处理。\n\n## 第2周\n今天需要整理一下问题，看看自己的计划和方法，把重要的事情记录下来，方便后续处理。\n\n## 第3周\n今天需要整理一下问题，看看自己的计划和方法，把重要的事情记录下来，方便后续处理。\n\n## 第4周\n今天需要整理一下问题，看看自己的计划和方法，把重要的事情记录下来，方便后续处理。"
+    },
+    {
+      "id": "n30",
+      "path": "模板/月度物资登记模板.md",
+      "tags": ["模板"],
+      "links": [],
+      "text": "# 物资登记表\n\n今天需要整理一下问题，看看自己的计划和方法，把重要的事情记录下来，核对办公耗材数量后签字归档。"
+    },
+    {
+      "id": "n31",
+      "path": "读书/卡片盒笔记法与双链网络.md",
+      "tags": ["知识管理", "Obsidian"],
+      "links": ["AI/检索/混合检索与RRF融合.md"],
+      "text": "# 卡片盒笔记法 (Zettelkasten)\n\n## 原子化与连接\n笔记的价值不在于按文件夹完美归类，而在于每张卡片围绕单一概念展开，并通过双向链接与不同领域的旧卡片建立意外连接。\n\n沉睡在孤岛中的旧笔记，往往在跨学科写作时提供最关键的类比视角。"
+    },
+    {
+      "id": "n32",
+      "path": "设计/写作工具的低打扰交互原则.md",
+      "tags": ["设计", "Obsidian", "UX"],
+      "links": ["读书/卡片盒笔记法与双链网络.md"],
+      "text": "# 写作辅助工具的交互克制\n\n## 保护心流\n侧边栏辅助面板不应在用户每移动一行光标时剧烈闪烁跳变。合理的段落级上下文捕获、稳定的卡片排序以及明确的手动搜索入口，能让工具在需要时触手可及、不需要时安静隐身。"
+    },
+    {
+      "id": "n33",
+      "path": "算法/布隆过滤器与缓存穿透.md",
+      "tags": ["算法", "缓存", "后端"],
+      "links": ["后端/数据库/唯一索引约束.md"],
+      "text": "# 布隆过滤器防缓存穿透\n\n当恶意请求频繁查询不存在的订单 ID 时，缓存未命中会直接打穿到数据库。\n\n在 Redis 前置布隆过滤器，用极小位数组空间快速拦截一定不存在的 Key，存在极低误判率但绝不会漏判。"
+    },
+    {
+      "id": "n34",
+      "path": "算法/跳表与Redis有序集合.md",
+      "tags": ["算法", "Redis"],
+      "links": [],
+      "text": "# 跳表 (Skip List) 结构\n\nRedis 的 ZSet 在元素较多时采用跳表实现，通过多层随机索引链表支持 O(log N) 的范围查询与插入删除，实现比红黑树更简洁且对并发区间扫描更友好。"
+    },
+    {
+      "id": "n35",
+      "path": "产品/高可用架构演练手册.md",
+      "tags": ["架构", "运维", "可靠性"],
+      "links": ["运维/Kubernetes/Pod优雅终止.md", "后端/分布式/最终一致性与事件溯源.md"],
+      "text": "# 高可用故障切换演练\n\n定期模拟主库宕机与机房断网，验证仲裁机制能否在 30 秒内完成选主并防止脑裂。演练后必须复盘 RTO（恢复时间目标）与 RPO（数据丢失窗口）。"
+    }
+  ],
+  "queries": [
+    {
+      "id": "q01",
+      "category": "focus_long_paragraph",
+      "query_mode": "focus",
+      "title": "订单系统重构笔记",
+      "heading": "数据同步 > 异步解耦",
+      "text": "我们最近在重构订单查询接口，主库写入之后不再同步刷新查询库，而是先写本地消息表再通过队列慢慢推给只读节点。刚才讨论了一下，其实短时间看到旧状态完全能接受，只要消息最后送到了，各个副本都能追平到一致就行，不过一定要带上版本号防止旧消息覆盖新状态。",
+      "tags": ["架构"],
+      "links": [],
+      "related_useful": ["后端/分布式/最终一致性与事件溯源.md"],
+      "discover_useful": ["后端/消息队列/Kafka顺序消费.md", "产品/高可用架构演练手册.md"]
+    },
+    {
+      "id": "q02",
+      "category": "focus_long_paragraph",
+      "query_mode": "focus",
+      "title": "支付网关设计",
+      "heading": "容错与防重",
+      "text": "线上偶发网关超时，客户端自动重试的时候经常把同一笔扣款请求打进来两次。我们打算在入口要求带全局唯一请求号，落库时靠唯一索引兜底防重，同时业务状态流转也要检查，已经关单的绝不允许再次扣款。",
+      "tags": ["分布式"],
+      "links": [],
+      "related_useful": ["后端/分布式/幂等性设计.md"],
+      "discover_useful": ["后端/数据库/唯一索引约束.md", "运维/Kubernetes/Pod优雅终止.md"]
+    },
+    {
+      "id": "q03",
+      "category": "focus_long_paragraph",
+      "query_mode": "focus",
+      "title": "流式消息消费问题",
+      "heading": "乱序排查",
+      "text": "排查了一下午终于定位到原因：虽然发 Kafka 的时候已经按订单 ID 哈希到同一个分区了，但消费端为了提高吞吐开了个多线程池并发消费，结果把原本有序的变更事件给打乱了，看来内存里还得按 Key 做一次串行派发。",
+      "tags": ["Kafka"],
+      "links": [],
+      "related_useful": ["后端/消息队列/Kafka顺序消费.md"],
+      "discover_useful": ["后端/分布式/最终一致性与事件溯源.md", "后端/分布式/幂等性设计.md"]
+    },
+    {
+      "id": "q04",
+      "category": "focus_long_paragraph",
+      "query_mode": "focus",
+      "title": "弱网传输优化",
+      "heading": "丢包与延迟",
+      "text": "跨境链路上延迟比较高，传统按丢包降速的算法一遇到抖动吞吐就腰斩，队列还经常堆满。准备切到探测瓶颈带宽和最小往返时延的拥塞控制方案，看看能不能把长尾延迟压下去。",
+      "tags": ["网络"],
+      "links": [],
+      "related_useful": ["后端/网络/拥塞控制算法.md"],
+      "discover_useful": ["后端/网络/TCP可靠传输与重传.md"]
+    },
+    {
+      "id": "q05",
+      "category": "focus_long_paragraph",
+      "query_mode": "focus",
+      "title": "Semantix 交互反思",
+      "heading": "侧边栏体验",
+      "text": "今天自己写长文的时候发现，如果光标每挪一行右侧推荐卡片就闪一下换一批，注意力根本集中不起来。写笔记的工具还是应该克制一点，按段落抓上下文、保持卡片稳定，真想找东西的时候直接去搜索框输入就行。",
+      "tags": ["Obsidian"],
+      "links": [],
+      "related_useful": ["设计/写作工具的低打扰交互原则.md"],
+      "discover_useful": ["读书/卡片盒笔记法与双链网络.md"]
+    },
+    {
+      "id": "q06",
+      "category": "focus_long_paragraph",
+      "query_mode": "focus",
+      "title": "检索系统调优记录",
+      "heading": "重排性能",
+      "text": "双塔模型速度虽然快，但碰到否定句或者很细微的语义差别经常判断失误，所以还是得靠把查询和段落拼在一起做全注意力交叉计算的精排模型兜底；为了把 500 多毫秒的耗时压下来，打算在显卡上开半精度试试。",
+      "tags": ["RAG"],
+      "links": [],
+      "related_useful": ["AI/检索/CrossEncoder精排原理.md"],
+      "discover_useful": ["AI/检索/混合检索与RRF融合.md", "AI/存储/LanceDB向量与全文索引.md"]
+    },
+    {
+      "id": "q07",
+      "category": "focus_long_paragraph",
+      "query_mode": "focus",
+      "title": "上线发布零报错方案",
+      "heading": "滚动更新",
+      "text": "每次发版滚动更新容器时总会有零星 502，查下来是因为 Pod 收到终止信号立刻关端口了，但外面的路由摘除还没同步完。准备加个 preStop 停顿几秒，再让服务端把正在处理的请求跑完再退出。",
+      "tags": ["运维"],
+      "links": [],
+      "related_useful": ["运维/Kubernetes/Pod优雅终止.md"],
+      "discover_useful": ["运维/Docker/多阶段构建瘦身.md", "产品/高可用架构演练手册.md"]
+    },
+    {
+      "id": "q08",
+      "category": "focus_long_paragraph",
+      "query_mode": "focus",
+      "title": "家用存储折腾日记",
+      "heading": "硬盘掉盘",
+      "text": "周末折腾客厅的小主机存家庭照片，用外接双盘位硬盘盒跑 SMB 共享，结果大文件拷到一半老是掉盘报错，后来发现是直接插 USB 供电不够稳，换了独立电源适配器之后才彻底稳住。",
+      "tags": ["硬件"],
+      "links": [],
+      "related_useful": ["硬件/树莓派家庭NAS搭建.md"],
+      "discover_useful": ["运维/Docker/多阶段构建瘦身.md"]
+    },
+    {
+      "id": "q09",
+      "category": "focus_long_paragraph",
+      "query_mode": "focus",
+      "title": "缓存故障排查",
+      "heading": "恶意请求",
+      "text": "昨晚监控显示数据库 CPU 突然飙升，日志里全是查不存在的随机订单号，Redis 完全挡不住直接全打到底层库了。打算在缓存前面挂一个位数组过滤结构，先拦截明显不存在的 Key。",
+      "tags": ["后端"],
+      "links": [],
+      "related_useful": ["算法/布隆过滤器与缓存穿透.md"],
+      "discover_useful": ["后端/数据库/唯一索引约束.md", "算法/跳表与Redis有序集合.md"]
+    },
+    {
+      "id": "q10",
+      "category": "focus_long_paragraph",
+      "query_mode": "focus",
+      "title": "状态不好的一周",
+      "heading": "调整节奏",
+      "text": "连着低落了好多天，总觉得自己什么都干不成，列了一堆宏大目标反而更焦虑。后来干脆不再逼自己，只去楼下走十分钟、把积攒的衣服洗了，做完这些极小的日常动作，心里反而慢慢踏实下来。",
+      "tags": ["心理"],
+      "links": [],
+      "related_useful": ["心理/长期低落时的自我照护.md"],
+      "discover_useful": ["日记/雨后沿河散步与情绪恢复.md"]
+    },
+    {
+      "id": "q11",
+      "category": "active_search",
+      "query_mode": "search",
+      "text": "TCP 丢包重传和序号确认机制",
+      "related_useful": ["后端/网络/TCP可靠传输与重传.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q12",
+      "category": "active_search",
+      "query_mode": "search",
+      "text": "为什么混合检索要用 RRF 融合向量和 BM25",
+      "related_useful": ["AI/检索/混合检索与RRF融合.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q13",
+      "category": "active_search",
+      "query_mode": "search",
+      "text": "LanceDB 原子替换和快照清理怎么做的",
+      "related_useful": ["AI/存储/LanceDB向量与全文索引.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q14",
+      "category": "active_search",
+      "query_mode": "search",
+      "text": "Docker 镜像体积太大怎么用多阶段构建瘦身",
+      "related_useful": ["运维/Docker/多阶段构建瘦身.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q15",
+      "category": "active_search",
+      "query_mode": "search",
+      "text": "Redis ZSet 跳表底层原理",
+      "related_useful": ["算法/跳表与Redis有序集合.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q16",
+      "category": "active_search",
+      "query_mode": "search",
+      "text": "MySQL 唯一索引并发插入死锁怎么办",
+      "related_useful": ["后端/数据库/唯一索引约束.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q17",
+      "category": "active_search",
+      "query_mode": "search",
+      "text": "高可用主备切换演练怎么防脑裂",
+      "related_useful": ["产品/高可用架构演练手册.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q18",
+      "category": "active_search",
+      "query_mode": "search",
+      "text": "阳台番茄叶子发黄怎么回事",
+      "related_useful": ["园艺/阳台番茄黄叶与积水排查.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q19",
+      "category": "active_search",
+      "query_mode": "search",
+      "text": "番茄炒蛋怎么做鸡蛋才不会老",
+      "related_useful": ["厨房/番茄炒蛋火候与调味.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q20",
+      "category": "active_search",
+      "query_mode": "search",
+      "text": "半夜醒来睡不着怎么放松入睡",
+      "related_useful": ["心理/考前焦虑与呼吸放松.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q21",
+      "category": "bilingual_code",
+      "query_mode": "search",
+      "text": "C++ unique_ptr shared_ptr RAII 循环引用",
+      "related_useful": ["语言/C++/智能指针与RAII.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q22",
+      "category": "bilingual_code",
+      "query_mode": "search",
+      "text": "C# async await ConfigureAwait(false) 避免死锁",
+      "related_useful": ["语言/C#/异步任务与async_await.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q23",
+      "category": "bilingual_code",
+      "query_mode": "search",
+      "text": "C 语言结构体 offsetof 内存对齐 padding",
+      "related_useful": ["语言/C/指针与结构体内存对齐.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q24",
+      "category": "bilingual_code",
+      "query_mode": "search",
+      "text": "Next.js App Router revalidateTag cache invalidation",
+      "related_useful": ["前端/Next.js/AppRouter缓存策略.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q25",
+      "category": "bilingual_code",
+      "query_mode": "search",
+      "text": "React Server Components use client bundle size",
+      "related_useful": ["前端/React/服务端组件渲染流程.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q26",
+      "category": "bilingual_code",
+      "query_mode": "search",
+      "text": "TypeScript discriminated union never exhaustive check",
+      "related_useful": ["前端/TypeScript/类型体操与判别联合.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q27",
+      "category": "bilingual_code",
+      "query_mode": "search",
+      "text": "Rust ownership borrow checker dangling pointer without GC",
+      "related_useful": ["语言/Rust/所有权与借用检查.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q28",
+      "category": "bilingual_code",
+      "query_mode": "search",
+      "text": "树莓派 OpenMediaVault SMB Docker NAS",
+      "related_useful": ["硬件/树莓派家庭NAS搭建.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q29",
+      "category": "paraphrase",
+      "query_mode": "focus",
+      "title": "情绪记录",
+      "text": "和朋友出去走了走之后，憋在心里好一阵子的闷气好像散了一点，虽然没突然变开心，但至少有劲儿把家务做了、好好吃顿饭。",
+      "related_useful": ["日记/雨后沿河散步与情绪恢复.md"],
+      "discover_useful": ["心理/长期低落时的自我照护.md"]
+    },
+    {
+      "id": "q30",
+      "category": "paraphrase",
+      "query_mode": "focus",
+      "title": "前端架构笔记",
+      "text": "把不需要浏览器交互的数据读取逻辑留在后端渲染，用户端下载的脚本包就能小很多。",
+      "related_useful": ["前端/React/服务端组件渲染流程.md"],
+      "discover_useful": ["前端/Next.js/AppRouter缓存策略.md"]
+    },
+    {
+      "id": "q31",
+      "category": "paraphrase",
+      "query_mode": "focus",
+      "title": "系统编程对比",
+      "text": "不用垃圾回收器，靠编译器在打包阶段就查出悬空引用和多线程写冲突。",
+      "related_useful": ["语言/Rust/所有权与借用检查.md"],
+      "discover_useful": ["语言/C++/智能指针与RAII.md"]
+    },
+    {
+      "id": "q32",
+      "category": "paraphrase",
+      "query_mode": "focus",
+      "title": "Agent 设计思考",
+      "text": "提示词塞太多过期规则反而让大模型抓不住重点，能靠代码测试检查的事情就别写进长篇规范里。",
+      "related_useful": ["AI/Agent/上下文工程与防漂移.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q33",
+      "category": "paraphrase",
+      "query_mode": "focus",
+      "title": "笔记方法论",
+      "text": "把知识拆成独立的小卡片，靠互相引用串联起来，比死板地建十层目录更容易在写作时蹦出新想法。",
+      "related_useful": ["读书/卡片盒笔记法与双链网络.md"],
+      "discover_useful": ["设计/写作工具的低打扰交互原则.md"]
+    },
+    {
+      "id": "q34",
+      "category": "paraphrase",
+      "query_mode": "focus",
+      "title": "容器打包心得",
+      "text": "先在一个大镜像里编译代码，最后只把可执行文件拷进极简基础镜像里，体积能砍掉九成以上。",
+      "related_useful": ["运维/Docker/多阶段构建瘦身.md"],
+      "discover_useful": ["运维/Kubernetes/Pod优雅终止.md"]
+    },
+    {
+      "id": "q35",
+      "category": "paraphrase",
+      "query_mode": "focus",
+      "title": "盆栽养护",
+      "text": "花盆底下渗水口堵死了，土一直湿漉漉的把根闷坏了，底下叶子一片片变黄。",
+      "related_useful": ["园艺/阳台番茄黄叶与积水排查.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q36",
+      "category": "hard_negative",
+      "query_mode": "focus",
+      "title": "无关天文笔记",
+      "text": "木星大红斑是一个持续数百年的反气旋风暴，其风速超过每小时四百公里，直径足以容纳整个地球。",
+      "related_useful": [],
+      "discover_useful": []
+    },
+    {
+      "id": "q37",
+      "category": "hard_negative",
+      "query_mode": "focus",
+      "title": "无关古史笔记",
+      "text": "敦煌莫高窟北魏时期的壁画线条粗犷奔放，颜料多采用青金石与朱砂研磨而成。",
+      "related_useful": [],
+      "discover_useful": []
+    },
+    {
+      "id": "q38",
+      "category": "hard_negative",
+      "query_mode": "focus",
+      "title": "泛化废话测试",
+      "text": "今天需要整理一下问题，看看自己的计划和方法，把重要的事情记录下来，方便后续处理。",
+      "related_useful": [],
+      "discover_useful": []
+    },
+    {
+      "id": "q39",
+      "category": "hard_negative",
+      "query_mode": "focus",
+      "title": "同人异事测试",
+      "text": "上次和林舟一起散步之后，持续几周的低落情绪终于慢慢缓了过来，重新有力气打理生活。",
+      "related_useful": ["日记/雨后沿河散步与情绪恢复.md"],
+      "forbidden_paths": ["日记/周末和林舟挑选书架.md"],
+      "discover_useful": ["心理/长期低落时的自我照护.md"]
+    },
+    {
+      "id": "q40",
+      "category": "hard_negative",
+      "query_mode": "focus",
+      "title": "反向意图测试",
+      "text": "我非常讨厌没有产出的形式主义加班，应该坚决拒绝用熬夜掩盖白天效率低下的问题。",
+      "related_useful": ["工作/反感无效加班的复盘.md"],
+      "forbidden_paths": ["工作/冲刺上线主动加班安排.md"],
+      "discover_useful": []
+    },
+    {
+      "id": "q41",
+      "category": "discover_bridge",
+      "query_mode": "focus",
+      "path": "后端/分布式/最终一致性与事件溯源.md",
+      "title": "最终一致性与事件溯源",
+      "text": "异步消息重试与副本收敛需要保证消费端幂等，并且配合容器发布时的平滑下线避免半途丢消息。",
+      "tags": ["分布式", "架构", "可靠性"],
+      "links": ["后端/分布式/幂等性设计.md"],
+      "related_useful": ["后端/分布式/幂等性设计.md"],
+      "discover_useful": ["运维/Kubernetes/Pod优雅终止.md", "产品/高可用架构演练手册.md"]
+    },
+    {
+      "id": "q42",
+      "category": "discover_bridge",
+      "query_mode": "focus",
+      "path": "前端/Next.js/AppRouter缓存策略.md",
+      "title": "Next.js App Router 缓存策略",
+      "text": "前端页面缓存失效与服务端组件边界划分密切相关，同时类型系统也能帮助管理不同缓存状态。",
+      "tags": ["Next.js", "前端"],
+      "links": ["前端/React/服务端组件渲染流程.md"],
+      "related_useful": ["前端/React/服务端组件渲染流程.md"],
+      "discover_useful": ["前端/TypeScript/类型体操与判别联合.md"]
+    },
+    {
+      "id": "q43",
+      "category": "discover_bridge",
+      "query_mode": "focus",
+      "path": "AI/检索/混合检索与RRF融合.md",
+      "title": "混合检索与RRF融合",
+      "text": "本地知识库检索不仅需要向量和全文融合，还需要嵌入式存储支持原子更新，以及写作端克制的交互设计。",
+      "tags": ["RAG", "AI", "检索"],
+      "links": ["AI/检索/CrossEncoder精排原理.md"],
+      "related_useful": ["AI/存储/LanceDB向量与全文索引.md", "AI/检索/CrossEncoder精排原理.md"],
+      "discover_useful": ["读书/卡片盒笔记法与双链网络.md", "设计/写作工具的低打扰交互原则.md"]
+    },
+    {
+      "id": "q44",
+      "category": "discover_bridge",
+      "query_mode": "focus",
+      "path": "语言/C++/智能指针与RAII.md",
+      "title": "智能指针与RAII",
+      "text": "手动管理内存容易泄漏或悬空，现代系统编程语言通过所有权与生命周期约束来自动保障资源释放。",
+      "tags": ["C++", "内存管理"],
+      "links": [],
+      "related_useful": ["语言/Rust/所有权与借用检查.md"],
+      "discover_useful": ["语言/C/指针与结构体内存对齐.md"]
+    },
+    {
+      "id": "q45",
+      "category": "discover_bridge",
+      "query_mode": "focus",
+      "path": "运维/Docker/多阶段构建瘦身.md",
+      "title": "多阶段构建瘦身",
+      "text": "把应用打包成轻量容器后，既可以部署在家庭树莓派低功耗设备上，也可以跑在集群里实现优雅滚动升级。",
+      "tags": ["Docker", "运维"],
+      "links": [],
+      "related_useful": ["运维/Kubernetes/Pod优雅终止.md"],
+      "discover_useful": ["硬件/树莓派家庭NAS搭建.md", "产品/高可用架构演练手册.md"]
+    }
+  ]
+}

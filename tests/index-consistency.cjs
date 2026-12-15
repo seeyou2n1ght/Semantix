@@ -18,7 +18,7 @@ function load(file, modules = {}) {
 }
 const exclusion = load('src/core/exclusion.ts', {picomatch:require('picomatch')});
 const batch = load('src/core/index-batch.ts', {'../utils/markdown':load('src/utils/markdown.ts')});
-const defaults = {backendMode:'local',backendUrl:'http://localhost:8000',apiToken:'',dbRetentionDays:7,exclusionRules:'',syncBatchInterval:60,autoTrigger:true};
+const defaults = {backendMode:'local',backendUrl:'http://127.0.0.1:8000',apiToken:'',dbRetentionDays:7,exclusionRules:'',syncBatchInterval:60,autoTrigger:true};
 const Semantix = load('src/main.ts', {obsidian,'./settings':{DEFAULT_SETTINGS:defaults},'./core/index-batch':batch,'./core/exclusion':exclusion,'./i18n/helpers':{t:key=>key},'./ui/radar-view':{RadarView,RADAR_VIEW_TYPE:'radar'}}).default;
 const Sync = load('src/core/sync.ts', {obsidian,'./index-batch':batch,'./exclusion':exclusion}).SyncManager;
 function deferred(){let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};}

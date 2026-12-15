@@ -2,31 +2,82 @@ import logging
 import math
 import os
 import re
+import threading
+import time
 from collections import Counter
-from typing import List, Dict, Any, Set, Optional
+from typing import List, Dict, Any, Set, Optional, Tuple
 from utils.chunker import split_into_chunks, _sliding_window_split
 from storage.lancedb_storage import LanceDBStorage
 from services.embedding_service import EmbeddingService, embedding_service
-from services.lexical import query_terms
+from services.lexical import BASE_STOPWORDS, query_terms, register_domain_terms
 
 logger = logging.getLogger("semantix")
 
 
 class IndexService:
     """
-    负责文档预处理、分块、向量化编排以及批量写入存储。
+    负责文档预处理、分块、向量化编排、Vault 词法统计（连续 IDF + 结构词典）以及批量写入存储。
     """
 
     def __init__(self, storage: LanceDBStorage, embedding_svc: Optional[EmbeddingService] = None):
         self.storage = storage
         self.embedding_svc = embedding_svc or embedding_service
+        self._idf_lock = threading.Lock()
+        self._dirty_idf_vaults: Set[str] = set()
+        self._idf_refresh_in_progress = False
+        self._last_idf_refresh_at = 0.0
+
+    def mark_vault_lexical_dirty(self, vault_id: str) -> None:
+        if not vault_id:
+            return
+        with self._idf_lock:
+            self._dirty_idf_vaults.add(vault_id)
+
+    def maybe_refresh_vault_lexical_stats(self, min_interval_seconds: float = 45.0) -> None:
+        """Throttled background refresh so Continuous Vault-IDF stays live in production."""
+        with self._idf_lock:
+            if not self._dirty_idf_vaults or self._idf_refresh_in_progress:
+                return
+            if (time.time() - self._last_idf_refresh_at) < min_interval_seconds:
+                return
+            vaults = sorted(self._dirty_idf_vaults)
+            self._dirty_idf_vaults.clear()
+            self._idf_refresh_in_progress = True
+        failed_vaults: List[str] = []
+        try:
+            for vid in vaults:
+                try:
+                    self.compute_vault_lexical_stats(vid)
+                except Exception as e:
+                    logger.warning("Background IDF refresh failed for vault %s: %s", vid, e)
+                    failed_vaults.append(vid)
+        finally:
+            with self._idf_lock:
+                self._dirty_idf_vaults.update(failed_vaults)
+                if not failed_vaults:
+                    self._last_idf_refresh_at = time.time()
+                self._idf_refresh_in_progress = False
+
+    def refresh_all_vault_lexical_stats(self) -> int:
+        """Recompute continuous IDF and domain terms for every vault currently in storage."""
+        vault_ids = self.storage.get_all_vault_ids() if hasattr(self.storage, "get_all_vault_ids") else []
+        refreshed = 0
+        for vid in vault_ids:
+            try:
+                self.compute_vault_lexical_stats(vid)
+                refreshed += 1
+            except Exception as e:
+                logger.warning("Failed to refresh lexical stats for vault %s: %s", vid, e)
+        with self._idf_lock:
+            self._dirty_idf_vaults.difference_update(vault_ids)
+            self._last_idf_refresh_at = time.time()
+        return refreshed
 
     def upsert_documents(self, data: List[Dict[str, Any]]) -> Dict[str, Any]:
         """
         批量解析、分块、向量化并存入 LanceDB。
         采用原子隔离策略：仅当文档各分块成功向量化后，才将对应路径纳入待删除集合，
         避免单篇编码失败导致该文档旧索引被无辜删除。
-        返回包含 indexed_chunks, success_docs, failed_docs 的字典。
         """
         if not data:
             return {"indexed_chunks": 0, "success_docs": 0, "failed_docs": []}
@@ -34,6 +85,25 @@ class IndexService:
         all_chunk_data = []
         success_paths_by_vault: Dict[str, Set[str]] = {}
         failed_docs: List[str] = []
+
+        # 预先把本批笔记的标题与双链目标词注入 jieba 领域词典，提升分词完整度
+        batch_domain_terms: List[str] = []
+        for item in data:
+            path = item.get("path") or ""
+            if path:
+                base = os.path.splitext(os.path.basename(path))[0].strip()
+                if base:
+                    batch_domain_terms.append(base)
+            for link in item.get("links") or []:
+                link_base = os.path.splitext(os.path.basename(str(link)))[0].strip()
+                if link_base:
+                    batch_domain_terms.append(link_base)
+        if batch_domain_terms:
+            register_domain_terms(batch_domain_terms)
+
+        # 第一阶段：解析全批文档并收集所有待向量化文本块，优先跨文档合并单次 GPU/CPU 批推理
+        prepared_docs: List[Tuple[str, str, str, List[Any], List[Any], List[Tuple[str, str, int, str]], List[str]]] = []
+        flat_texts: List[str] = []
 
         for item in data:
             vault_id = item.get("vault_id")
@@ -53,8 +123,6 @@ class IndexService:
 
             chunks_with_idx = split_into_chunks(text)
             if not chunks_with_idx:
-                # A heading-only note has no body chunks. Preserve its entire
-                # content in bounded overlapping pieces instead of losing the tail.
                 chunks_with_idx = [
                     (part, part, index, "")
                     for index, part in enumerate(_sliding_window_split(text, 400, 50))
@@ -71,17 +139,41 @@ class IndexService:
                 enriched_text = f"[{file_basename}]{header_part}\n{child_text}"
                 chunks_for_encoding.append(enriched_text)
 
-            try:
-                embeddings = self.embedding_svc.encode(chunks_for_encoding)
-                if len(embeddings) != len(chunks_for_encoding):
-                    raise ValueError("Embedding count does not match document chunks")
-            except Exception as e:
-                logger.error("Failed to encode chunks for %s: %s", path, e)
-                failed_docs.append(path)
-                continue
+            prepared_docs.append((vault_id, path, file_basename, tags, links, chunks_with_idx, chunks_for_encoding))
+            flat_texts.extend(chunks_for_encoding)
 
+        # 第二阶段：全批合并向量化；若任一异常或长度不匹配，自动退回单篇隔离向量化以保护健康文档
+        doc_embeddings: Dict[int, List[List[float]]] = {}
+        if flat_texts:
+            try:
+                batch_vectors = self.embedding_svc.encode(flat_texts)
+                if len(batch_vectors) != len(flat_texts):
+                    raise ValueError("Batch embedding count does not match prepared chunks")
+                cursor = 0
+                for idx, doc_entry in enumerate(prepared_docs):
+                    count = len(doc_entry[6])
+                    doc_embeddings[idx] = batch_vectors[cursor : cursor + count]
+                    cursor += count
+            except Exception as batch_err:
+                logger.warning("Cross-document batch encode failed (%s); isolating per document.", batch_err)
+                for idx, doc_entry in enumerate(prepared_docs):
+                    path = doc_entry[1]
+                    chunks_for_encoding = doc_entry[6]
+                    try:
+                        embeddings = self.embedding_svc.encode(chunks_for_encoding)
+                        if len(embeddings) != len(chunks_for_encoding):
+                            raise ValueError("Embedding count does not match document chunks")
+                        doc_embeddings[idx] = embeddings
+                    except Exception as e:
+                        logger.error("Failed to encode chunks for %s: %s", path, e)
+                        failed_docs.append(path)
+
+        for idx, (vault_id, path, file_basename, tags, links, chunks_with_idx, _) in enumerate(prepared_docs):
+            embeddings = doc_embeddings.get(idx)
+            if embeddings is None:
+                continue
+            dir_name = os.path.dirname(path).replace("\\", "/").strip("/")
             for i, (parent_text, child_text, _, h_str) in enumerate(chunks_with_idx):
-                dir_name = os.path.dirname(path).replace("\\", "/").strip("/")
                 full_semantic_path = f"{dir_name} > {file_basename}" if dir_name else file_basename
                 if h_str:
                     full_semantic_path += f" > {h_str}"
@@ -92,8 +184,8 @@ class IndexService:
                         "path": path,
                         "chunk_index": i,
                         "vector": embeddings[i],
-                        "text": child_text,           # 子块 (召回/匹配)
-                        "parent_text": parent_text,    # 父块 (上下文展示)
+                        "text": child_text,
+                        "parent_text": parent_text,
                         "full_path": full_semantic_path,
                         "tags": tags,
                         "links": links,
@@ -105,7 +197,6 @@ class IndexService:
 
             success_paths_by_vault.setdefault(vault_id, set()).add(path)
 
-        # 编码失败的路径不纳入事务，成功路径原子替换（包含空文档删除旧索引）。
         if success_paths_by_vault:
             self.storage.replace_documents(all_chunk_data, success_paths_by_vault)
             logger.info("Indexed %d chunks from %d documents.", len(all_chunk_data), len(data))
@@ -114,53 +205,133 @@ class IndexService:
         return {
             "indexed_chunks": len(all_chunk_data),
             "success_docs": total_success_docs,
-            "failed_docs": failed_docs
+            "failed_docs": failed_docs,
         }
 
     def _extract_tokens(self, text: str) -> List[str]:
-        # Preserve whole query identities and the Chinese adaptive-term minimum.
-        return [term for term in query_terms(text)
-                if len(term) >= 2 or re.fullmatch(r'[a-z]', term)]
+        return [
+            term for term in query_terms(text)
+            if len(term) >= 2 or re.fullmatch(r"[a-z]", term)
+        ]
 
-    def compute_vault_stopword_details(self, vault_id: str, threshold: float = 0.3) -> Dict[str, Any]:
-        """Return the exact denominator and cutoff used by this calculation."""
+    @staticmethod
+    def _extract_tokens_from_fts(fts_tokens: str, target_set: Set[str]) -> None:
+        """Fast-path token extraction from pre-tokenized fts_tokens without invoking jieba."""
+        for raw in fts_tokens.split():
+            tok = raw.lower()
+            if tok in BASE_STOPWORDS or tok in target_set:
+                continue
+            tok_len = len(tok)
+            if tok_len == 1:
+                if not ("a" <= tok <= "z"):
+                    continue
+            elif tok_len == 0:
+                continue
+            if not any(ch.isalpha() for ch in tok):
+                continue
+            if not all(ch.isalnum() or ch == "_" for ch in tok):
+                continue
+            target_set.add(tok)
+
+    def compute_vault_lexical_stats(self, vault_id: str) -> Dict[str, Any]:
+        """计算 Vault 级连续 IDF 权重表与 Obsidian 结构短语词典（标题、层级、双链）。"""
         if self.storage.table is None or self.storage.table.count_rows() == 0:
-            self.storage.set_vault_stopwords(vault_id, [])
-            return {"words": [], "total_docs": 0, "min_doc_freq": 0, "threshold": threshold}
+            self.storage.set_vault_lexical_stats(vault_id, {}, [], 0)
+            return {"total_docs": 0, "idf_terms": 0, "domain_terms": 0}
         try:
             where_clause = f"vault_id = '{self.storage._escape_sql_string(vault_id)}'"
-            rows = self.storage.table.search().where(where_clause).limit(None).select(["text", "path"]).to_list()
-
-            doc_texts: Dict[str, List[str]] = {}
-            for row in rows:
-                path = row.get("path")
-                text = row.get("text")
-                if not text or not path:
-                    continue
-                doc_texts.setdefault(path, []).append(text)
+            schema = getattr(self.storage.table, "schema", None)
+            has_fts_col = False
+            if schema is not None:
+                try:
+                    has_fts_col = any(getattr(f, "name", "") == "fts_tokens" for f in schema)
+                except TypeError:
+                    has_fts_col = False
+            select_cols = ["fts_tokens", "path", "full_path", "links"] if has_fts_col else ["text", "path", "full_path", "links"]
+            rows = (
+                self.storage.table.search()
+                .where(where_clause)
+                .limit(None)
+                .select(select_cols)
+                .to_list()
+            )
 
             doc_words: Dict[str, Set[str]] = {}
-            for path, chunks in doc_texts.items():
+            fallback_doc_texts: Dict[str, List[str]] = {}
+            domain_terms_set: Set[str] = set()
+            for row in rows:
+                path = row.get("path")
+                if not path:
+                    continue
+                fts_tok = row.get("fts_tokens")
+                if fts_tok:
+                    word_set = doc_words.setdefault(path, set())
+                    self._extract_tokens_from_fts(fts_tok, word_set)
+                else:
+                    text = row.get("text")
+                    if text:
+                        fallback_doc_texts.setdefault(path, []).append(text)
+                base = os.path.splitext(os.path.basename(path))[0].strip()
+                if 2 <= len(base) <= 16:
+                    domain_terms_set.add(base)
+                full_path = row.get("full_path") or ""
+                for segment in full_path.split(" > "):
+                    seg = segment.strip()
+                    if 2 <= len(seg) <= 16:
+                        domain_terms_set.add(seg)
+                for link in row.get("links") or []:
+                    link_base = os.path.splitext(os.path.basename(str(link)))[0].strip()
+                    if 2 <= len(link_base) <= 16:
+                        domain_terms_set.add(link_base)
+
+            domain_terms = sorted(domain_terms_set)
+            register_domain_terms(domain_terms)
+
+            for path, chunks in fallback_doc_texts.items():
                 combined = " ".join(chunks)
-                doc_words[path] = set(self._extract_tokens(combined))
+                doc_words.setdefault(path, set()).update(self._extract_tokens(combined))
 
             total_docs = len(doc_words)
-            min_doc_freq = max(2, math.ceil(total_docs * threshold))
-            if total_docs < 2:
-                self.storage.set_vault_stopwords(vault_id, [])
-                return {"words": [], "total_docs": total_docs, "min_doc_freq": min_doc_freq, "threshold": threshold}
+            if total_docs == 0:
+                self.storage.set_vault_lexical_stats(vault_id, {}, domain_terms, 0)
+                return {"total_docs": 0, "idf_terms": 0, "domain_terms": len(domain_terms)}
 
             df_counter = Counter()
             for words in doc_words.values():
                 df_counter.update(words)
 
-            noise_words = sorted(word for word, count in df_counter.items() if count >= min_doc_freq)
+            # 平滑连续 IDF：出现在大量笔记里的泛化词权重自然衰减，稀有专词权重高
+            idf_map: Dict[str, float] = {}
+            for term, df in df_counter.items():
+                ratio = df / total_docs
+                raw_idf = math.log((total_docs + 1.0) / (df + 1.0)) + 1.0
+                # 对出现在 >= 45% 文档中的高频泛化词做平滑压制，无需硬切停用词
+                if total_docs >= 5 and ratio >= 0.45:
+                    raw_idf *= 0.35
+                idf_map[term] = round(raw_idf, 4)
+
+            self.storage.set_vault_lexical_stats(vault_id, idf_map, domain_terms, total_docs)
             logger.info(
-                "Computed %d adaptive stopwords for vault %s (total_docs=%d, min_doc_freq=%d)",
-                len(noise_words), vault_id, total_docs, min_doc_freq
+                "Computed lexical stats for vault %s (total_docs=%d, idf_terms=%d, domain_terms=%d)",
+                vault_id, total_docs, len(idf_map), len(domain_terms),
             )
-            self.storage.set_vault_stopwords(vault_id, noise_words)
-            return {"words": noise_words, "total_docs": total_docs, "min_doc_freq": min_doc_freq, "threshold": threshold}
+            return {
+                "total_docs": total_docs,
+                "idf_terms": len(idf_map),
+                "domain_terms": len(domain_terms),
+            }
         except Exception as e:
-            logger.error("Error computing vault stopwords: %s", e)
+            logger.error("Error computing vault lexical stats: %s", e)
             raise
+
+    def compute_vault_stopword_details(self, vault_id: str, threshold: float = 0.3) -> Dict[str, Any]:
+        """兼容入口：更新连续 IDF 与领域词典，同时返回统计概要。"""
+        stats = self.compute_vault_lexical_stats(vault_id)
+        return {
+            "words": [],
+            "total_docs": stats["total_docs"],
+            "min_doc_freq": 0,
+            "threshold": threshold,
+            "idf_terms": stats["idf_terms"],
+            "domain_terms": stats["domain_terms"],
+        }

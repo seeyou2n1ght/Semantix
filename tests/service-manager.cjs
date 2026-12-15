@@ -27,6 +27,7 @@ const cp = {
 const modules = {
     obsidian: { Platform: { isDesktop: true, isWin: true }, Notice: class { constructor(message) { notices.push(message); } } },
     '../api/client': { HealthStatus: { READY: 'ready', LOADING: 'loading', ERROR: 'error', NONE: 'none' } },
+    '../i18n/helpers': { t: (key) => key },
     '../utils/node-adapter': {
         getElectronNodeModule(name) { return { child_process: cp,
             fs: { existsSync: file => file === path.join(__dirname, '../engine/.venv/Scripts/python.exe') },

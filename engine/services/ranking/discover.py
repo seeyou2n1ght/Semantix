@@ -1,7 +1,8 @@
 import logging
 from typing import List, Set, Optional
+import numpy as np
 from services.ranking.features import CandidateFeatures
-from services.ranking.mmr import select_by_mmr, cosine_similarity
+from services.ranking.mmr import select_by_mmr
 from services.ranking.labels import LabelResolver
 from config import ranking_config
 
@@ -21,14 +22,24 @@ class DiscoverRanker:
         related_selected: List[CandidateFeatures],
         current_path: Optional[str] = None,
         top_k: int = 4,
-        min_relevance: float = ranking_config.DISCOVER_MIN_RELEVANCE,
+        min_relevance: Optional[float] = None,
         hard_duplicate_threshold: float = ranking_config.DISCOVER_HARD_DUPLICATE_THRESHOLD,
         alpha_related_penalty: float = ranking_config.DISCOVER_ALPHA_RELATED_PENALTY,
         beta_known_relation_penalty: float = ranking_config.DISCOVER_BETA_KNOWN_RELATION_PENALTY,
         mmr_lambda: float = ranking_config.DISCOVER_DEFAULT_MMR_LAMBDA,
+        is_reranked: bool = True,
     ) -> List[CandidateFeatures]:
         if not all_features or top_k <= 0:
             return []
+        effective_min_rel = (
+            min_relevance
+            if min_relevance is not None
+            else (
+                ranking_config.DISCOVER_MIN_RELEVANCE
+                if is_reranked
+                else ranking_config.DISCOVER_FAST_MIN_RELEVANCE
+            )
+        )
 
         # 1. 排除当前笔记路径与已入选 Related 的笔记路径 (硬排除)
         excluded_paths: Set[str] = set()
@@ -37,8 +48,14 @@ class DiscoverRanker:
         for r in related_selected:
             excluded_paths.add(r.candidate.path)
 
-        # Related 已选卡片的向量集合
-        related_vectors = [r.candidate.vector for r in related_selected if r.candidate.vector]
+        # Related 已选卡片的归一化向量矩阵（单次向量化点积，避免嵌套 Python 循环重复转 ndarray）
+        related_vectors = [r.candidate.vector for r in related_selected if r.candidate.vector is not None and len(r.candidate.vector) > 0]
+        related_norm_matrix: Optional[np.ndarray] = None
+        if related_vectors:
+            mat = np.asarray(related_vectors, dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            norms = np.where(norms == 0.0, 1.0, norms)
+            related_norm_matrix = mat / norms
 
         filtered_pool: List[CandidateFeatures] = []
 
@@ -51,13 +68,22 @@ class DiscoverRanker:
             relevance = feat.relevance_score if feat.relevance_score > 0 else (
                 0.5 * feat.rerank_norm + 0.5 * feat.semantic_norm
             )
-            if relevance < min_relevance:
+            if relevance < effective_min_rel:
+                continue
+            if is_reranked and feat.rerank_norm < ranking_config.DISCOVER_MIN_RERANK_NORM:
+                continue
+            if feat.semantic_norm < ranking_config.DISCOVER_MIN_SEMANTIC and feat.shared_links_count == 0:
                 continue
 
             # 3. 计算与 Related 已选集合的最大相似度
-            if related_vectors and feat.candidate.vector:
-                sims = [cosine_similarity(feat.candidate.vector, rv) for rv in related_vectors]
-                max_sim = max(sims) if sims else 0.0
+            if related_norm_matrix is not None and feat.candidate.vector is not None and len(feat.candidate.vector) > 0:
+                cand_vec = np.asarray(feat.candidate.vector, dtype=np.float32)
+                cand_norm = float(np.linalg.norm(cand_vec))
+                if cand_norm > 0.0:
+                    sims = related_norm_matrix @ (cand_vec / cand_norm)
+                    max_sim = float(np.max(sims))
+                else:
+                    max_sim = 0.0
             else:
                 max_sim = 0.0
             feat.max_sim_to_related = max_sim

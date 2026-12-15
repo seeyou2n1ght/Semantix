@@ -1,46 +1,78 @@
-"""Controlled candidate-policy contracts; these do not measure relevance accuracy."""
-from pathlib import Path
+"""Unit tests for v2 ranking candidates, continuous IDF lexical scoring, and adaptive stream policies."""
+import os
 import sys
-
+from unittest.mock import MagicMock
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from services.ranking.features import FeatureBuilder
+from config.model_config import resolve_model_profile, GPU_M3_EMBEDDING_MODEL, CPU_LIGHT_EMBEDDING_MODEL
 from services.ranking.normalizer import ScoreNormalizer
+from services.ranking.features import FeatureBuilder
+from services.ranking.related import RelatedRanker
 from services.retrieval_service import RetrievalCandidate
+from storage.lancedb_storage import LanceDBStorage
 
 
-def candidate(path, semantic=.2, lexical=0., strength=1.):
-    return RetrievalCandidate(
-        path, path, path, [1., 0.], semantic, lexical, 0, [], [], path,
-        lexical_evidence_strength=strength,
-    )
+def test_combine_lexical_with_coverage_scales_proportionately():
+    scores = [10.0, 20.0, 30.0]
+    coverages = [1.0, 0.5, 0.0]
+    combined = ScoreNormalizer.combine_lexical_with_coverage(scores, coverages)
+    assert combined[0] == pytest.approx((10.0 / 30.0) * 1.0)
+    assert combined[1] == pytest.approx((20.0 / 30.0) * (0.25 + 0.75 * 0.5))
+    assert combined[2] == 0.0
+
+    with pytest.raises(ValueError):
+        ScoreNormalizer.combine_lexical_with_coverage([1.0], [1.0, 0.5])
 
 
-@pytest.mark.parametrize('scores,strengths,expected', [
-    ([10., 20., 30.], [1., 1., 1.], [1/3, 2/3, 1.]),
-    ([1_000_000., 4., 2.], [.25, 1., 1.], [.25, 1., .5]),
-    ([100., 80.], [.5, 1.], [.5, 1.]),
-    ([100., 80.], [.25, .5], [.25, .5]),
-    ([100., 80.], [.25, .25], [.25, .2]),
-    ([0., -10.], [1., .25], [0., 0.]),
-    ([100., 4., 0.], [0., 1., 1.], [0., 1., 0.]),
-    ([1e9, 4., 2.], [0., .25, .5], [0., .25, .5]),
-    ([1e9, 4., 2.], [.25, .5, 1.], [.25, .5, 1.]),
-    ([], [], []),
-])
-def test_informative_scale_is_independent_of_discounted_outliers(scores, strengths, expected):
-    actual = ScoreNormalizer.normalize_evidence_lexical(scores, strengths)
-    assert [value * strength for value, strength in zip(actual, strengths)] == pytest.approx(expected)
-    assert all(0. <= value <= 1. for value in actual)
-    if strengths and len(set(strengths)) == 1 and strengths[0] > 0:
-        assert actual == ScoreNormalizer.normalize_batch_lexical(scores)
+def test_fast_mode_applies_stricter_cosine_gate_than_reranked():
+    low_cos = RetrievalCandidate("low.md", "Low", "snippet", [1.0, 0.0], 0.45, 0.0, 0, [], [], "low.md")
+    high_cos = RetrievalCandidate("high.md", "High", "snippet", [1.0, 0.0], 0.72, 0.0, 0, [], [], "high.md")
+    features = FeatureBuilder.build_features([low_cos, high_cos], rerank_scores=None)
+
+    # Without reranker (fast mode), low cosine noise (0.45) is rejected while 0.72 passes
+    selected_fast = RelatedRanker.rank(features, top_k=4, is_reranked=False)
+    assert [f.candidate.path for f in selected_fast] == ["high.md"]
 
 
-def test_lexical_misalignment_is_visible_and_features_keep_strength_cap():
-    with pytest.raises(ValueError, match='must align'):
-        ScoreNormalizer.normalize_evidence_lexical([1.], [])
-    pool = [candidate('weak', .3, 1e9, .25), candidate('topic', .5, 4.)]
-    features = FeatureBuilder.build_features(pool)
-    assert [f.lexical_norm for f in features] == [.25, 1.]
+def test_model_profile_resolution_and_cpu_fallback(monkeypatch):
+    monkeypatch.delenv("SEMANTIX_MODEL_PROFILE", raising=False)
+    monkeypatch.delenv("SEMANTIX_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("SEMANTIX_RERANKER_MODEL", raising=False)
+
+    gpu_prof = resolve_model_profile("cuda")
+    assert gpu_prof.name == "gpu_m3"
+    assert gpu_prof.embedding_model == GPU_M3_EMBEDDING_MODEL
+    assert gpu_prof.embedding_dim == 1024
+    assert gpu_prof.use_fp16_on_gpu is True
+
+    cpu_prof = resolve_model_profile("cpu")
+    assert cpu_prof.name == "cpu_light"
+    assert cpu_prof.embedding_model == CPU_LIGHT_EMBEDDING_MODEL
+    assert cpu_prof.embedding_dim == 512
+    assert cpu_prof.use_fp16_on_gpu is False
+
+    monkeypatch.setenv("SEMANTIX_MODEL_PROFILE", "cpu_light")
+    forced_cpu = resolve_model_profile("cuda")
+    assert forced_cpu.name == "cpu_light"
+    assert forced_cpu.embedding_dim == 512
+
+
+def test_storage_dimension_mismatch_guard_and_explicit_recreate(tmp_path):
+    db_dir = str(tmp_path / "dim_guard")
+    s512 = LanceDBStorage(db_dir, dim=512)
+    s512.close()
+
+    with pytest.raises(RuntimeError, match="Incompatible vector dimension"):
+        LanceDBStorage(db_dir, dim=1024, allow_dim_mismatch=False)
+
+    s1024 = LanceDBStorage(db_dir, dim=1024, allow_dim_mismatch=True)
+    assert s1024.schema_incompatible_reason is not None
+    with pytest.raises(RuntimeError, match="Incompatible vector dimension"):
+        s1024.replace_documents([], {"v": {"a.md"}})
+
+    s1024.recreate_table_for_dim(1024)
+    assert s1024.schema_incompatible_reason is None
+    assert s1024.table.schema.field("vector").type.list_size == 1024
+    s1024.close()

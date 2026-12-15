@@ -114,12 +114,22 @@ def test_unscored_candidates_cannot_bypass_reranker(monkeypatch):
     retrieval = MagicMock()
     retrieval.retrieve_candidates.return_value = candidates
     monkeypatch.setattr(radar.embedding_service, 'encode_query', lambda text: [1., 0.])
-    predict = MagicMock(return_value=[-10.] * ranking_config.RERANK_LIMIT_BALANCED)
+    focus_budget = ranking_config.RERANK_LIMIT_BALANCED + ranking_config.DISCOVER_EXTRA_RERANK_BUDGET
+    predict = MagicMock(return_value=[-10.] * focus_budget)
     monkeypatch.setattr(radar.reranker_service, 'predict_scores', predict)
     pipeline = RadarPipeline(retrieval)
-    assert pipeline.execute('a', 'query') == {'related': [], 'discover': [], 'warnings': []}
+    res = pipeline.execute('a', 'query')
+    assert res['related'] == [] and res['discover'] == [] and res['warnings'] == []
     predict.assert_called_once()
     predict.reset_mock()
+
+    # Search mode uses exact balanced budget without Discover overflow
+    predict.return_value = [-10.] * ranking_config.RERANK_LIMIT_BALANCED
+    res_search = pipeline.execute('a', 'query', query_mode='search')
+    assert res_search['related'] == [] and res_search['discover'] == [] and res_search['warnings'] == []
+    predict.assert_called_once()
+    predict.reset_mock()
+
     assert pipeline.execute('a', 'query', ranking_mode='fast')['related']
     predict.assert_not_called()
     predict.return_value = None

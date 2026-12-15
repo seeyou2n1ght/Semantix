@@ -11,7 +11,7 @@ _DEFAULT_DB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", 
 _RAW_DB_PATH = os.getenv("SEMANTIX_DB_PATH", "").strip()
 DB_PATH = os.path.abspath(_RAW_DB_PATH) if _RAW_DB_PATH else _DEFAULT_DB_DIR
 
-storage = LanceDBStorage(db_path=DB_PATH)
+storage = LanceDBStorage(db_path=DB_PATH, dim=embedding_service.configured_dim, allow_dim_mismatch=True)
 index_service = IndexService(storage, embedding_service)
 retrieval_service = RetrievalService(storage)
 radar_pipeline = RadarPipeline(retrieval_service)

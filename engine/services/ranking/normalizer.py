@@ -5,7 +5,7 @@ from typing import List
 class ScoreNormalizer:
     """
     负责将不同量纲与分布的打分（Cosine 向量相似度、CrossEncoder Logits、BM25 词面分）
-    映射至 [0, 1] 的启发式排序特征，不代表跨查询稳定的匹配概率。
+    映射至 [0, 1] 的启发式排序特征。
     """
 
     @staticmethod
@@ -27,7 +27,7 @@ class ScoreNormalizer:
 
     @staticmethod
     def normalize_batch_lexical(scores: List[float]) -> List[float]:
-        """对批次内的词面/BM25分数做 Min-Max 归一化"""
+        """对批次内的词面/BM25分数做 Max 归一化"""
         if not scores:
             return []
         max_s = max(scores)
@@ -36,23 +36,12 @@ class ScoreNormalizer:
         return [max(0.0, s) / max_s for s in scores]
 
     @staticmethod
-    def normalize_evidence_lexical(
-        scores: List[float], evidence_strengths: List[float],
-    ) -> List[float]:
-        """Keep weaker BM25 outliers out of stronger evidence's scale.
-
-        Each positive evidence tier uses matches of equal or greater strength
-        as its reference. Zero-evidence rows cannot set a reference. The caller
-        still applies the evidence-strength cap after normalization. Batches
-        with one positive strength tier retain the original relative scale.
-        """
-        if len(scores) != len(evidence_strengths):
-            raise ValueError("Lexical scores and evidence strengths must align")
-        references = {
-            strength: max((score for score, other in zip(scores, evidence_strengths)
-                           if other >= strength), default=0.0)
-            for strength in set(evidence_strengths) if strength > 0
-        }
-        return [max(0.0, score) / references[strength]
-                if strength > 0 and references[strength] > 0 else 0.0
-                for score, strength in zip(scores, evidence_strengths)]
+    def combine_lexical_with_coverage(scores: List[float], coverages: List[float]) -> List[float]:
+        """将批次 BM25 相对分与连续 IDF 覆盖率结合，抑制单泛化词满分。"""
+        if len(scores) != len(coverages):
+            raise ValueError("Lexical scores and IDF coverages must align")
+        norm_bm25 = ScoreNormalizer.normalize_batch_lexical(scores)
+        return [
+            round(bm25 * (0.25 + 0.75 * cov), 6) if cov > 0 and bm25 > 0 else 0.0
+            for bm25, cov in zip(norm_bm25, coverages)
+        ]

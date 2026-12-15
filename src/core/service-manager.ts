@@ -2,6 +2,7 @@ import { Notice, Platform } from 'obsidian';
 import SemantixPlugin from '../main';
 import { HealthStatus } from '../api/client';
 import { getElectronNodeModule, getElectronProcess } from '../utils/node-adapter';
+import { t } from '../i18n/helpers';
 
 interface ProcessStream {
     on(event: 'data', listener: (chunk: unknown) => void): unknown;
@@ -117,7 +118,7 @@ export class ServiceManager {
         if (this.healAttempts >= this.maxHealAttempts) {
             this.healingSuspended = true;
             this.reportStatus("后台服务连续异常退出，自愈机制已熔断暂停 🛑");
-            new Notice("Semantix: 引擎连续多次异常退出，已暂停自动拉起。请检查环境或手动启动。");
+            new Notice(t('SERVICE_HEALING_SUSPENDED'));
             return;
         }
 
@@ -164,7 +165,7 @@ export class ServiceManager {
         this.healAttempts = 0;
         this.healingSuspended = false;
         this.cancelSelfHealing();
-        this.lastStatus = '后端已就绪 ✅';
+        this.lastStatus = t('SERVICE_STATUS_READY');
     }
 
     /**
@@ -194,7 +195,7 @@ export class ServiceManager {
         if (!settings.autoStartServer && !force) return;
 
         if (!settings.backendPath || settings.backendPath.trim() === '') {
-            if (force) new Notice("Semantix: 请先在设置中配置后端项目路径。");
+            if (force) new Notice(t('SERVICE_MISSING_BACKEND_PATH'));
             return;
         }
 
@@ -265,7 +266,10 @@ export class ServiceManager {
             const parentPid = electronProc?.pid ? String(electronProc.pid) : '';
             const env: Record<string, string | undefined> = { 
                 ...(electronProc?.env ?? {}), 
-                SEMANTIX_PARENT_PID: parentPid 
+                SEMANTIX_PARENT_PID: parentPid,
+                ...(settings.modelProfile && settings.modelProfile !== 'auto'
+                    ? { SEMANTIX_MODEL_PROFILE: settings.modelProfile }
+                    : {})
             };
 
             const cp = getChildProcess();
@@ -363,7 +367,7 @@ export class ServiceManager {
      */
     public getEffectivePort(): number {
         try {
-            const parsed = new URL(this.plugin.settings.backendUrl || 'http://localhost:8000');
+            const parsed = new URL(this.plugin.settings.backendUrl || 'http://127.0.0.1:8000');
             if (parsed.port) return parseInt(parsed.port, 10);
             return parsed.protocol === 'https:' ? 443 : 80;
         } catch {
