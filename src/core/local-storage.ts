@@ -61,7 +61,7 @@ export function loadLocalDeviceSettings(app: App | undefined): Partial<LocalSett
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
             return null;
         }
-        return pickLocalSettings(raw as Partial<SemantixSettings>);
+        return pickLocalSettings(raw);
     } catch (error) {
         console.warn('Semantix: Could not read device-local settings.', error);
         return null;

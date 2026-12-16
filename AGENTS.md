@@ -16,7 +16,7 @@ Global invariants and routing for Semantix (local-first Obsidian semantic retrie
 - Modifying `engine/` (models, LanceDB, ranking, lexical) -> read `engine/AGENTS.md`
 - Changing HTTP routes, storage schema, or indexing/search contracts -> read `docs/ARCHITECTURE.md`
 - Making a durable architectural trade-off -> read `docs/DECISION.md`
-- Bumping versions or cutting a release -> read `docs/RELEASE.md`
+- Bumping versions, cutting a release, or handling Obsidian plugin review rules -> read `docs/RELEASE.md`
 - Checking current unverified gaps or user operation -> read `docs/PROGRESS.md` or `README.md`
 
 ## Doc Sync Triggers
