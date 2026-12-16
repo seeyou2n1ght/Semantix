@@ -1,12 +1,14 @@
 {
 	"name": "semantix",
-	"version": "0.14.0",
+	"version": "0.14.1",
 	"description": "Surface related notes and unexpected semantic connections as you write.",
 	"main": "main.js",
 	"type": "module",
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+		"test": "node tests/run-all.cjs",
+		"check": "npm run lint && tsc --noEmit --skipLibCheck --types obsidian && npm run build && npm test && npm run check:release",
 		"version": "node version-bump.mjs",
 		"check:release": "node version-bump.mjs --check",
 		"lint": "eslint src --max-warnings 0",

@@ -10,6 +10,7 @@ const paths = {
 	manifest: join(rootDir, "manifest.json"),
 	versions: join(rootDir, "versions.json"),
 	readme: join(rootDir, "README.md"),
+	readmeZh: join(rootDir, "README.zh-CN.md"),
 };
 const engineVersionFiles = [
 	[join(rootDir, "engine/pyproject.toml"), /^(version = ")([^"]+)(")/m],
@@ -26,6 +27,7 @@ function checkRelease() {
 	const manifest = readJson(paths.manifest);
 	const versions = readJson(paths.versions);
 	const readme = readFileSync(paths.readme, "utf8");
+	const readmeZh = readFileSync(paths.readmeZh, "utf8");
 	const errors = [];
 
 	for (const field of ["id", "name", "version", "minAppVersion", "description", "author"]) {
@@ -36,7 +38,8 @@ function checkRelease() {
 	if (manifest.version !== pkg.version) errors.push("manifest.json and package.json versions differ");
 	if (lock.version !== pkg.version || lock.packages?.[""]?.version !== pkg.version) errors.push("package-lock.json version differs");
 	if (versions[pkg.version] !== manifest.minAppVersion) errors.push("versions.json is missing the current compatibility entry");
-	if (!readme.includes(`当前版本：\`v${pkg.version}\``)) errors.push("README.md current version differs");
+	if (!readme.includes(`Version: \`v${pkg.version}\``)) errors.push("README.md current version differs");
+	if (!readmeZh.includes(`当前版本：\`v${pkg.version}\``)) errors.push("README.zh-CN.md current version differs");
 	for (const [path, pattern] of engineVersionFiles) {
 		if (readFileSync(path, "utf8").match(pattern)?.[2] !== pkg.version) errors.push(`${path} version differs`);
 	}
@@ -81,8 +84,11 @@ const lock = readJson(paths.lock);
 const manifest = readJson(paths.manifest);
 const versions = readJson(paths.versions);
 const readme = readFileSync(paths.readme, "utf8");
-const versionPattern = /(当前版本：`v)(\d+\.\d+\.\d+)(`)/;
-if (!versionPattern.test(readme)) throw new Error("README.md current version marker not found");
+const readmeZh = readFileSync(paths.readmeZh, "utf8");
+const readmeEnPattern = /(Version: `v)(\d+\.\d+\.\d+)(`)/;
+const readmeZhPattern = /(当前版本：`v)(\d+\.\d+\.\d+)(`)/;
+if (!readmeEnPattern.test(readme)) throw new Error("README.md current version marker not found");
+if (!readmeZhPattern.test(readmeZh)) throw new Error("README.zh-CN.md current version marker not found");
 const engineContents = engineVersionFiles.map(([path, pattern]) => {
 	const content = readFileSync(path, "utf8");
 	if (content.match(pattern)?.[2] !== pkg.version) throw new Error(`${path} version differs from ${pkg.version}`);
@@ -99,7 +105,8 @@ writeJson(paths.package, pkg);
 writeJson(paths.lock, lock);
 writeJson(paths.manifest, manifest);
 writeJson(paths.versions, versions);
-writeFileSync(paths.readme, readme.replace(versionPattern, (_match, prefix, _old, suffix) => `${prefix}${targetVersion}${suffix}`));
+writeFileSync(paths.readme, readme.replace(readmeEnPattern, (_match, prefix, _old, suffix) => `${prefix}${targetVersion}${suffix}`));
+writeFileSync(paths.readmeZh, readmeZh.replace(readmeZhPattern, (_match, prefix, _old, suffix) => `${prefix}${targetVersion}${suffix}`));
 for (const [path, pattern, content] of engineContents) {
 	writeFileSync(path, content.replace(pattern, (_match, prefix, _old, suffix) => `${prefix}${targetVersion}${suffix}`));
 }

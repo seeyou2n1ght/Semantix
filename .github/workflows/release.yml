@@ -23,19 +23,7 @@ jobs:
       - name: Verify tag
         run: node -e "if (process.env.GITHUB_REF_NAME !== require('./manifest.json').version) process.exit(1)"
       - run: npm ci
-      - run: npm run lint
-      - run: npx tsc --noEmit --skipLibCheck --types obsidian
-      - run: npm run build
-      - run: node tests/indexing.cjs
-      - run: node tests/index-consistency.cjs
-      - run: node tests/radar-ux.cjs
-      - run: node tests/radar-state.cjs
-      - run: node tests/service-manager.cjs
-      - run: node tests/plugin-lifecycle.cjs
-      - run: node tests/api-health.cjs
-      - run: node tests/card-hover-hints.cjs
-      - run: node tests/regressions.cjs
-      - run: npm run check:release
+      - run: npm run check
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

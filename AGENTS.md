@@ -1,57 +1,29 @@
 # Semantix Agent Guide
 
-This file is the repository execution router and invariant anchor. Keep it concise; load detailed documents only when the task needs them.
+Global invariants and routing for Semantix (local-first Obsidian semantic retrieval plugin + Python engine). Keep this file under 80 lines; load linked docs only when triggered.
 
-## Goals and priorities
+## Core Invariants
+- **Vault isolation**: Every stored, retrieved, or deleted record `MUST` scope by `vault_id`.
+- **Index integrity**: Failed updates or dimension mismatches `MUST NOT` destroy the prior valid index.
+- **Truthful state**: Never present loading, partial, degraded, or schema-mismatch states as healthy success.
+- **Safety boundaries**: Default branch is `master`. Never write to `engine/semantix_lance` during dev/tests or kill the user's running engine process. Preserve unrelated uncommitted changes.
 
-Semantix is a local-first semantic retrieval plugin for Obsidian. Prefer correctness, vault isolation, failure visibility, and maintainability over speculative features or benchmark-only speedups.
+## Verification (Single Source of Truth)
+- Plugin & contracts: `npm run check` (lint, Obsidian typecheck, production build, all `tests/*.cjs` including i18n/env-var drift checks, and `check:release`)
+- Python engine: `npm run engine:sync` then `npm run engine:test`
 
-## Core invariants
+## Load On Demand
+- Modifying `engine/` (models, LanceDB, ranking, lexical) -> read `engine/AGENTS.md`
+- Changing HTTP routes, storage schema, or indexing/search contracts -> read `docs/ARCHITECTURE.md`
+- Making a durable architectural trade-off -> read `docs/DECISION.md`
+- Bumping versions or cutting a release -> read `docs/RELEASE.md`
+- Checking current unverified gaps or user operation -> read `docs/PROGRESS.md` or `README.md`
 
-- Vault isolation: every indexed or retrieved record `MUST` be scoped by `vault_id`.
-- Index integrity: a failed document update `MUST NOT` destroy its previous valid index.
-- Model lifecycle: embedding and reranking models `MUST` be created only through the shared services.
-- Fresh UI state: long frontend work `SHOULD` yield to Obsidian and report real progress.
-- Truthful failure: loading, partial, degraded, and failed states `MUST NOT` be presented as success.
-- Security: local binding is the default; token and origin controls remain available for remote use.
-- Consistency: `package.json` is the version SSOT; ranking numbers live in `engine/config/ranking_config.py`.
-
-## Documentation routing
-
-| Need | Read |
-| --- | --- |
-| Product scope, architecture, contracts, invariants | `docs/ARCHITECTURE.md` |
-| Current state, gaps, priorities, release history | `docs/PROGRESS.md` |
-| Durable design decisions and trade-offs | `docs/DECISION.md` |
-| Validation commands and evidence expectations | `docs/TESTING.md` |
-| Installation and user operation | `README.md` |
-
-## Task start
-
-1. Read the routed document for the task.
-2. Inspect the real implementation and `git diff`; documentation may lag code.
-3. Check unresolved questions in `docs/ARCHITECTURE.md` before making a product-level assumption.
-4. Preserve unrelated uncommitted changes.
-
-## Change discipline
-
-- Update `docs/PROGRESS.md` when current status, priorities, gaps, or released history changes.
-- Add an ADR to `docs/DECISION.md` only for a durable choice with meaningful alternatives.
-- Change versions only through `npm run version -- [patch|minor|major]`.
-- Do not instantiate `SentenceTransformer` or `CrossEncoder` in business logic; use the shared services.
-
-## Commands
-
-```powershell
-npm run lint
-npm run build
-npm run check:release
-
-cd engine
-uv sync --locked
-uv run pytest
-```
+## Doc Sync Triggers
+- Changed env vars, startup/install steps, model profiles, defaults, or product limits -> update `README.md` and `README.zh-CN.md`
+- Changed HTTP routes, capabilities, or storage/data contracts -> update `docs/ARCHITECTURE.md`
+- Made a durable design trade-off (or rejected a tempting alternative) -> append an ADR to `docs/DECISION.md`
+- Changed current release status or open unverified gaps -> update `docs/PROGRESS.md`
 
 ## Completion
-
-A change is complete only when the smallest relevant checks in `docs/TESTING.md` pass and the result is backed by current output. A green process exit does not override warnings, skipped coverage, stale generated artifacts, or an unverified runtime path.
+A task is complete only when the relevant verification command above passes with current output and zero warnings. Distinguish verified behavior from unverified runtime or UI paths.
