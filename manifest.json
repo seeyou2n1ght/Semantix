@@ -1,7 +1,7 @@
 {
 	"id": "semantix",
 	"name": "Semantix",
-	"version": "0.15.0",
+	"version": "0.15.1",
 	"minAppVersion": "1.8.7",
 	"description": "Surface related notes and unexpected semantic connections as you write.",
 	"author": "seeyou2night",

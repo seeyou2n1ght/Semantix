@@ -2,9 +2,13 @@
 
 Tracks the current release state and open unverified gaps. Full release history lives in GitHub Releases and `git log`; design trade-offs live in [DECISION.md](DECISION.md).
 
-## Current Release: `v0.15.0` (2026-12-16)
+## Current Release: `v0.15.1` (2026-12-16)
 
-Multi-device sync isolation, sidebar/settings UX polish, and continuous Focus keyword filtering:
+On-demand reranker download & non-CUDA profile isolation patch on top of `v0.15.0`:
+- **On-demand reranker loading**: Startup preloads the reranker only when already cached locally (`is_model_cached`); uncached rerankers are downloaded on demand only when a `balanced`/`high_quality` query requests reranking (`fast` mode never downloads rerankers).
+- **Strict profile & env isolation**: `auto` selects `gpu_m3` only on CUDA (non-CUDA/CPU/MPS default to `cpu_light`), `ServiceManager` explicitly passes `SEMANTIX_MODEL_PROFILE`, `RerankerService._load_model` refreshes profile/model identity, and `scripts/download_models.py` adds `--skip-reranker` and explicit profile resolution logging.
+
+### Baseline from `v0.15.0` (`8a6a205`)
 - **Multi-device safe storage (`minAppVersion: 1.8.7`)**: Machine-specific engine settings (mode, URL, API token, backend path, auto-start, model profile) live in Obsidian device-local storage and incremental index signatures live in IndexedDB, keeping `data.json` clean for synced retrieval preferences.
 - **Sidebar & Settings UX overhaul**: Compact 4-chip bar, single-source disconnected/syncing states, selectable `PopoverPreview` with Open / Insert link actions, deduplicated hover tooltips, and streamlined Settings layout.
 - **Continuous keyword quality & feedback loop**: DailyNote template boilerplate heading detection, `jieba.posseg` POS filtering + Vault structural-term concept-prior weighting (`structural_terms` in `vault_lexical_stats.json`), Focus-only soft `suppressed_display_terms`, and Context Chip `×` 2-click / `Shift+Click` auto-promotion into synced `suppressedChipTerms`.
