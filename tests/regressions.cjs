@@ -63,12 +63,24 @@ class MockEl {
         const obsidian = { Plugin: class {}, Modal: class {}, TFile, TFolder: class {}, Notice: class { constructor(m) { notices.push(m); } }, Platform: { isDesktop: true } };
         const exclusion = loadTs('src/core/exclusion.ts', { picomatch: require('picomatch') }, { window: fakeWindow });
         const batch = loadTs('src/core/index-batch.ts', { '../utils/markdown': loadTs('src/utils/markdown.ts') }, { window: fakeWindow });
-        const defaults = { backendMode: 'local', backendUrl: 'http://127.0.0.1:8000', apiToken: '', dbRetentionDays: 7, exclusionRules: '', syncBatchInterval: 60, autoTrigger: true };
+        const localDefaults = { backendMode: 'local', backendUrl: 'http://127.0.0.1:8000', apiToken: '', autoStartServer: false, pythonPath: 'uv', backendPath: '', modelProfile: 'auto' };
+        const syncedDefaults = { rankingMode: 'balanced', topNResults: 4, debounceDelay: 400, autoTrigger: true, mmrLambda: 0.65, exclusionRules: '', syncBatchInterval: 60, dbRetentionDays: 7, customStopwords: '' };
+        const defaults = { ...localDefaults, ...syncedDefaults };
+        const settingsStub = {
+            DEFAULT_SETTINGS: defaults,
+            DEFAULT_LOCAL_SETTINGS: localDefaults,
+            DEFAULT_SYNCED_SETTINGS: syncedDefaults,
+            LOCAL_SETTING_KEYS: Object.keys(localDefaults),
+            SYNCED_SETTING_KEYS: Object.keys(syncedDefaults)
+        };
+        const localStorageMod = loadTs('src/core/local-storage.ts', { '../settings': settingsStub }, { window: fakeWindow });
         const SemantixPlugin = loadTs('src/main.ts', {
             obsidian,
-            './settings': { DEFAULT_SETTINGS: defaults },
+            './settings': settingsStub,
             './core/index-batch': batch,
             './core/exclusion': exclusion,
+            './core/local-storage': localStorageMod,
+            './utils/node-adapter': { getElectronNodeModule: () => null },
             './i18n/helpers': { t: (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k) },
             './ui/radar-view': { RadarView: class {}, RADAR_VIEW_TYPE: 'radar' }
         }, { window: fakeWindow }).default;

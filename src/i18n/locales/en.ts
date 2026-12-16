@@ -62,6 +62,8 @@ export default {
     SEC_DAILY_GROUP: "Daily Settings",
     SEC_ADVANCED_GROUP: "Advanced & Maintenance (Engine, Model & Storage)",
     SEC_ENGINE_GROUP: "Service Engine & Connectivity",
+    LOCAL_ONLY_BADGE: "This device only",
+    LOCAL_ONLY_ENGINE_HINT: "Connection, backend path, auto-start, and model profile are stored locally on this device and are not synced via data.json.",
     SEC_MAINTENANCE_GROUP: "Storage Maintenance & Diagnostics",
     ADVANCED_ALGO_HEADER: "Algorithm & Filtering",
 

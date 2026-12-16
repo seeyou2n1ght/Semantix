@@ -20,6 +20,7 @@ This file records durable decisions and their trade-offs. Current implementation
 | ADR-0012 | Retain a bounded history window during database maintenance | Accepted for local implementation | 2026-10-29 |
 | ADR-0013 | Reconcile indexed paths without clearing valid documents first | Accepted for local implementation | 2026-10-30 |
 | ADR-0014 | Dual-M3 model profiles, continuous IDF, adaptive dual-stream and active search | Accepted on feature branch | 2026-12-16 |
+| ADR-0015 | Split device-local settings and IndexedDB index signatures from synced `data.json` | Accepted | 2026-12-16 |
 
 ## ADR-0001: Local sidecar with explicit private-remote option
 
@@ -279,3 +280,30 @@ Local mtime/size signatures detect ordinary filesystem changes; they do not prov
 - **Context-adaptive dual-stream & Discover recovery**: Keep Related + Discover in `focus` mode with an independent Discover rerank overflow budget (`DISCOVER_EXTRA_RERANK_BUDGET=6`), reranker rejection floor (`DISCOVER_MIN_RERANK_NORM=0.05`), and UI auto-collapse when Discover is empty. In `search` mode, return a single unified high-relevance list (`discover: []`). Add `POST /search/note-scan` for single-request multi-part consensus + global MMR.
 - **Equal focus on writing follow + active search & 3-tier settings**: Paragraph-first Focus context (260-char cursor-centered window), permanent sidebar semantic search box (Esc/clear returns to Focus), interactive Context Chips (`query_terms`), one-click card ignore, and a 3-tier Settings layout (Health+Index overview, 4-item Daily Settings, collapsed Advanced & Maintenance). Retired `enableOnMobile` and adaptive-stopword UI/preparation code.
 - **Trade-offs**: Upgrading from `INDEX_VERSION=1` (512d) to `gpu_m3` (1024d) requires a one-time index rebuild and downloading `BAAI/bge-m3` weights. Real-Vault human relevance labeling and Obsidian host UI acceptance remain separate verification steps.
+
+## ADR-0015: Split device-local settings and IndexedDB index signatures from synced `data.json`
+
+**Status:** Accepted  
+**Date:** 2026-12-16  
+**Nature:** Plugin persistence layering; no backend HTTP or storage schema change.
+
+### Context
+
+Obsidian Vault sync tools (Obsidian Sync, Git, Syncthing, cloud drives) routinely sync `.obsidian/plugins/semantix/data.json` across machines with different hardware, operating systems, and filesystem layouts (for example, a desktop with an NVIDIA GPU using `gpu_m3` + auto-start vs. a CPU-only laptop needing `cpu_light` and a different `engine/` path). Storing machine-bound engine settings, `apiToken`, and frequently rewritten `indexSignatures` inside `data.json` caused cross-device profile/path overwrites, credential syncing, and frequent merge conflicts during incremental indexing.
+
+### Alternatives considered
+
+1. Keep everything in `data.json` and ask users to exclude it from sync: avoids code changes, but loses cross-device sync for shared retrieval preferences (`exclusionRules`, `rankingMode`, `customStopwords`, etc.).
+2. Move both device settings and `indexSignatures` into `app.saveLocalStorage`: minimal code, but shares Chromium's 5–10 MB `localStorage` quota across all vaults/plugins and performs synchronous main-thread JSON serialization on every incremental index write.
+3. Move `indexSignatures` into the Python engine storage: ties signatures to the physical vector DB, but requires cross-boundary HTTP contract changes and backward-compatibility negotiation.
+4. Store the 7 device-local engine settings via Obsidian's Vault-scoped `app.loadLocalStorage` / `app.saveLocalStorage` (requiring `minAppVersion: "1.8.7"`), store `indexSignatures` in browser-native `IndexedDB` (`semantix-local-state`), and keep only shared UX/retrieval settings in `data.json`.
+
+### Decision and consequences
+
+Choose option 4.
+
+- **Device-local settings (`app.loadLocalStorage` / `app.saveLocalStorage`, key `semantix-local-settings`)**: `backendMode`, `backendUrl`, `apiToken`, `autoStartServer`, `pythonPath`, `backendPath`, and `modelProfile`. Editing local settings or auto-switching ports never writes `data.json`.
+- **Synced settings (`data.json`)**: `rankingMode`, `topNResults`, `debounceDelay`, `autoTrigger`, `mmrLambda`, `exclusionRules`, `syncBatchInterval`, `dbRetentionDays`, and `customStopwords`.
+- **Index signatures (`IndexedDB`, DB `semantix-local-state`, store `index-signatures`, keyed by `vaultId`)**: asynchronous, non-blocking, high-quota, never written to `.obsidian/`, keeping `data.json` quiet during normal writing and indexing.
+- **Migration & foreign-device protection**: On first load with empty local storage, legacy `data.json` entries are migrated when the legacy `backendPath` exists locally (or is empty/remote), migrating only the current `vaultId` signatures and cleaning legacy keys from `data.json`. If a legacy `local` `backendPath` does not exist on the current machine, the plugin treats it as synced from another un-upgraded device, initializes safe local defaults (`modelProfile: "auto"`, `autoStartServer: false`, `backendPath: ""`), and leaves the synced `data.json` untouched until that other machine upgrades.
+- **Trade-offs**: Raises `manifest.json` `minAppVersion` from `1.7.2` to `1.8.7`. Multi-device users upgrading from `<= 0.14.1` should upgrade the plugin on all synced machines together so legacy `data.json` cleanup does not affect an older plugin version.

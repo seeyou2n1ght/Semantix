@@ -20,8 +20,8 @@ function getPath(): PathModule | null {
     return getElectronNodeModule<PathModule>('path');
 }
 
-export interface SemantixSettings {
-    // 1. 引擎连接与模型档位
+export interface LocalSettings {
+    // 1. 引擎连接与模型档位（仅本机生效，不随 data.json 同步）
     backendMode: 'local' | 'remote';
     backendUrl: string;
     apiToken: string;
@@ -29,8 +29,10 @@ export interface SemantixSettings {
     pythonPath: string;
     backendPath: string;
     modelProfile: 'auto' | 'gpu_m3' | 'cpu_light';
+}
 
-    // 2. 写作与检索体验
+export interface SyncedSettings {
+    // 2. 写作与检索体验（随 Vault 配置同步）
     rankingMode: 'fast' | 'balanced' | 'high_quality';
     topNResults: number;
     debounceDelay: number;
@@ -38,13 +40,15 @@ export interface SemantixSettings {
     mmrLambda: number;
     exclusionRules: string;
 
-    // 3. 知识库索引与存储维护
+    // 3. 知识库索引与存储维护偏好（随 Vault 配置同步）
     syncBatchInterval: number;
     dbRetentionDays: number;
     customStopwords: string;
 }
 
-export const DEFAULT_SETTINGS: SemantixSettings = {
+export type SemantixSettings = LocalSettings & SyncedSettings;
+
+export const DEFAULT_LOCAL_SETTINGS: LocalSettings = {
     backendMode: 'local',
     backendUrl: 'http://127.0.0.1:8000',
     apiToken: '',
@@ -52,7 +56,9 @@ export const DEFAULT_SETTINGS: SemantixSettings = {
     pythonPath: 'uv',
     backendPath: '',
     modelProfile: 'auto',
+};
 
+export const DEFAULT_SYNCED_SETTINGS: SyncedSettings = {
     rankingMode: 'balanced',
     topNResults: 4,
     debounceDelay: 400,
@@ -64,6 +70,14 @@ export const DEFAULT_SETTINGS: SemantixSettings = {
     dbRetentionDays: 7,
     customStopwords: ''
 };
+
+export const DEFAULT_SETTINGS: SemantixSettings = {
+    ...DEFAULT_LOCAL_SETTINGS,
+    ...DEFAULT_SYNCED_SETTINGS,
+};
+
+export const LOCAL_SETTING_KEYS = Object.keys(DEFAULT_LOCAL_SETTINGS) as (keyof LocalSettings)[];
+export const SYNCED_SETTING_KEYS = Object.keys(DEFAULT_SYNCED_SETTINGS) as (keyof SyncedSettings)[];
 
 export class SemantixSettingTab extends PluginSettingTab {
     plugin: SemantixPlugin;
@@ -244,11 +258,11 @@ export class SemantixSettingTab extends PluginSettingTab {
         const uvLock = pathMod.join(backendPath, 'uv.lock');
         if (fsMod.existsSync(venvPython)) {
             this.plugin.settings.pythonPath = venvPython;
-            void this.plugin.saveSettings();
+            void this.plugin.saveSettings('local');
             this.updateStatus('python', t('VENV_DETECTED') + venvPython, 'valid');
         } else if (fsMod.existsSync(uvLock)) {
             this.plugin.settings.pythonPath = 'uv';
-            void this.plugin.saveSettings();
+            void this.plugin.saveSettings('local');
             this.updateStatus('python', t('UV_DETECTED'), 'valid');
         } else {
             this.updateStatus('python', t('VENV_NOT_FOUND'), 'error');
@@ -538,7 +552,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                     if (!val) {
                         this.plugin.radar?.onAutoTriggerDisabled();
                     }
-                    await this.plugin.saveSettings();
+                    await this.plugin.saveSettings('synced');
                     this.debounceSettingEl?.toggleClass('is-disabled', !val);
                 }));
 
@@ -551,7 +565,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .setDynamicTooltip()
                 .onChange(async (val) => {
                     this.plugin.settings.debounceDelay = val;
-                    await this.plugin.saveSettings();
+                    await this.plugin.saveSettings('synced');
                 }));
         this.debounceSettingEl = debounceSetting.settingEl;
         this.debounceSettingEl.addClass('semantix-setting-dependent');
@@ -629,6 +643,8 @@ export class SemantixSettingTab extends PluginSettingTab {
         const card = containerEl.createDiv({ cls: 'semantix-settings-card' });
         const header = card.createDiv({ cls: 'semantix-settings-card-header' });
         header.createDiv({ cls: 'semantix-settings-card-title', text: t('SEC_ENGINE_GROUP') });
+        header.createSpan({ cls: 'semantix-local-scope-badge', text: t('LOCAL_ONLY_BADGE') });
+        card.createDiv({ cls: 'semantix-local-scope-hint', text: t('LOCAL_ONLY_ENGINE_HINT') });
 
         // 先放模式与模型档位选择，再放依赖该模式的分支配置（逻辑顺序自上而下）
         const modeSetting = new Setting(card)
@@ -645,7 +661,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .setValue(this.plugin.settings.modelProfile || 'auto')
                 .onChange(async (val) => {
                     this.plugin.settings.modelProfile = val as 'auto' | 'gpu_m3' | 'cpu_light';
-                    await this.plugin.saveSettings();
+                    await this.plugin.saveSettings('local');
                 }));
 
         const branchSlotEl = card.createDiv({ cls: 'semantix-engine-branch-slot' });
@@ -659,7 +675,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 if (val === 'local') {
                     this.plugin.settings.backendUrl = 'http://127.0.0.1:8000';
                 }
-                await this.plugin.saveSettings();
+                await this.plugin.saveSettings('local');
                 this.renderEngineBranch(branchSlotEl);
                 this.refreshStatusDisplay();
             }));
@@ -734,7 +750,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                         .setValue(this.plugin.settings.autoStartServer)
                         .onChange(async (val) => {
                             this.plugin.settings.autoStartServer = val;
-                            await this.plugin.saveSettings();
+                            await this.plugin.saveSettings('local');
                         }));
 
                 this.engineProcessSlotEl = slotEl.createDiv({ cls: 'semantix-engine-process-slot' });
@@ -748,7 +764,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                         .setValue(this.plugin.settings.backendPath)
                         .onChange(async (val) => {
                             this.plugin.settings.backendPath = val;
-                            await this.plugin.saveSettings();
+                            await this.plugin.saveSettings('local');
                             if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
                             this.debounceTimer = window.setTimeout(() => this.validateBackend(val), 800);
                         }));
@@ -765,7 +781,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                     .setValue(this.plugin.settings.backendUrl)
                     .onChange(async (val) => {
                         this.plugin.settings.backendUrl = val;
-                        await this.plugin.saveSettings();
+                        await this.plugin.saveSettings('local');
                     }));
 
             new Setting(slotEl)
@@ -777,7 +793,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                     text.inputEl.type = 'password';
                     text.onChange(async (val) => {
                         this.plugin.settings.apiToken = val;
-                        await this.plugin.saveSettings();
+                        await this.plugin.saveSettings('local');
                     });
                 });
         }
@@ -809,7 +825,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                     const parsed = parseInt(val, 10);
                     if (!isNaN(parsed) && parsed >= 5 && parsed <= 600) {
                         this.plugin.settings.syncBatchInterval = parsed;
-                        await this.plugin.saveSettings();
+                        await this.plugin.saveSettings('synced');
                     }
                 }));
 
@@ -884,7 +900,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .setDynamicTooltip()
                 .onChange(async (val) => {
                     this.plugin.settings.dbRetentionDays = val;
-                    await this.plugin.saveSettings();
+                    await this.plugin.saveSettings('synced');
                 }));
 
         new Setting(card)

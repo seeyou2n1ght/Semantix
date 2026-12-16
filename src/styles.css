@@ -818,6 +818,24 @@
     gap: 8px;
 }
 
+.semantix-local-scope-badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: var(--radius-s);
+    background: var(--background-modifier-hover);
+    color: var(--text-muted);
+    border: 1px solid var(--background-modifier-border);
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.semantix-local-scope-hint {
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+    margin: -2px 0 8px 0;
+    line-height: 1.45;
+}
+
 .semantix-settings-card .setting-item {
     border-top: none;
     border-bottom: 1px solid color-mix(in oklab, var(--background-modifier-border) 55%, transparent);

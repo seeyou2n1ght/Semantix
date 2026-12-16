@@ -1,5 +1,12 @@
 import { Plugin, Notice, WorkspaceLeaf, TAbstractFile, TFile, MarkdownView, Platform } from 'obsidian';
-import { SemantixSettings, DEFAULT_SETTINGS, SemantixSettingTab } from "./settings";
+import {
+    SemantixSettings,
+    DEFAULT_SETTINGS,
+    DEFAULT_LOCAL_SETTINGS,
+    LOCAL_SETTING_KEYS,
+    SYNCED_SETTING_KEYS,
+    SemantixSettingTab
+} from "./settings";
 import { ApiClient, HealthStatus } from './api/client';
 import { IndexDocument } from './api/types';
 import { RadarView, RADAR_VIEW_TYPE } from './ui/radar-view';
@@ -9,12 +16,22 @@ import { extractTagsFromMetadata } from './core/context';
 import { ServiceManager } from './core/service-manager';
 import { readIndexDocument, indexBatchWouldOverflow } from './core/index-batch';
 import { ExclusionMatcher } from './core/exclusion';
+import {
+    FileSignature,
+    SignatureSnapshots,
+    SignatureStore,
+    IndexedDbSignatureStore,
+    hasAnyLocalSetting,
+    loadLocalDeviceSettings,
+    saveLocalDeviceSettings,
+    pickLocalSettings,
+    pickSyncedSettings,
+    sanitizeSignatureSnapshots
+} from './core/local-storage';
+import { getElectronNodeModule } from './utils/node-adapter';
 import { t } from './i18n/helpers';
 
-export interface FileSignature {
-    mtime: number;
-    size: number;
-}
+export type { FileSignature };
 
 export type IndexingState = {
     active: boolean;
@@ -52,8 +69,12 @@ export default class SemantixPlugin extends Plugin {
     public reconciliationStatus: 'unknown' | 'checking' | 'checked' | 'unavailable' | 'failed' = 'unknown';
     private indexGeneration = 0;
     private signatureKey = '';
-    private signatureSnapshots: Record<string, Record<string, FileSignature>> = {};
+    private signatureSnapshots: SignatureSnapshots = {};
+    public signatureStore?: SignatureStore;
     private dataSave: Promise<void> = Promise.resolve();
+    private syncedDataSave: Promise<void> = Promise.resolve();
+    private lastSavedLocalJson = '';
+    private lastSavedSyncedJson = '';
     private searchSettingsTimer: number | null = null;
     private cachedExclusionRules: string | null = null;
     private cachedExclusionMatcher: ExclusionMatcher | null = null;
@@ -654,26 +675,88 @@ export default class SemantixPlugin extends Plugin {
         this.serviceManager.stop();
     }
 
+    private getSignatureStore(): SignatureStore {
+        if (!this.signatureStore) {
+            this.signatureStore = new IndexedDbSignatureStore();
+        }
+        return this.signatureStore;
+    }
+
+    private isForeignLegacyLocalConfig(saved: Record<string, unknown>): boolean {
+        const mode = saved.backendMode === 'remote' ? 'remote' : 'local';
+        if (mode !== 'local') return false;
+        const backendPath = typeof saved.backendPath === 'string' ? saved.backendPath.trim() : '';
+        if (!backendPath) return false;
+        const fsMod = getElectronNodeModule<{ existsSync: (path: string) => boolean }>('fs');
+        if (!fsMod || typeof fsMod.existsSync !== 'function') return false;
+        try {
+            return !fsMod.existsSync(backendPath);
+        } catch {
+            return false;
+        }
+    }
+
     async loadSettings() {
         const raw = (await this.loadData()) as Record<string, unknown> | null;
-        const saved = (raw?.settings || raw || {}) as Partial<SemantixSettings>;
+        const saved = (
+            raw?.settings && typeof raw.settings === 'object' && !Array.isArray(raw.settings)
+                ? raw.settings
+                : raw || {}
+        ) as Record<string, unknown>;
+
         this.settings = { ...DEFAULT_SETTINGS };
-        for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof SemantixSettings)[]) {
+
+        // 1. 共享设置：始终从 data.json 加载
+        for (const key of SYNCED_SETTING_KEYS) {
             if (saved[key] !== undefined) Object.assign(this.settings, { [key]: saved[key] });
         }
         this.settings.dbRetentionDays = Math.max(1, this.settings.dbRetentionDays);
-        const snapshots = raw?.indexSignatures;
-        if (snapshots && typeof snapshots === 'object' && !Array.isArray(snapshots)) {
-            for (const [key, value] of Object.entries(snapshots)) {
-                if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-                const valid: Record<string, FileSignature> = {};
-                for (const [path, signature] of Object.entries(value as Record<string, unknown>)) {
-                    const sig = signature as FileSignature | null;
-                    if (sig && Number.isFinite(sig.mtime) && Number.isFinite(sig.size)) valid[path] = { ...sig };
+
+        // 2. 本机设置：从 Obsidian 本机存储加载；首次升级时按需迁移旧 data.json
+        const localStored = loadLocalDeviceSettings(this.app);
+        const hasLegacyLocal = hasAnyLocalSetting(saved);
+        let isForeignLegacy = false;
+        let shouldPersistLocal = false;
+        let shouldCleanupLegacyData = false;
+
+        if (localStored !== null) {
+            for (const key of LOCAL_SETTING_KEYS) {
+                if (localStored[key] !== undefined) Object.assign(this.settings, { [key]: localStored[key] });
+            }
+        } else if (hasLegacyLocal) {
+            isForeignLegacy = this.isForeignLegacyLocalConfig(saved);
+            if (isForeignLegacy) {
+                // 另一台设备尚未升级同步过来的旧配置：本机使用安全默认值，且不破坏远端旧设备的 data.json
+                Object.assign(this.settings, DEFAULT_LOCAL_SETTINGS);
+                shouldPersistLocal = true;
+            } else {
+                for (const key of LOCAL_SETTING_KEYS) {
+                    if (saved[key] !== undefined) Object.assign(this.settings, { [key]: saved[key] });
                 }
-                this.signatureSnapshots[key] = valid;
+                shouldPersistLocal = true;
+                shouldCleanupLegacyData = true;
+            }
+        } else {
+            shouldPersistLocal = true;
+        }
+
+        // 3. 索引签名：从本机 IndexedDB 加载；首次升级时迁移当前 vaultId 的旧签名
+        this.signatureSnapshots = {};
+        const storedSignatures = await this.getSignatureStore().load(this.vaultId);
+        let shouldPersistSignatures = false;
+        if (storedSignatures !== null) {
+            this.signatureSnapshots = storedSignatures;
+        } else if (raw?.indexSignatures !== undefined) {
+            const legacySnapshots = sanitizeSignatureSnapshots(raw.indexSignatures, this.vaultId);
+            if (legacySnapshots) {
+                this.signatureSnapshots = legacySnapshots;
+                shouldPersistSignatures = true;
+            }
+            if (!isForeignLegacy) {
+                shouldCleanupLegacyData = true;
             }
         }
+
         // Windows IPv6 fallback avoidance: normalize local localhost -> 127.0.0.1 while preserving signature snapshots.
         if (this.settings.backendMode === 'local' && /^http:\/\/localhost(:\d+)?\/?$/i.test(this.settings.backendUrl)) {
             const oldUrl = this.settings.backendUrl.replace(/\/$/, '');
@@ -683,11 +766,35 @@ export default class SemantixPlugin extends Plugin {
             if (this.signatureSnapshots[oldKey] && !this.signatureSnapshots[newKey]) {
                 this.signatureSnapshots[newKey] = this.signatureSnapshots[oldKey];
                 delete this.signatureSnapshots[oldKey];
+                shouldPersistSignatures = true;
             }
             this.settings.backendUrl = newUrl;
+            shouldPersistLocal = true;
         }
+
         this.signatureKey = '';
         this.selectSignatureSnapshot();
+
+        if (shouldPersistLocal) {
+            saveLocalDeviceSettings(this.app, this.settings);
+        }
+        if (shouldPersistSignatures) {
+            try {
+                await this.saveIndexSignatures();
+            } catch (error) {
+                console.warn('Semantix: Could not migrate index signatures to local IndexedDB.', error);
+            }
+        }
+        if (shouldCleanupLegacyData) {
+            try {
+                await this.saveSyncedSettings();
+            } catch (error) {
+                console.warn('Semantix: Could not clean migrated local settings from data.json.', error);
+            }
+        }
+
+        this.lastSavedLocalJson = JSON.stringify(pickLocalSettings(this.settings));
+        this.lastSavedSyncedJson = JSON.stringify(pickSyncedSettings(this.settings));
     }
 
     private indexEndpointKey(): string {
@@ -714,25 +821,51 @@ export default class SemantixPlugin extends Plugin {
         this.syncManager?.setConnectionReady(false);
     }
 
-    public savePluginData(): Promise<void> {
+    public saveIndexSignatures(): Promise<void> {
         this.signatureSnapshots[this.signatureKey] = this.fileSignatures;
-        const snapshot = JSON.parse(JSON.stringify({ ...this.settings, indexSignatures: this.signatureSnapshots })) as unknown;
-        const save = this.dataSave.catch(() => undefined).then(() => this.saveData(snapshot));
+        const snapshot = JSON.parse(JSON.stringify(this.signatureSnapshots)) as SignatureSnapshots;
+        const save = this.dataSave.catch(() => undefined).then(() =>
+            this.getSignatureStore().save(this.vaultId, snapshot)
+        );
         this.dataSave = save;
         return save;
     }
 
+    public saveSyncedSettings(): Promise<void> {
+        const payload = JSON.parse(JSON.stringify(pickSyncedSettings(this.settings))) as Record<string, unknown>;
+        const serialized = JSON.stringify(payload);
+        const save = this.syncedDataSave.catch(() => undefined).then(async () => {
+            await this.saveData(payload);
+            this.lastSavedSyncedJson = serialized;
+        });
+        this.syncedDataSave = save;
+        return save;
+    }
+
+    public savePluginData(): Promise<void> {
+        return this.saveIndexSignatures();
+    }
+
     private persistIndexState(): void {
-        void this.savePluginData().catch(error => {
+        void this.saveIndexSignatures().catch(error => {
             this.reconciliationStatus = 'failed';
             console.error('Semantix: Could not persist successful index signatures.', error);
             new Notice(t('NOTICE_SYNC_PERSIST_FAILED'));
         });
     }
 
-    async saveSettings() {
+    async saveSettings(scope: 'all' | 'local' | 'synced' = 'all') {
         this.selectSignatureSnapshot();
-        await this.savePluginData();
+        const localJson = JSON.stringify(pickLocalSettings(this.settings));
+        const syncedJson = JSON.stringify(pickSyncedSettings(this.settings));
+
+        if (scope === 'local' || (scope === 'all' && localJson !== this.lastSavedLocalJson)) {
+            saveLocalDeviceSettings(this.app, this.settings);
+            this.lastSavedLocalJson = localJson;
+        }
+        if (scope === 'synced' || (scope === 'all' && syncedJson !== this.lastSavedSyncedJson)) {
+            await this.saveSyncedSettings();
+        }
         // 通知 apiClient 更新配置 URL
         this.apiClient.updateSettings(this.settings, this.vaultId);
         // 配置更新后立即重新探活
@@ -850,7 +983,7 @@ export default class SemantixPlugin extends Plugin {
             this.reconciliationStatus = 'checked';
             this.radar.onFileOpen(null);
             this.forEachRadarView(view => view.refreshStateBanner?.());
-            try { await this.savePluginData(); }
+            try { await this.saveIndexSignatures(); }
             catch (error) {
                 this.reconciliationStatus = 'failed';
                 console.error('Semantix: Index was cleared but sync record persistence failed.', error);
@@ -924,7 +1057,7 @@ export default class SemantixPlugin extends Plugin {
         this.searchSettingsTimer = window.setTimeout(() => {
             this.searchSettingsTimer = null;
             this.queueSettingsRefresh();
-            void this.saveSettings().then(() => this.flushSettingsRefresh()).catch(error => {
+            void this.saveSettings('synced').then(() => this.flushSettingsRefresh()).catch(error => {
                 console.error('Semantix: Could not apply search settings.', error);
                 new Notice(t('NOTICE_SEARCH_SETTINGS_FAILED'));
             });

@@ -247,7 +247,7 @@ export class ServiceManager {
                     if (typeof error !== 'object' || error === null || !('code' in error) || error.code !== 'EADDRINUSE') throw error;
                     effectivePort = await probe(0);
                     settings.backendUrl = `http://127.0.0.1:${effectivePort}`;
-                    await this.plugin.saveSettings();
+                    await this.plugin.saveSettings('local');
                     this.reportStatus(`默认端口被占用，改用 ${effectivePort} 端口`);
                 }
             }

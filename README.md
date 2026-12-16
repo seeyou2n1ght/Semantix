@@ -7,7 +7,7 @@ Semantix runs beside your editor and surfaces two streams from your own vault—
 - **Related**: Notes most directly relevant to what you are writing or searching right now.
 - **Discover**: Relevant yet diverse notes from other topics or folders to spark unexpected connections.
 
-> Version: `v0.14.1` · Desktop Obsidian only (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
+> Version: `v0.14.1` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
 
 ---
 
@@ -22,6 +22,7 @@ Semantix runs beside your editor and surfaces two streams from your own vault—
   - **CPU (`cpu_light`, auto on CPU-only machines)**: `BAAI/bge-small-zh-v1.5` (512-dim, FP32) + `BAAI/bge-reranker-base` (FP32) for lower memory usage.
   - Switch profiles anytime in **Settings → Advanced & Maintenance → Model profile**.
 - **Vault Isolation & Safe Storage Reclaim**: Multiple vaults safely share one engine (every query and write is strictly vault-scoped). Manual **Optimize storage** reclaims old snapshots older than a safe 60-second active-reader window without risking concurrent reads.
+- **Multi-Device Sync Safe**: Retrieval preferences (ranking quality, exclusions, stopwords, etc.) stay in `.obsidian/plugins/semantix/data.json` so they sync cleanly across devices, while machine-specific engine settings (mode, URL, API token, backend path, auto-start, model profile) and incremental index signatures are stored locally per device (Obsidian local storage + IndexedDB) and never overwrite other machines.
 
 ---
 

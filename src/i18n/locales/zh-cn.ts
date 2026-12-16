@@ -62,6 +62,8 @@ export default {
     SEC_DAILY_GROUP: "日常设置",
     SEC_ADVANCED_GROUP: "高级与维护（引擎、模型与存储）",
     SEC_ENGINE_GROUP: "服务引擎与连接模式",
+    LOCAL_ONLY_BADGE: "仅本机生效",
+    LOCAL_ONLY_ENGINE_HINT: "此区域的连接地址、后端路径、自启开关与模型档位仅保存在当前设备，不会随 data.json 同步到其他设备。",
     SEC_MAINTENANCE_GROUP: "存储维护与系统诊断",
     ADVANCED_ALGO_HEADER: "算法与过滤调优",
 

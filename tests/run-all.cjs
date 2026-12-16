@@ -4,6 +4,7 @@ const path = require('node:path');
 const SUITES = [
     'indexing.cjs',
     'index-consistency.cjs',
+    'local-storage.cjs',
     'radar-ux.cjs',
     'radar-state.cjs',
     'service-manager.cjs',

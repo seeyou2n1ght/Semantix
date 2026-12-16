@@ -41,9 +41,12 @@ const i18nHelpers = {
     }
 };
 const HealthStatus = { READY: 'ready', LOADING: 'loading', ERROR: 'error', NONE: 'none' };
+const localStorageMod = load('src/core/local-storage.ts', {
+    '../settings': { LOCAL_SETTING_KEYS: [], SYNCED_SETTING_KEYS: [] }
+});
 const Semantix = load('src/main.ts', { obsidian, './core/index-batch': batch,
-    './core/exclusion': exclusion, './i18n/helpers': i18nHelpers,
-    './api/client': { HealthStatus } }).default;
+    './core/exclusion': exclusion, './core/local-storage': localStorageMod,
+    './i18n/helpers': i18nHelpers, './api/client': { HealthStatus } }).default;
 function stub(files, read) {
     const batches = [];
     const plugin = { settings: { syncBatchInterval: 60, exclusionRules: '' }, vaultId: 'test',

@@ -18,17 +18,48 @@ function load(file, modules = {}) {
 }
 const exclusion = load('src/core/exclusion.ts', {picomatch:require('picomatch')});
 const batch = load('src/core/index-batch.ts', {'../utils/markdown':load('src/utils/markdown.ts')});
-const defaults = {backendMode:'local',backendUrl:'http://127.0.0.1:8000',apiToken:'',dbRetentionDays:7,exclusionRules:'',syncBatchInterval:60,autoTrigger:true};
-const Semantix = load('src/main.ts', {obsidian,'./settings':{DEFAULT_SETTINGS:defaults},'./core/index-batch':batch,'./core/exclusion':exclusion,'./i18n/helpers':{t:key=>key},'./ui/radar-view':{RadarView,RADAR_VIEW_TYPE:'radar'}}).default;
+const localDefaults = {backendMode:'local',backendUrl:'http://127.0.0.1:8000',apiToken:'',autoStartServer:false,pythonPath:'uv',backendPath:'',modelProfile:'auto'};
+const syncedDefaults = {rankingMode:'balanced',topNResults:4,debounceDelay:400,autoTrigger:true,mmrLambda:0.65,exclusionRules:'',syncBatchInterval:60,dbRetentionDays:7,customStopwords:''};
+const defaults = {...localDefaults,...syncedDefaults};
+const settingsStub = {
+ DEFAULT_SETTINGS:defaults,
+ DEFAULT_LOCAL_SETTINGS:localDefaults,
+ DEFAULT_SYNCED_SETTINGS:syncedDefaults,
+ LOCAL_SETTING_KEYS:Object.keys(localDefaults),
+ SYNCED_SETTING_KEYS:Object.keys(syncedDefaults)
+};
+const localStorageMod = load('src/core/local-storage.ts', {'../settings':settingsStub});
+const nodeAdapterStub = {getElectronNodeModule:()=>null};
+const Semantix = load('src/main.ts', {
+ obsidian,
+ './settings':settingsStub,
+ './core/index-batch':batch,
+ './core/exclusion':exclusion,
+ './core/local-storage':localStorageMod,
+ './utils/node-adapter':nodeAdapterStub,
+ './i18n/helpers':{t:key=>key},
+ './ui/radar-view':{RadarView,RADAR_VIEW_TYPE:'radar'}
+}).default;
 const Sync = load('src/core/sync.ts', {obsidian,'./index-batch':batch,'./exclusion':exclusion}).SyncManager;
 function deferred(){let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};}
 function fixture(paths=['a.md']) {
  const p = new Semantix();
  let data = null;
+ const localMap = new Map();
+ const sigDb = new Map();
  p.settings = {...defaults}; p.vaultId='v';
  const files = paths.map(path=>new TFile(path));
  const indexed = new Map(paths.map(path=>[path,'old']));
- p.app = {vault:{getMarkdownFiles:()=>files,getAbstractFileByPath:path=>files.find(file=>file.path===path),cachedRead:async file=>'new '+file.path},workspace:{getLeavesOfType:()=>[]}};
+ p.app = {
+  vault:{getMarkdownFiles:()=>files,getAbstractFileByPath:path=>files.find(file=>file.path===path),cachedRead:async file=>'new '+file.path},
+  workspace:{getLeavesOfType:()=>[]},
+  loadLocalStorage:key=>localMap.has(key)?JSON.parse(JSON.stringify(localMap.get(key))):null,
+  saveLocalStorage:(key,val)=>{if(val===null)localMap.delete(key);else localMap.set(key,JSON.parse(JSON.stringify(val)));}
+ };
+ p.signatureStore = {
+  load:async vaultId=>sigDb.has(vaultId)?JSON.parse(JSON.stringify(sigDb.get(vaultId))):null,
+  save:async (vaultId,snapshots)=>{sigDb.set(vaultId,JSON.parse(JSON.stringify(snapshots)));}
+ };
  p.loadData=async()=>data; p.saveData=async value=>{data=JSON.parse(JSON.stringify(value));};
  p.getFileContext=()=>({tags:[],links:[]});
  p.checkConnection=async()=>{}; p.getConnectionStatus=()=> 'connected';
@@ -39,7 +70,7 @@ function fixture(paths=['a.md']) {
  indexDelete:async ({paths})=>{paths.forEach(path=>indexed.delete(path));return {status:'success'};},clearIndex:async()=>{indexed.clear();return true;},rebuildFtsIndex:async()=>true};
  p.syncManager=new Sync(p);p.syncManager.setConnectionReady(true);
  p.selectSignatureSnapshot();p.syncManager.setConnectionReady(true);
- return {p,files,indexed,getData:()=>data};
+ return {p,files,indexed,getData:()=>data,localMap,sigDb};
 }
 (async()=>{
  // Real picomatch semantics, including legacy directory prefixes.
@@ -62,21 +93,22 @@ function fixture(paths=['a.md']) {
  queryExclusions.p.fileSignatures={'Private/stale.md':{mtime:1,size:10},'one.md':{mtime:1,size:10}};
  queryExclusions.p.indexedPaths=new Set(['Private/current.md','Private/indexed.md','keep.md']);
  assert.deepEqual(Array.from(queryExclusions.p.getExcludedPathsForQuery()),['Private/current.md','Archive/current.md','Private/stale.md','one.md','Private/indexed.md']);
- // Persisted records reload under their endpoint, and never leak to a second endpoint.
+ // Persisted records reload under their endpoint from local signature store, without touching data.json, and never leak to a second endpoint.
  const f=fixture();
  f.p.onPathsIndexed([{path:'a.md',text:'old',sourceSignature:{mtime:1,size:10}}]);await f.p.dataSave;
- const reloaded=fixture();reloaded.p.loadData=async()=>f.getData();await reloaded.p.loadSettings();
+ assert.equal(f.getData(), null, 'indexing must not write signatures into synced data.json');
+ const reloaded=fixture();reloaded.p.loadData=async()=>f.getData();reloaded.p.signatureStore=f.p.signatureStore;await reloaded.p.loadSettings();
  assert.equal(reloaded.p.fileSignatures['a.md'].mtime,1);
  reloaded.p.settings.backendUrl='http://localhost:9000';reloaded.p.selectSignatureSnapshot();assert.equal(Object.keys(reloaded.p.fileSignatures).length,0);
  reloaded.p.settings.backendUrl=defaults.backendUrl;reloaded.p.selectSignatureSnapshot();assert.equal(reloaded.p.fileSignatures['a.md'].mtime,1);
  // Concurrent persistence commits stay ordered, and a rejected save remains visible.
  const saving=fixture();const firstSave=deferred();const committed=[];
- saving.p.saveData=async value=>{if(!committed.length)await firstSave.promise;committed.push(value);};
+ saving.p.signatureStore={load:async()=>null,save:async (_vaultId,snapshots)=>{if(!committed.length)await firstSave.promise;committed.push(snapshots);}};
  saving.p.onPathsIndexed([{path:'a.md',text:'first',sourceSignature:{mtime:1,size:10}}]);
  await Promise.resolve();saving.p.onPathsIndexed([{path:'a.md',text:'second',sourceSignature:{mtime:2,size:20}}]);
  assert.equal(committed.length,0);firstSave.resolve();await saving.p.dataSave;
- assert.equal(committed.length,2);assert.equal(Object.values(committed.at(-1).indexSignatures)[0]['a.md'].mtime,2);
- saving.p.saveData=async()=>{throw new Error('controlled persistence failure');};
+ assert.equal(committed.length,2);assert.equal(Object.values(committed.at(-1))[0]['a.md'].mtime,2);
+ saving.p.signatureStore={load:async()=>null,save:async()=>{throw new Error('controlled persistence failure');}};
  saving.p.onPathsIndexed([{path:'a.md',text:'third',sourceSignature:{mtime:3,size:30}}]);
  await saving.p.dataSave.catch(()=>{});await Promise.resolve();assert.equal(saving.p.reconciliationStatus,'failed');
  // Ordinary offline edit, addition, deletion, and excluded stale path reconciliation.
