@@ -7,7 +7,7 @@ Semantix runs beside your editor and surfaces two streams from your own vault—
 - **Related**: Notes most directly relevant to what you are writing or searching right now.
 - **Discover**: Relevant yet diverse notes from other topics or folders to spark unexpected connections.
 
-> Version: `v0.15.1` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
+> Version: `v0.15.2` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
 
 ---
 

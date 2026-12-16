@@ -2,11 +2,12 @@
 
 Tracks the current release state and open unverified gaps. Full release history lives in GitHub Releases and `git log`; design trade-offs live in [DECISION.md](DECISION.md).
 
-## Current Release: `v0.15.1` (2026-12-16)
+## Current Release: `v0.15.2` (2026-12-16)
 
-On-demand reranker download & non-CUDA profile isolation patch on top of `v0.15.0`:
-- **On-demand reranker loading**: Startup preloads the reranker only when already cached locally (`is_model_cached`); uncached rerankers are downloaded on demand only when a `balanced`/`high_quality` query requests reranking (`fast` mode never downloads rerankers).
-- **Strict profile & env isolation**: `auto` selects `gpu_m3` only on CUDA (non-CUDA/CPU/MPS default to `cpu_light`), `ServiceManager` explicitly passes `SEMANTIX_MODEL_PROFILE`, `RerankerService._load_model` refreshes profile/model identity, and `scripts/download_models.py` adds `--skip-reranker` and explicit profile resolution logging.
+Obsidian review compliance & on-demand model download patch on top of `v0.15.0`:
+- **Obsidian review lint fix & runbook**: Removed the unnecessary type assertion flagged in `src/core/local-storage.ts` and documented Obsidian Community Plugin review pitfalls and release guardrails in [RELEASE.md](RELEASE.md).
+- **On-demand reranker loading (`v0.15.1`)**: Startup preloads the reranker only when already cached locally (`is_model_cached`); uncached rerankers are downloaded on demand only when a `balanced`/`high_quality` query requests reranking (`fast` mode never downloads rerankers).
+- **Strict profile & env isolation (`v0.15.1`)**: `auto` selects `gpu_m3` only on CUDA (non-CUDA/CPU/MPS default to `cpu_light`), `ServiceManager` explicitly passes `SEMANTIX_MODEL_PROFILE`, `RerankerService._load_model` refreshes profile/model identity, and `scripts/download_models.py` adds `--skip-reranker` and explicit profile resolution logging.
 
 ### Baseline from `v0.15.0` (`8a6a205`)
 - **Multi-device safe storage (`minAppVersion: 1.8.7`)**: Machine-specific engine settings (mode, URL, API token, backend path, auto-start, model profile) live in Obsidian device-local storage and incremental index signatures live in IndexedDB, keeping `data.json` clean for synced retrieval preferences.

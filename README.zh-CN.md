@@ -7,7 +7,7 @@ Semantix 运行在你的编辑器侧边栏，在你写作或查找资料时，�
 - **强相关（Related）**：与当前段落或搜索意图最直接相关的笔记。
 - **跨界发现（Discover）**：与当前主题语义相通、但来自不同目录或视角的笔记，用来激发跨主题联想。
 
-> 当前版本：`v0.15.1` · 仅支持桌面端 Obsidian `1.8.7+` · [English README](README.md)
+> 当前版本：`v0.15.2` · 仅支持桌面端 Obsidian `1.8.7+` · [English README](README.md)
 
 ---
 
