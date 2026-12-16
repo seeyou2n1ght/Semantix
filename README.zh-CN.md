@@ -37,10 +37,11 @@ cd engine
 uv sync --locked
 ```
 
-建议首次使用前预下载模型，方便直接查看下载进度（默认通过 `hf-mirror.com` 加速，海外网络可加 `--no-mirror`）：
+建议首次使用前按当前设备需求预下载模型（运行时引擎仅在本地已有缓存时才启动预热精排；未缓存时仅在 `平衡` / `精准` 检索首次需要精排时按需下载，`快速` 模式永远不会下载精排模型；默认通过 `hf-mirror.com` 加速，海外网络可加 `--no-mirror`）：
 
 ```bash
-uv run python scripts/download_models.py
+uv run python scripts/download_models.py                                      # 自动按当前硬件档位下载
+uv run python scripts/download_models.py --profile cpu_light --skip-reranker  # 纯 CPU 快速模式仅下载向量模型
 ```
 
 如需手动启动后端（默认监听 `http://127.0.0.1:8000`）：

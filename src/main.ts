@@ -426,7 +426,8 @@ export default class SemantixPlugin extends Plugin {
         this.updateAllViewStatus(nextStatus);
         if (isConnected && !requiresRebuild && this.reconciliationPending) void this.reconcileVaultIndex();
         if (isConnected && !requiresRebuild) {
-            const rerankerJustReady = prevRerankerStatus === 'loading' && currRerankerStatus === 'ready';
+            const rerankerJustReady = (prevRerankerStatus === 'loading' || prevRerankerStatus === 'not_loaded')
+                && currRerankerStatus === 'ready';
             this.radar?.maybeAutoHydrateOnReady?.(rerankerJustReady);
         }
         this.flushSettingsRefresh();

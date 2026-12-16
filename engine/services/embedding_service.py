@@ -11,6 +11,7 @@ from services.device_service import device_manager
 from config.model_config import (
     resolve_model_profile,
     embedding_load_options,
+    is_model_cached,
 )
 
 logger = logging.getLogger("semantix")
@@ -65,12 +66,20 @@ class EmbeddingService:
             self._query_cache.clear()
 
             use_fp16 = target_device != "cpu" and self.profile.use_fp16_on_gpu
+            cached = is_model_cached(self.model_name)
+            if self.profile.name == "gpu_m3" and target_device == "cpu":
+                logger.warning(
+                    "Model profile 'gpu_m3' is active on CPU (requested via SEMANTIX_MODEL_PROFILE=gpu_m3); "
+                    "switch to 'auto' or 'cpu_light' for lightweight CPU models."
+                )
             logger.info(
-                "Loading embedding model: %s on %s (profile: %s, fp16=%s)...",
+                "%s: %s on %s (profile=%s, fp16=%s, source=%s)...",
+                "Loading embedding model (cached)" if cached else "Downloading missing embedding model",
                 self.model_name,
                 target_device,
                 self.profile_version,
                 use_fp16,
+                "local_cache" if cached else "huggingface_download",
             )
             try:
                 opts = embedding_load_options(self.model_name, device=target_device, use_fp16=use_fp16)

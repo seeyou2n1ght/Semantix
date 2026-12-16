@@ -24,6 +24,7 @@ const cp = {
     spawn(command, args, options) { spawned = { command, args, options }; return child; },
     execFileSync(file, args, options) { commands.push({ file, args: Array.from(args), options: { ...options } }); return Buffer.from(''); }
 };
+let electronEnv = {};
 const modules = {
     obsidian: { Platform: { isDesktop: true, isWin: true }, Notice: class { constructor(message) { notices.push(message); } } },
     '../api/client': { HealthStatus: { READY: 'ready', LOADING: 'loading', ERROR: 'error', NONE: 'none' } },
@@ -33,7 +34,7 @@ const modules = {
             fs: { existsSync: file => file === path.join(__dirname, '../engine/.venv/Scripts/python.exe') },
             path, net: netModule,
             process: { kill(pid, signal) { groupKill = { pid, signal }; } } }[name]; },
-        getElectronProcess() { return { pid: 99, env: {} }; }
+        getElectronProcess() { return { pid: 99, env: electronEnv }; }
     }
 };
 const source = fs.readFileSync(path.join(__dirname, '../src/core/service-manager.ts'), 'utf8');
@@ -68,11 +69,22 @@ async function fireTimer(delay) {
         resetStartupNotice() {}, updateAllViewStatus() {}, checkConnection() {}
     };
     const manager = new serviceExports.ServiceManager(plugin);
+    electronEnv = { SEMANTIX_MODEL_PROFILE: 'gpu_m3' };
+    plugin.settings.modelProfile = 'auto';
     await manager.start();
     assert.equal(spawned.command, path.join(engine, '.venv/Scripts/python.exe'));
     assert.deepEqual(Array.from(spawned.args.slice(0, 3)), ['-m', 'uvicorn', 'main:app']);
     assert.equal(spawned.options.shell, false);
     assert.equal(spawned.options.windowsHide, true);
+    assert.equal(spawned.options.env.SEMANTIX_MODEL_PROFILE, 'auto', 'auto profile must explicitly override inherited SEMANTIX_MODEL_PROFILE');
+    manager.stop();
+    plugin.settings.modelProfile = 'cpu_light';
+    await manager.start();
+    assert.equal(spawned.options.env.SEMANTIX_MODEL_PROFILE, 'cpu_light');
+    electronEnv = {};
+    manager.stop();
+    commands = [];
+    await manager.start();
     manager.stop();
     assert.deepEqual(commands, [{ file: 'taskkill', args: ['/F', '/T', '/PID', '12345'], options: { shell: false, windowsHide: true } }]);
     let finishHealth;

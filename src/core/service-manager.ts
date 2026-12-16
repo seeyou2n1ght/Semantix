@@ -267,9 +267,7 @@ export class ServiceManager {
             const env: Record<string, string | undefined> = { 
                 ...(electronProc?.env ?? {}), 
                 SEMANTIX_PARENT_PID: parentPid,
-                ...(settings.modelProfile && settings.modelProfile !== 'auto'
-                    ? { SEMANTIX_MODEL_PROFILE: settings.modelProfile }
-                    : {})
+                SEMANTIX_MODEL_PROFILE: settings.modelProfile || 'auto'
             };
 
             const cp = getChildProcess();

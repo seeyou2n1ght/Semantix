@@ -37,10 +37,11 @@ cd engine
 uv sync --locked
 ```
 
-*(Optional, recommended for first run or offline use)* Pre-download local model weights:
+*(Optional, recommended for first run or offline use)* Pre-download local model weights for your active profile (at runtime, missing reranker models are only downloaded on demand when using `Balanced` or `High quality`, never in `Fast` mode):
 
 ```bash
-uv run python scripts/download_models.py        # uses hf-mirror.com by default
+uv run python scripts/download_models.py                  # auto-matches current hardware via hf-mirror.com
+uv run python scripts/download_models.py --profile cpu_light --skip-reranker  # CPU Fast mode only
 uv run python scripts/download_models.py --no-mirror
 ```
 

@@ -10,6 +10,7 @@ from config.model_config import (
     get_reranker_model,
     resolve_model_profile,
     reranker_load_options,
+    is_model_cached,
 )
 
 logger = logging.getLogger("semantix")
@@ -24,6 +25,7 @@ class RerankerService:
     def __init__(self, model_name: Optional[str] = None):
         preferred = device_manager.get_preferred_device()
         self.profile = resolve_model_profile(preferred)
+        self._explicit_model_name = model_name
         self.model_name = model_name or get_reranker_model(preferred)
         self.model_revision = reranker_load_options(self.model_name).get("revision")
         self._model: Optional[CrossEncoder] = None
@@ -32,6 +34,33 @@ class RerankerService:
         self._loading = False
         self._load_error: Optional[Exception] = None
         self._lock = threading.Lock()
+
+    def start_loading_if_cached(self) -> bool:
+        """Preload reranker at startup only when already present in local cache (never auto-download at boot)."""
+        is_testing = os.getenv("SEMANTIX_TESTING", "").lower() in ("1", "true") or "pytest" in sys.modules
+        if is_testing:
+            return False
+        preferred = device_manager.get_preferred_device()
+        self.profile = resolve_model_profile(preferred)
+        self.model_name = self._explicit_model_name or self.profile.reranker_model
+        self.model_revision = reranker_load_options(self.model_name).get("revision")
+        if is_model_cached(self.model_name, revision=self.model_revision):
+            logger.info(
+                "Reranker model %s (profile=%s, device=%s) found in local cache; preloading in background.",
+                self.model_name,
+                self.profile.name,
+                preferred,
+            )
+            self.start_loading()
+            return True
+        logger.info(
+            "Reranker model %s (profile=%s, device=%s) is not cached locally; "
+            "deferring download until a balanced/high_quality search requires reranking.",
+            self.model_name,
+            self.profile.name,
+            preferred,
+        )
+        return False
 
     def start_loading(self):
         is_testing = os.getenv("SEMANTIX_TESTING", "").lower() in ("1", "true") or "pytest" in sys.modules
@@ -49,12 +78,18 @@ class RerankerService:
         try:
             target_device = device_manager.get_preferred_device()
             self.profile = resolve_model_profile(target_device)
+            self.model_name = self._explicit_model_name or self.profile.reranker_model
+            self.model_revision = reranker_load_options(self.model_name).get("revision")
             use_fp16 = target_device != "cpu" and self.profile.use_fp16_on_gpu
+            cached = is_model_cached(self.model_name, revision=self.model_revision)
             logger.info(
-                "Loading reranker model: %s on %s (fp16=%s)...",
+                "%s reranker model: %s on %s (profile=%s, fp16=%s, source=%s)...",
+                "Loading cached" if cached else "Downloading missing",
                 self.model_name,
                 target_device,
+                self.profile.name,
                 use_fp16,
+                "local_cache" if cached else "huggingface_download",
             )
             try:
                 opts = reranker_load_options(self.model_name, device=target_device, use_fp16=use_fp16)

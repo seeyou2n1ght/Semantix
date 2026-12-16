@@ -151,7 +151,7 @@ async def lifespan(app_instance: FastAPI):
         thread.start()
         mt_thread = threading.Thread(target=maintenance_worker, daemon=True)
         mt_thread.start()
-        reranker_service.start_loading()
+        reranker_service.start_loading_if_cached()
         logger.info("Semantix backend service started. Parent PID: %d", PARENT_PID)
     yield
     if not is_testing:

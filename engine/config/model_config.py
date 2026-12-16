@@ -73,7 +73,8 @@ def resolve_model_profile(preferred_device: str = "cpu") -> ModelProfile:
     elif requested == "cpu_light":
         base = CPU_LIGHT_PROFILE
     else:
-        base = GPU_M3_PROFILE if preferred_device and preferred_device != "cpu" else CPU_LIGHT_PROFILE
+        is_cuda = bool(preferred_device and preferred_device.startswith("cuda"))
+        base = GPU_M3_PROFILE if is_cuda else CPU_LIGHT_PROFILE
 
     embed_override = os.getenv("SEMANTIX_EMBEDDING_MODEL", "").strip()
     rerank_override = os.getenv("SEMANTIX_RERANKER_MODEL", "").strip()
@@ -112,19 +113,44 @@ def get_embedding_model(preferred_device: str = "cpu") -> str:
 
 
 def get_reranker_model(preferred_device: Optional[str] = None) -> str:
-    override = os.getenv("SEMANTIX_RERANKER_MODEL", "").strip()
-    if override:
-        if override not in ALLOWED_RERANKER_MODELS:
-            raise ValueError(
-                "SEMANTIX_RERANKER_MODEL must be BAAI/bge-reranker-v2-m3 or BAAI/bge-reranker-base"
+    return resolve_model_profile(preferred_device or "cpu").reranker_model
+
+
+_WEIGHT_CANDIDATE_FILES = (
+    "model.safetensors",
+    "pytorch_model.bin",
+    "model.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+)
+
+
+def is_model_cached(model_name: str, revision: Optional[str] = None) -> bool:
+    """Return True if a model's config and weights exist locally without making network calls."""
+    if not model_name:
+        return False
+    if os.path.isdir(model_name):
+        return True
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        config_path = try_to_load_from_cache(
+            repo_id=model_name,
+            filename="config.json",
+            revision=revision,
+        )
+        if not isinstance(config_path, str) or not os.path.isfile(config_path):
+            return False
+        for weight_file in _WEIGHT_CANDIDATE_FILES:
+            weight_path = try_to_load_from_cache(
+                repo_id=model_name,
+                filename=weight_file,
+                revision=revision,
             )
-        return override
-    if preferred_device is None:
-        requested = get_requested_profile_name()
-        if requested == "cpu_light":
-            return LEGACY_RERANKER_MODEL
-        return DEFAULT_RERANKER_MODEL
-    return resolve_model_profile(preferred_device).reranker_model
+            if isinstance(weight_path, str) and os.path.isfile(weight_path):
+                return True
+        return False
+    except Exception:
+        return False
 
 
 def embedding_load_options(model: str, device: str = "cpu", use_fp16: bool = False) -> Dict[str, Any]:

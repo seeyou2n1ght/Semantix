@@ -93,3 +93,123 @@ def test_cpu_inference_failure_marks_service_unavailable(monkeypatch):
     assert service.load_error is not None
     monkeypatch.setattr(service, "start_loading", lambda: pytest.fail("failed inference retried"))
     assert service.predict_scores("query", ["passage"]) is None
+
+
+def test_auto_profile_and_default_reranker_never_leak_v2_m3_on_cpu_or_mps(monkeypatch):
+    from config.model_config import (
+        CPU_LIGHT_EMBEDDING_MODEL,
+        GPU_M3_EMBEDDING_MODEL,
+        resolve_model_profile,
+    )
+
+    monkeypatch.delenv("SEMANTIX_MODEL_PROFILE", raising=False)
+    monkeypatch.delenv("SEMANTIX_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("SEMANTIX_RERANKER_MODEL", raising=False)
+
+    for non_cuda in ("cpu", "mps", ""):
+        prof = resolve_model_profile(non_cuda)
+        assert prof.name == "cpu_light"
+        assert prof.embedding_model == CPU_LIGHT_EMBEDDING_MODEL
+        assert prof.reranker_model == LEGACY_RERANKER_MODEL
+
+    cuda_prof = resolve_model_profile("cuda")
+    assert cuda_prof.name == "gpu_m3"
+    assert cuda_prof.embedding_model == GPU_M3_EMBEDDING_MODEL
+    assert cuda_prof.reranker_model == DEFAULT_RERANKER_MODEL
+
+    # Default (no device argument) stays conservative on CPU light reranker
+    assert get_reranker_model() == LEGACY_RERANKER_MODEL
+
+
+def test_start_loading_if_cached_defers_missing_model_and_refreshes_profile(monkeypatch):
+    monkeypatch.delenv("SEMANTIX_TESTING", raising=False)
+    monkeypatch.delenv("SEMANTIX_RERANKER_MODEL", raising=False)
+    monkeypatch.setenv("SEMANTIX_MODEL_PROFILE", "cpu_light")
+    monkeypatch.setattr(reranking.device_manager, "get_preferred_device", lambda: "cpu")
+
+    # Temporarily bypass pytest guard inside start_loading_if_cached by patching sys.modules check via helper
+    service = RerankerService()
+    assert service.model_name == LEGACY_RERANKER_MODEL
+
+    started = []
+    monkeypatch.setattr(service, "start_loading", lambda: started.append(service.model_name))
+    monkeypatch.setattr(reranking, "sys", SimpleNamespace(modules={}))
+
+    # Uncached model: startup defers download (no start_loading call)
+    monkeypatch.setattr(reranking, "is_model_cached", lambda model, revision=None: False)
+    assert service.start_loading_if_cached() is False
+    assert started == []
+
+    # Cached model: startup preloads immediately
+    monkeypatch.setattr(reranking, "is_model_cached", lambda model, revision=None: True)
+    assert service.start_loading_if_cached() is True
+    assert started == [LEGACY_RERANKER_MODEL]
+
+    # _load_model refreshes model_name & revision if profile changed after __init__
+    loaded = []
+    monkeypatch.setattr(reranking, "CrossEncoder", lambda model, **kwargs: (loaded.append(model) or SimpleNamespace()))
+    monkeypatch.setenv("SEMANTIX_MODEL_PROFILE", "gpu_m3")
+    service._load_model()
+    assert service.model_name == DEFAULT_RERANKER_MODEL
+    assert service.model_revision == DEFAULT_RERANKER_REVISION
+    assert loaded == [DEFAULT_RERANKER_MODEL]
+
+
+def test_is_model_cached_requires_config_and_weights(monkeypatch, tmp_path):
+    from config.model_config import is_model_cached
+    import huggingface_hub
+
+    # Local directory is treated as cached
+    local_dir = tmp_path / "local_model"
+    local_dir.mkdir()
+    assert is_model_cached(str(local_dir)) is True
+
+    # Config alone without weights (interrupted download) -> False
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text("{}", encoding="utf-8")
+    weight_file = tmp_path / "model.safetensors"
+    weight_file.write_bytes(b"weights")
+
+    monkeypatch.setattr(
+        huggingface_hub,
+        "try_to_load_from_cache",
+        lambda repo_id, filename, revision=None: str(cfg_file) if filename == "config.json" else None,
+    )
+    assert is_model_cached("BAAI/bge-reranker-base") is False
+
+    monkeypatch.setattr(
+        huggingface_hub,
+        "try_to_load_from_cache",
+        lambda repo_id, filename, revision=None: (
+            str(cfg_file) if filename == "config.json"
+            else (str(weight_file) if filename == "model.safetensors" else None)
+        ),
+    )
+    assert is_model_cached("BAAI/bge-reranker-base") is True
+
+
+def test_downloader_honors_explicit_profile_and_skip_reranker(monkeypatch):
+    import scripts.download_models as downloader
+
+    # Even with stale v2-m3 env override, explicit --profile cpu_light never downloads v2-m3
+    monkeypatch.setenv("SEMANTIX_RERANKER_MODEL", DEFAULT_RERANKER_MODEL)
+    monkeypatch.setattr(
+        downloader.device_manager,
+        "get_preferred_device",
+        lambda: pytest.fail("explicit profile must not probe hardware"),
+    )
+
+    downloaded_embed = []
+    downloaded_rerank = []
+    monkeypatch.setattr(downloader, "SentenceTransformer", lambda model, **kwargs: downloaded_embed.append(model))
+    monkeypatch.setattr(downloader, "CrossEncoder", lambda model, **kwargs: downloaded_rerank.append(model))
+
+    assert downloader.download_models(use_mirror=False, profile="cpu_light", include_reranker=True) is True
+    assert downloaded_embed == ["BAAI/bge-small-zh-v1.5"]
+    assert downloaded_rerank == [LEGACY_RERANKER_MODEL]
+
+    downloaded_embed.clear()
+    downloaded_rerank.clear()
+    assert downloader.download_models(use_mirror=False, profile="cpu_light", include_reranker=False) is True
+    assert downloaded_embed == ["BAAI/bge-small-zh-v1.5"]
+    assert downloaded_rerank == []
