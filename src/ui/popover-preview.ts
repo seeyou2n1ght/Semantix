@@ -7,6 +7,7 @@ export class PopoverPreview {
     private popoverEl: HTMLElement | null = null;
     private hideTimer: number | null = null;
     private showTimer: number | null = null;
+    private onInsertLinkCallback?: (item: RadarCardItem) => void;
     private onOpenNoteCallback?: (item: RadarCardItem, event?: MouseEvent) => void;
     private readonly onWindowResize = () => this.hide();
     private resizeBound = false;
@@ -32,9 +33,10 @@ export class PopoverPreview {
     }
 
     public setCallbacks(
-        _onInsertLink: (item: RadarCardItem) => void,
+        onInsertLink: (item: RadarCardItem) => void,
         onOpenNote: (item: RadarCardItem, event?: MouseEvent) => void
     ) {
+        this.onInsertLinkCallback = onInsertLink;
         this.onOpenNoteCallback = onOpenNote;
     }
 
@@ -91,7 +93,22 @@ export class PopoverPreview {
 
         this.popoverEl.empty();
 
-        // 1. 顶部标题栏与定位层级
+        const bindModHover = (el: HTMLElement) => {
+            el.addEventListener("mouseover", (e: MouseEvent) => {
+                if (Keymap.isModifier(e, 'Mod') && app) {
+                    this.hide();
+                    app.workspace.trigger('hover-link', {
+                        event: e,
+                        source: 'semantix',
+                        hoverParent: hoverParent ?? targetEl,
+                        targetEl: el,
+                        linktext: item.path,
+                    });
+                }
+            });
+        };
+
+        // 1. 顶部标题栏与定位层级（点击标题行打开，正文支持自由划词复制）
         const header = this.popoverEl.createDiv({ cls: "semantix-popover-header" });
         const titleRow = header.createDiv({ cls: "semantix-popover-title-row" });
         const cleanTitle = item.title
@@ -103,24 +120,29 @@ export class PopoverPreview {
         if (typeof setIcon === 'function') setIcon(docIconEl, 'file-text');
         titleLeft.createSpan({ cls: "semantix-popover-title", text: cleanTitle });
         const headingEl = titleLeft.createSpan({ cls: "semantix-popover-heading", text: "" });
+        bindModHover(titleLeft);
+        titleRow.addEventListener("click", (e: MouseEvent) => {
+            this.hide();
+            this.onOpenNoteCallback?.(item, e);
+        });
+        titleRow.addEventListener("auxclick", (e: MouseEvent) => {
+            if (e.button === 1) {
+                this.hide();
+                this.onOpenNoteCallback?.(item, e);
+            }
+        });
 
-        // 文件路径（支持 Mod+Hover 联动 Obsidian 原生预览）
-        if (item.path) {
+        // 子目录笔记才显示路径行，根目录笔记不再重复显示文件名.md
+        const slashIdx = item.path ? item.path.lastIndexOf('/') : -1;
+        if (item.path && slashIdx > 0) {
             const metaBar = header.createDiv({ cls: "semantix-popover-meta" });
             const folderIconEl = metaBar.createSpan({ cls: "semantix-popover-meta-icon" });
             if (typeof setIcon === 'function') setIcon(folderIconEl, 'folder');
             const pathEl = metaBar.createSpan({ cls: "semantix-popover-path", text: item.path });
-            pathEl.addEventListener("mouseover", (e: MouseEvent) => {
-                if (Keymap.isModifier(e, 'Mod') && app) {
-                    this.hide();
-                    app.workspace.trigger('hover-link', {
-                        event: e,
-                        source: 'semantix',
-                        hoverParent: hoverParent ?? targetEl,
-                        targetEl: pathEl,
-                        linktext: item.path,
-                    });
-                }
+            bindModHover(pathEl);
+            pathEl.addEventListener("click", (e: MouseEvent) => {
+                this.hide();
+                this.onOpenNoteCallback?.(item, e);
             });
         }
 
@@ -157,23 +179,33 @@ export class PopoverPreview {
             }
         }
 
-        // 3. 底部操作指引
-        this.popoverEl.createDiv({
+        // 3. 精简底部操作栏（支持快捷插入双链或打开笔记，正文可自由划词复制）
+        const footer = this.popoverEl.createDiv({ cls: "semantix-popover-footer" });
+        footer.createSpan({
             cls: "semantix-popover-footer-hint",
             text: t('POPOVER_CLICK_HINT')
         });
-
-        // 统一点击处理：普通点击在当前窗口打开，Shift+点击在新标签页打开
-        this.popoverEl.onclick = (e: MouseEvent) => {
+        const footerActions = footer.createDiv({ cls: "semantix-popover-footer-actions" });
+        const insertBtn = footerActions.createEl("button", {
+            cls: "semantix-popover-action-btn",
+            text: t('POPOVER_INSERT_LINK'),
+            attr: { type: "button" }
+        });
+        insertBtn.addEventListener("click", (e: MouseEvent) => {
+            e.stopPropagation();
+            this.hide();
+            this.onInsertLinkCallback?.(item);
+        });
+        const openBtn = footerActions.createEl("button", {
+            cls: "semantix-popover-action-btn",
+            text: t('POPOVER_OPEN_NOTE'),
+            attr: { type: "button" }
+        });
+        openBtn.addEventListener("click", (e: MouseEvent) => {
+            e.stopPropagation();
             this.hide();
             this.onOpenNoteCallback?.(item, e);
-        };
-        this.popoverEl.onauxclick = (e: MouseEvent) => {
-            if (e.button === 1) {
-                this.hide();
-                this.onOpenNoteCallback?.(item, e);
-            }
-        };
+        });
 
         // 4. 先显示再按实际渲染宽高定位，避免裁切越界
         this.popoverEl.removeClass("is-hidden");

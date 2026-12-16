@@ -50,6 +50,68 @@ _REGISTERED_DOMAIN_TERMS: Set[str] = set()
 
 _MARKDOWN_EMPHASIS_RE = re.compile(r"\*\*([^*]{2,40})\*\*|`([^`]{2,40})`|\[\[([^\]|]{2,40})(?:\|[^\]]+)?\]\]")
 
+# Common template section headings (e.g. DailyNote templates) that should not get heading boost
+# or occupy Context Chips in focus mode, while remaining searchable when explicitly queried.
+TEMPLATE_HEADING_TERMS = frozenset({
+    "note", "notes", "event", "events", "todo", "todos", "task", "tasks",
+    "daily", "dailynote", "log", "logs", "journal", "diary", "inbox",
+    "memo", "summary", "review", "scratchpad", "plan", "plans", "thoughts",
+    "日志", "记录", "随笔", "待办", "事件", "笔记", "每日", "日程", "清单",
+    "备忘", "小结", "复盘", "总结", "计划", "想法", "今日", "当日",
+})
+
+# Low-signal conversational/pronoun/filler terms filtered from focus Context Chips (not hard FTS bans).
+LOW_SIGNAL_DISPLAY_TERMS = frozenset({
+    "所有人", "大家", "别人", "他人", "本身", "各自", "互相", "彼此",
+    "依旧", "依然", "仍然", "今天", "昨天", "明天", "现在", "目前", "最近", "刚才",
+    "时候", "地方", "东西", "事情", "情况", "方面", "一下", "一种", "一个",
+    "开始", "继续", "进行", "出现", "发生", "变成", "成为", "得到", "受到",
+    "带来", "造成", "导致", "产生", "存在", "具有", "拥有", "包括", "属于",
+    "通过", "利用", "使用", "采用", "感觉", "发现", "看到", "听到", "知道",
+    "了解", "希望", "想要", "打算", "准备", "决定", "表示", "说明", "证明",
+    "以为", "似乎", "好像", "左右", "大约", "十分", "特别", "尤其", "许多",
+    "大量", "不少", "基本", "应该", "需要", "可以", "能够", "无法", "没有",
+    "不是", "不会", "不能", "不要", "一定", "必须", "当然", "确实", "本来",
+    "原本", "一直", "其实", "就是", "还是", "或者", "因为", "所以", "但是",
+    "叫做", "这是", "那是", "意思", "明白", "谢谢", "什么", "怎么", "为什么", "这样", "那样",
+    "people", "everyone", "someone", "anyone", "something", "anything", "nothing",
+    "today", "yesterday", "tomorrow", "still", "just", "really", "actually",
+    "maybe", "probably", "always", "never", "often", "sometimes", "thing", "things",
+})
+
+_CJK_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+_CJK_LOW_VALUE_SUFFIXES = ("会", "了", "着", "过", "到", "成", "得", "的", "地", "吗", "呢", "吧", "呀")
+_CJK_LOW_VALUE_PREFIXES = ("依旧", "依然", "仍然", "可能", "应该", "不会", "不能", "没有", "有点", "有些", "一直", "总是")
+
+
+def _is_cjk_only(term: str) -> bool:
+    return bool(_CJK_ONLY_RE.fullmatch(term))
+
+
+def _is_low_signal_display_term(
+    term: str,
+    *,
+    in_vault: bool,
+    is_emphasized: bool,
+    boilerplate: Set[str],
+) -> bool:
+    if term in boilerplate or term in LOW_SIGNAL_DISPLAY_TERMS:
+        return True
+    if is_emphasized or term in _TOKEN_TO_DISPLAY:
+        return False
+    if _is_cjk_only(term) and len(term) <= 3:
+        if term.endswith(_CJK_LOW_VALUE_SUFFIXES) and not in_vault:
+            return True
+        if term.startswith(_CJK_LOW_VALUE_PREFIXES):
+            return True
+        # Common verb-complement fragments like 降到 / 看到 / 升级成 even if seen in vault,
+        # without suppressing real nouns like 集成 / 生成 / 社会 / 发布会.
+        if term.endswith(("着", "了", "得", "到")) and len(term) >= 2:
+            return True
+        if len(term) == 3 and term.endswith("成"):
+            return True
+    return False
+
 
 def normalize_tech_symbols(text: str) -> str:
     """Replace protected technical symbols with analyzer-safe tokens symmetrically."""
@@ -119,16 +181,23 @@ def _extract_structural_boost_terms(
     raw_text: str,
     title: Optional[str] = None,
     heading: Optional[str] = None,
-) -> Set[str]:
+    boilerplate: Optional[Set[str]] = None,
+) -> Tuple[Set[str], Set[str]]:
+    """Return (structural_boost_terms, inline_emphasis_terms)."""
+    ignored_heading_terms = boilerplate or set()
     boosted: Set[str] = set()
-    for source in (title or "", heading or ""):
-        if source:
-            boosted.update(query_terms(source))
+    emphasized: Set[str] = set()
+    if title:
+        boosted.update(t for t in query_terms(title) if t not in ignored_heading_terms)
+    if heading:
+        boosted.update(t for t in query_terms(heading) if t not in ignored_heading_terms)
     for match in _MARKDOWN_EMPHASIS_RE.finditer(raw_text or ""):
         span = match.group(1) or match.group(2) or match.group(3) or ""
         if span:
-            boosted.update(query_terms(span))
-    return boosted
+            span_terms = query_terms(span)
+            boosted.update(span_terms)
+            emphasized.update(span_terms)
+    return boosted, emphasized
 
 
 def select_weighted_query_terms(
@@ -139,6 +208,9 @@ def select_weighted_query_terms(
     heading: Optional[str] = None,
     max_terms: int = ranking_config.QUERY_REDUCTION_MAX_TERMS,
     trigger_terms: int = ranking_config.QUERY_REDUCTION_TRIGGER_TERMS,
+    boilerplate_headings: Optional[Iterable[str]] = None,
+    query_mode: str = "focus",
+    max_display_terms: int = 4,
 ) -> Tuple[List[str], List[str]]:
     """
     Select FTS query terms and top display terms using Markdown structure prior * Vault IDF.
@@ -165,24 +237,73 @@ def select_weighted_query_terms(
     tf = Counter(raw_tokens)
     unique_terms = list(dict.fromkeys(raw_tokens))
     idf_map = vault_idf or {}
-    default_idf = (max(idf_map.values()) if idf_map else 2.0)
-    structural_boost = _extract_structural_boost_terms(text or "", title=title, heading=heading)
+    if idf_map:
+        sorted_idfs = sorted(float(v) for v in idf_map.values())
+        median_idf = sorted_idfs[len(sorted_idfs) // 2]
+        max_idf = sorted_idfs[-1]
+    else:
+        median_idf = 2.0
+        max_idf = 2.0
+
+    is_focus_mode = query_mode != "search"
+    boilerplate: Set[str] = set()
+    if is_focus_mode:
+        boilerplate = set(TEMPLATE_HEADING_TERMS) | {
+            str(h).strip().lower() for h in (boilerplate_headings or ()) if h and str(h).strip()
+        }
+
+    structural_boost, inline_emphasis = _extract_structural_boost_terms(
+        text or "", title=title, heading=heading, boilerplate=boilerplate
+    )
+
+    def _base_idf_for(term: str) -> float:
+        if term in idf_map:
+            return float(idf_map[term])
+        # OOV terms must not outrank real in-vault concepts by receiving max(idf).
+        # Technical ASCII/mixed identifiers (e.g. lgpiod, 15k) keep modest priority,
+        # while unseen conversational CJK fragments (e.g. 升级成, 依旧会) are conservatively damped.
+        if term in _TOKEN_TO_DISPLAY or not _is_cjk_only(term):
+            return min(max_idf, median_idf * 1.15)
+        if term in inline_emphasis:
+            return median_idf
+        return median_idf * 0.55
 
     def term_weight(term: str) -> float:
-        base_idf = idf_map.get(term, default_idf)
+        base_idf = _base_idf_for(term)
         struct_mult = 1.6 if term in structural_boost else 1.0
+        boilerplate_mult = 0.45 if term in boilerplate else 1.0
         len_mult = 1.15 if len(display_token(term)) >= 2 else 0.7
         tf_mult = 1.0 + 0.25 * math.log1p(tf[term])
-        return base_idf * struct_mult * len_mult * tf_mult
+        return base_idf * struct_mult * boilerplate_mult * len_mult * tf_mult
 
     term_pos = {t: i for i, t in enumerate(unique_terms)}
     scored = sorted(unique_terms, key=lambda t: (-term_weight(t), term_pos[t]))
     fts_terms = scored[:max_terms] if len(unique_terms) > trigger_terms else unique_terms
-    display_terms = [
-        display_token(t)
-        for t in scored
-        if len(display_token(t)) >= 2 or t in _TOKEN_TO_DISPLAY
-    ][:5]
+
+    display_candidates = [
+        t for t in scored
+        if (len(display_token(t)) >= 2 or t in _TOKEN_TO_DISPLAY)
+        and (
+            not is_focus_mode
+            or not _is_low_signal_display_term(
+                t,
+                in_vault=(t in idf_map),
+                is_emphasized=(t in inline_emphasis),
+                boilerplate=boilerplate,
+            )
+        )
+    ]
+    # In focus mode when vault stats exist, prefer terms that actually exist in the vault or are
+    # high-signal technical/emphasized identifiers so clicking a chip yields real matches.
+    if is_focus_mode and idf_map:
+        display_candidates.sort(
+            key=lambda t: (
+                0 if (t in idf_map or t in inline_emphasis or not _is_cjk_only(t)) else 1,
+                -term_weight(t),
+                term_pos[t],
+            )
+        )
+    display_terms = [display_token(t) for t in display_candidates[:max_display_terms]]
     return fts_terms, display_terms
 
 

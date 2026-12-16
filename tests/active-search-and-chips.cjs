@@ -18,10 +18,13 @@ class RadarView {
     searchInput = '';
     lastRender = null;
     resets = 0;
+    searchErrors = 0;
+    bannerRefreshes = 0;
     showLoading() {}
     clearLoading() {}
     resetForContext() { this.resets++; }
-    showSearchError() {}
+    showSearchError() { this.searchErrors++; }
+    refreshStateBanner() { this.bannerRefreshes++; }
     updateNoteScanProgress() {}
     setSearchInputValue(val) { this.searchInput = val; }
     renderRadarResults(related, discover, _p, _h, _q, _w, _partial, _kind, queryMode, queryTerms) {
@@ -161,6 +164,14 @@ const radarExports = loadTs('src/core/radar.ts', {
     assert.equal(noteScanRequests.length, 1);
     assert.ok(noteScanRequests[0].parts.length > 1);
     assert.equal(view.lastRender.related[0].path, 'b.md');
+
+    // 7. When engine is disconnected, active search does NOT stack a redundant Search Failed box
+    plugin.getConnectionStatus = () => 'disconnected';
+    const errorsBefore = view.searchErrors;
+    const bannersBefore = view.bannerRefreshes;
+    await radar.triggerActiveSearch('offline query');
+    assert.equal(view.searchErrors, errorsBefore, 'disconnected active search must not show redundant search-failed card');
+    assert.equal(view.bannerRefreshes, bannersBefore + 1, 'disconnected active search refreshes disconnected banner');
 
     console.log('active search, context chips and batch note-scan passed');
 })().catch(error => {

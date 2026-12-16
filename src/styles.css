@@ -29,7 +29,8 @@
 }
 
 .semantix-context-source {
-    color: var(--text-faint);
+    color: var(--text-muted);
+    opacity: 0.78;
     font-size: 11px;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -98,9 +99,15 @@
     transition: background-color 0.12s ease, border-color 0.12s ease;
 }
 
-.semantix-btn-scan-note:hover {
+.semantix-btn-scan-note:hover:not(:disabled) {
     background: var(--interactive-hover);
     border-color: var(--background-modifier-border-hover);
+}
+
+.semantix-btn-scan-note:disabled,
+.semantix-search-input:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
 }
 
 /* --- Active Semantic Search Box & Context Chips --- */
@@ -128,25 +135,38 @@
 }
 
 .semantix-search-clear {
+    appearance: none;
+    -webkit-appearance: none;
     position: absolute;
-    right: 5px;
+    right: 4px;
     border: none;
+    box-shadow: none;
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
-    font-size: var(--font-ui-small);
+    font-size: 13px;
+    font-weight: 400;
+    height: 20px;
+    min-height: 0;
+    width: 20px;
     line-height: 1;
-    padding: 2px 5px;
+    padding: 0;
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border-radius: var(--radius-s);
 }
 
 .semantix-search-clear:hover {
     color: var(--text-normal);
     background: var(--background-modifier-hover);
+    box-shadow: none;
 }
 
 .semantix-search-clear.is-hidden,
 .semantix-context-chips.is-hidden,
+.semantix-content-area.is-hidden,
 .semantix-section.is-hidden,
 .semantix-search-error.is-hidden,
 .semantix-state-banner.is-hidden,
@@ -160,44 +180,56 @@
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
-    padding-top: 2px;
+    padding-top: 1px;
 }
 
 .semantix-context-chip {
     display: inline-flex;
     align-items: center;
-    border-radius: var(--radius-l, 10px);
+    border-radius: var(--radius-s);
     background: var(--background-secondary);
     border: 1px solid var(--background-modifier-border);
-    font-size: var(--font-ui-smaller);
+    font-size: 11px;
     color: var(--text-muted);
     overflow: hidden;
+    line-height: 1.25;
 }
 
 .semantix-chip-label,
 .semantix-chip-dismiss {
+    appearance: none;
+    -webkit-appearance: none;
     border: none;
+    box-shadow: none;
     background: transparent;
     color: inherit;
     cursor: pointer;
     font-size: inherit;
-    line-height: 1.3;
-    padding: 1px 6px;
+    font-weight: 400;
+    height: auto;
+    min-height: 0;
+    line-height: 1.25;
+    margin: 0;
+    border-radius: 0;
+    padding: 2px 6px;
 }
 
 .semantix-chip-dismiss {
-    padding: 1px 5px 1px 2px;
-    opacity: 0.72;
+    padding: 2px 5px 2px 2px;
+    opacity: 0.65;
 }
 
 .semantix-chip-label:hover {
     color: var(--text-normal);
     background: var(--background-modifier-hover);
+    box-shadow: none;
 }
 
 .semantix-chip-dismiss:hover {
     opacity: 1;
     color: var(--text-error);
+    background: transparent;
+    box-shadow: none;
 }
 
 /* --- Subtle Scanning Sweep (collapsed when idle) --- */
@@ -361,7 +393,8 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: var(--text-faint);
+    color: var(--text-muted);
+    opacity: 0.8;
     padding: 0 2px;
     cursor: help;
 }
@@ -427,14 +460,15 @@
 
 .semantix-card-folder {
     font-size: 11px;
-    color: var(--text-faint);
+    color: var(--text-muted);
+    opacity: 0.72;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     line-height: 1.2;
 }
 
-/* Float quick actions on hover/focus so note titles keep full width at rest */
+/* Float compact quick action on hover/focus without overlapping at rest */
 .semantix-card-header-right {
     position: absolute;
     top: 6px;
@@ -442,8 +476,8 @@
     display: flex;
     align-items: center;
     gap: 3px;
-    padding-left: 10px;
-    background: linear-gradient(90deg, transparent, var(--background-secondary-alt) 28%);
+    padding-left: 12px;
+    background: linear-gradient(90deg, transparent, var(--background-secondary-alt) 36%);
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.12s ease;
@@ -456,14 +490,19 @@
 }
 
 .semantix-card-action-btn {
-    padding: 2px;
+    appearance: none;
+    -webkit-appearance: none;
+    box-shadow: none;
+    padding: 0;
+    margin: 0;
     width: 22px;
     height: 22px;
+    min-height: 0;
     line-height: 1;
     border-radius: var(--radius-s);
     cursor: pointer;
     border: 1px solid var(--background-modifier-border);
-    background: var(--background-primary);
+    background: var(--background-secondary);
     color: var(--text-muted);
     transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
     display: inline-flex;
@@ -480,12 +519,7 @@
     background: var(--interactive-accent);
     color: var(--text-on-accent);
     border-color: var(--interactive-accent);
-}
-
-.semantix-card-action-btn.mod-ignore:hover {
-    background: var(--background-modifier-error);
-    color: var(--text-on-accent);
-    border-color: var(--background-modifier-error);
+    box-shadow: none;
 }
 
 .semantix-card-snippet {
@@ -500,10 +534,12 @@
 }
 
 .semantix-highlight {
-    background-color: var(--text-highlight-bg);
-    color: inherit;
+    background-color: var(--text-highlight-bg, color-mix(in oklab, var(--interactive-accent) 22%, transparent));
+    color: var(--text-normal);
+    font-weight: 500;
+    border-bottom: 1px solid color-mix(in oklab, var(--interactive-accent) 45%, transparent);
     border-radius: 2px;
-    padding: 0 1px;
+    padding: 0 2px;
 }
 
 .semantix-badge-row {
@@ -569,7 +605,8 @@
 
 .semantix-empty-text {
     font-size: var(--font-ui-smaller);
-    color: var(--text-faint);
+    color: var(--text-muted);
+    opacity: 0.8;
     text-align: center;
     padding: var(--size-4-3) var(--size-4-2);
     margin: 0;
@@ -592,7 +629,6 @@
     flex-direction: column;
     gap: var(--size-4-2);
     animation: semantix-popover-fade 0.14s ease-out;
-    cursor: pointer;
 }
 
 .semantix-popover-preview.is-hidden {
@@ -617,6 +653,11 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    cursor: pointer;
+}
+
+.semantix-popover-title-row:hover .semantix-popover-title {
+    color: var(--text-accent);
 }
 
 .semantix-popover-title-group {
@@ -632,7 +673,8 @@
 .semantix-popover-meta-icon {
     display: inline-flex;
     align-items: center;
-    color: var(--text-faint);
+    color: var(--text-muted);
+    opacity: 0.78;
     flex-shrink: 0;
 }
 
@@ -651,6 +693,7 @@
     font-size: var(--font-ui-medium);
     color: var(--text-normal);
     overflow-wrap: anywhere;
+    transition: color 0.12s ease;
 }
 
 .semantix-popover-heading {
@@ -667,7 +710,8 @@
     align-items: center;
     gap: 4px;
     font-size: var(--font-ui-smaller);
-    color: var(--text-faint);
+    color: var(--text-muted);
+    opacity: 0.78;
     font-family: var(--font-monospace);
     overflow-wrap: anywhere;
 }
@@ -686,9 +730,12 @@
     font-size: var(--font-ui-small);
     line-height: 1.5;
     color: var(--text-normal);
-    max-height: 180px;
+    max-height: 190px;
     overflow-y: auto;
     padding: 2px 0;
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
 }
 
 .semantix-popover-text {
@@ -696,12 +743,55 @@
     white-space: pre-wrap;
 }
 
+.semantix-popover-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border-top: 1px solid var(--background-modifier-border);
+    padding-top: 6px;
+}
+
 .semantix-popover-footer-hint {
     font-size: 11px;
-    color: var(--text-faint);
-    text-align: center;
-    border-top: 1px dashed var(--background-modifier-border);
-    padding-top: 5px;
+    color: var(--text-muted);
+    opacity: 0.78;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+}
+
+.semantix-popover-footer-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.semantix-popover-action-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.25;
+    height: auto;
+    min-height: 0;
+    padding: 3px 7px;
+    margin: 0;
+    border-radius: var(--radius-s);
+    border: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.semantix-popover-action-btn:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+    box-shadow: none;
 }
 
 /* ========================================================================= */
@@ -749,6 +839,14 @@
     gap: 6px;
     font-size: var(--font-ui-small);
     font-weight: 600;
+}
+
+.semantix-status-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
 }
 
 .semantix-status-dot {
@@ -837,7 +935,11 @@
 }
 
 .semantix-settings-card .setting-item {
-    border-top: none;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    margin: 0;
     border-bottom: 1px solid color-mix(in oklab, var(--background-modifier-border) 55%, transparent);
     padding: 10px 0;
 }
@@ -852,15 +954,17 @@
 }
 
 .setting-item.semantix-setting-dependent {
-    padding-left: 14px;
-    border-left: 2px solid var(--interactive-accent);
-    margin-left: 4px;
     transition: opacity 0.15s ease;
 }
 
 .semantix-setting-dependent.is-disabled {
-    opacity: 0.4;
+    opacity: 0.45;
     pointer-events: none;
+}
+
+.semantix-path-input {
+    min-width: min(280px, 100%);
+    width: 100%;
 }
 
 .semantix-danger-zone {
@@ -872,7 +976,10 @@
 }
 
 .semantix-settings-card .semantix-danger-zone .setting-item {
-    border-bottom: none;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
     padding: 0;
 }
 

@@ -220,6 +220,7 @@ class RadarPipeline:
             title=None if normalized_mode == "search" else title,
             heading=None if normalized_mode == "search" else heading,
             meta_out=meta_out,
+            query_mode=normalized_mode,
         )
         recalled = time.perf_counter()
         display_query_terms = meta_out.get("query_terms", [])
@@ -321,7 +322,7 @@ class RadarPipeline:
                 "snippet": f.candidate.snippet,
                 "source_text": f.candidate.source_text,
                 "score": round(float(score), 4),
-                "labels": f.labels,
+                "labels": [] if normalized_mode == "search" else f.labels,
                 "matched_chunk_index": f.candidate.matched_chunk_index,
                 "matched_terms": f.candidate.matched_terms,
             }
@@ -456,7 +457,7 @@ class RadarPipeline:
                 term_counts.items(),
                 key=lambda kv: (-kv[1], term_first_seen[kv[0]]),
             )
-        ][:5]
+        ][:4]
 
         if not merged_by_path:
             return {

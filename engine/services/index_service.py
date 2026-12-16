@@ -257,6 +257,7 @@ class IndexService:
             )
 
             doc_words: Dict[str, Set[str]] = {}
+            doc_heading_segments: Dict[str, Set[str]] = {}
             fallback_doc_texts: Dict[str, List[str]] = {}
             domain_terms_set: Set[str] = set()
             for row in rows:
@@ -275,8 +276,12 @@ class IndexService:
                 if 2 <= len(base) <= 16:
                     domain_terms_set.add(base)
                 full_path = row.get("full_path") or ""
-                for segment in full_path.split(" > "):
-                    seg = segment.strip()
+                dir_name = os.path.dirname(path).replace("\\", "/").strip("/")
+                heading_start = 2 if dir_name else 1
+                segments = [seg.strip() for seg in full_path.split(" > ") if seg.strip()]
+                for idx, seg in enumerate(segments):
+                    if idx >= heading_start:
+                        doc_heading_segments.setdefault(path, set()).add(seg)
                     if 2 <= len(seg) <= 16:
                         domain_terms_set.add(seg)
                 for link in row.get("links") or []:
@@ -284,17 +289,34 @@ class IndexService:
                     if 2 <= len(link_base) <= 16:
                         domain_terms_set.add(link_base)
 
-            domain_terms = sorted(domain_terms_set)
-            register_domain_terms(domain_terms)
-
             for path, chunks in fallback_doc_texts.items():
                 combined = " ".join(chunks)
                 doc_words.setdefault(path, set()).update(self._extract_tokens(combined))
 
             total_docs = len(doc_words)
             if total_docs == 0:
-                self.storage.set_vault_lexical_stats(vault_id, {}, domain_terms, 0)
+                domain_terms = sorted(domain_terms_set)
+                register_domain_terms(domain_terms)
+                self.storage.set_vault_lexical_stats(
+                    vault_id, {}, domain_terms, 0, boilerplate_headings=[]
+                )
                 return {"total_docs": 0, "idf_terms": 0, "domain_terms": len(domain_terms)}
+
+            # 自动识别高频重复模板章节标题（如 DailyNote 的 Note / Event / Todo / 日志）
+            heading_seg_df: Counter = Counter()
+            for segs in doc_heading_segments.values():
+                heading_seg_df.update(s.lower() for s in segs)
+
+            boilerplate_segments: Set[str] = set()
+            boilerplate_terms: Set[str] = set()
+            for seg_lower, seg_df in heading_seg_df.items():
+                if seg_df >= 4 and ((seg_df / total_docs) >= 0.12 or seg_df >= 8):
+                    boilerplate_segments.add(seg_lower)
+                    boilerplate_terms.add(seg_lower)
+                    boilerplate_terms.update(self._extract_tokens(seg_lower))
+
+            domain_terms = sorted(t for t in domain_terms_set if t.lower() not in boilerplate_segments)
+            register_domain_terms(domain_terms)
 
             df_counter = Counter()
             for words in doc_words.values():
@@ -310,15 +332,19 @@ class IndexService:
                     raw_idf *= 0.35
                 idf_map[term] = round(raw_idf, 4)
 
-            self.storage.set_vault_lexical_stats(vault_id, idf_map, domain_terms, total_docs)
+            boilerplate_list = sorted(boilerplate_terms)
+            self.storage.set_vault_lexical_stats(
+                vault_id, idf_map, domain_terms, total_docs, boilerplate_headings=boilerplate_list
+            )
             logger.info(
-                "Computed lexical stats for vault %s (total_docs=%d, idf_terms=%d, domain_terms=%d)",
-                vault_id, total_docs, len(idf_map), len(domain_terms),
+                "Computed lexical stats for vault %s (total_docs=%d, idf_terms=%d, domain_terms=%d, boilerplate_headings=%d)",
+                vault_id, total_docs, len(idf_map), len(domain_terms), len(boilerplate_list),
             )
             return {
                 "total_docs": total_docs,
                 "idf_terms": len(idf_map),
                 "domain_terms": len(domain_terms),
+                "boilerplate_headings": len(boilerplate_list),
             }
         except Exception as e:
             logger.error("Error computing vault lexical stats: %s", e)

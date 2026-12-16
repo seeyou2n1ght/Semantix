@@ -299,7 +299,7 @@ export class ServiceManager {
                 if (line.includes("Model loaded")) {
                     this.reportStatus("模型加载完成 🧠");
                 } else if (line.includes("Uvicorn running on")) {
-                    this.reportStatus("HTTP 服务已启动，等待模型就绪...");
+                    this.reportStatus(t('SERVICE_STATUS_LOADING_MODELS'));
                     // 只有当前进程成功触发时才执行一次健康检查更新
                     window.setTimeout(() => { void this.plugin.checkConnection({ silent: true }); }, 500);
                 } else if (line.includes("Downloading:")) {
@@ -318,7 +318,7 @@ export class ServiceManager {
                 const line = String(chunk);
                 lastStderr = line.trim().split(/\r?\n/).filter(Boolean).pop() || lastStderr;
                 if (line.includes("Uvicorn running on")) {
-                    this.reportStatus("HTTP 服务已启动，等待模型就绪...");
+                    this.reportStatus(t('SERVICE_STATUS_LOADING_MODELS'));
                     window.setTimeout(() => { void this.plugin.checkConnection({ silent: true }); }, 500);
                 }
                 // 识别一些常见的加载提示或错误

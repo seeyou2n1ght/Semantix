@@ -88,8 +88,6 @@ export class SemantixSettingTab extends PluginSettingTab {
     private isEditingExclusions: boolean = false;
 
     private statusBannerSlotEl: HTMLElement | null = null;
-    private vaultIndexSlotEl: HTMLElement | null = null;
-    private engineStatusSetting: Setting | null = null;
     private engineProcessSlotEl: HTMLElement | null = null;
     private lastEngineProcessSignature: string = '';
     private backendStatusTextEl: HTMLElement | null = null;
@@ -154,25 +152,12 @@ export class SemantixSettingTab extends PluginSettingTab {
         this.backendStatusTextEl.setText(status.text);
     }
 
-    private getEngineStatusDescription(): string {
-        const isLocal = this.plugin.settings.backendMode === 'local';
-        const isConnected = this.plugin.getConnectionStatus() === 'connected';
-        return isLocal
-            ? `${isConnected ? t('ENGINE_LOCAL_CONNECTED') : t('STATUS_BANNER_DISCONNECTED')} · ${this.plugin.settings.backendUrl}`
-            : (isConnected ? t('ENGINE_REMOTE_CONNECTED') : t('STATUS_BANNER_DISCONNECTED'));
-    }
-
     public refreshStatusDisplay(): void {
         if (this.statusBannerSlotEl) {
             this.statusBannerSlotEl.empty();
             this.renderStatusHeader(this.statusBannerSlotEl);
         }
-        if (this.vaultIndexSlotEl) {
-            this.vaultIndexSlotEl.empty();
-            this.renderVaultIndexStatus(this.vaultIndexSlotEl);
-        }
-        // Update engine status text & process buttons in-place without rebuilding text inputs.
-        this.engineStatusSetting?.setDesc(this.getEngineStatusDescription());
+        // Update process buttons in-place without rebuilding text inputs.
         if (this.engineProcessSlotEl && this.plugin.settings.backendMode === 'local' && Platform.isDesktop) {
             const isRunning = this.plugin.serviceManager.isRunning();
             const lastStatus = this.plugin.serviceManager.getLastStatus();
@@ -290,8 +275,18 @@ export class SemantixSettingTab extends PluginSettingTab {
         this.storageSetting?.setDesc(this.getStorageDescription());
     }
 
-    private armConfirm(btn: ButtonComponent, actionLabel: string, onConfirm: () => Promise<void> | void): void {
+    private armConfirm(
+        btn: ButtonComponent,
+        actionLabel: string,
+        onConfirm: () => Promise<void> | void,
+        restoreStyle: 'default' | 'cta' | 'warning' = 'warning'
+    ): void {
         const btnEl = btn.buttonEl;
+        const applyRestStyle = () => {
+            btnEl.removeClass('mod-cta', 'mod-warning');
+            if (restoreStyle === 'cta') btnEl.addClass('mod-cta');
+            else if (restoreStyle === 'warning') btnEl.addClass('mod-warning');
+        };
         const existingTimer = this.armTimers.get(btnEl);
         if (existingTimer !== undefined) {
             window.clearInterval(existingTimer);
@@ -301,8 +296,7 @@ export class SemantixSettingTab extends PluginSettingTab {
         if (btnEl.dataset.armed === 'true') {
             btnEl.dataset.armed = 'false';
             btn.setButtonText(actionLabel);
-            btnEl.removeClass('mod-cta');
-            btnEl.addClass('mod-warning');
+            applyRestStyle();
             void onConfirm();
             return;
         }
@@ -322,8 +316,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 if (btnEl.dataset.armed === 'true') {
                     btnEl.dataset.armed = 'false';
                     btn.setButtonText(actionLabel);
-                    btnEl.removeClass('mod-cta');
-                    btnEl.addClass('mod-warning');
+                    applyRestStyle();
                 }
             } else if (btnEl.dataset.armed === 'true') {
                 btn.setButtonText(t('ARM_CONFIRM_BTN', { action: actionLabel, seconds: countdown }));
@@ -338,21 +331,15 @@ export class SemantixSettingTab extends PluginSettingTab {
         this.clearAllArmTimers();
         containerEl.empty();
         this.statusBannerSlotEl = null;
-        this.vaultIndexSlotEl = null;
-        this.engineStatusSetting = null;
         this.engineProcessSlotEl = null;
         this.lastEngineProcessSignature = '';
         this.backendStatusTextEl = null;
         this.debounceSettingEl = null;
         this.storageSetting = null;
 
-        // 第 1 层：顶部合并状态与索引概览卡
+        // 第 1 层：顶部统一状态与索引概览卡
         this.statusBannerSlotEl = containerEl.createDiv({ cls: 'semantix-status-slot' });
         this.renderStatusHeader(this.statusBannerSlotEl);
-
-        const overviewCard = containerEl.createDiv({ cls: 'semantix-settings-card' });
-        this.vaultIndexSlotEl = overviewCard.createDiv({ cls: 'semantix-vault-index-slot' });
-        this.renderVaultIndexStatus(this.vaultIndexSlotEl);
 
         // 第 2 层：日常设置（默认展开）
         this.renderDailySettingsCard(containerEl);
@@ -365,16 +352,18 @@ export class SemantixSettingTab extends PluginSettingTab {
     }
 
     /**
-     * 第 1 层：顶部状态看板 (Connection, Profile, Rebuild Warning)
+     * 第 1 层：顶部统一概览卡（连接状态 + 索引新鲜度 + 快捷动作）
      */
     private renderStatusHeader(containerEl: HTMLElement): void {
         const bannerEl = containerEl.createDiv({ cls: 'semantix-status-banner' });
         const infoEl = bannerEl.createDiv({ cls: 'semantix-status-info' });
 
         const status = this.plugin.getConnectionStatus();
+        const isIndexing = this.plugin.isFullIndexingActive();
         const indexingState = this.plugin.getIndexingState();
         const health = this.plugin.apiClient.lastHealthResponse;
         const isLocal = this.plugin.settings.backendMode === 'local';
+        const requiresRebuild = status === 'connected' && Boolean(health?.requires_rebuild);
 
         const titleRow = infoEl.createDiv({ cls: 'semantix-status-title-row' });
         const dotEl = titleRow.createSpan({ cls: 'semantix-status-dot' });
@@ -393,26 +382,43 @@ export class SemantixSettingTab extends PluginSettingTab {
                 ? Math.min(100, Math.round((indexingState.current / indexingState.total) * 100))
                 : 0;
             titleTextEl.setText(`${t('STATUS_BANNER_INDEXING')} ${pct}% (${indexingState.current}/${indexingState.total})`);
-            descEl.setText(t('STATUS_BANNER_INDEXING'));
+            descEl.setText(t('PROGRESS_LABEL_SYNC'));
         } else if (status === 'connected') {
-            if (health?.requires_rebuild) {
+            if (requiresRebuild) {
                 dotEl.addClass('dot-indexing');
                 titleTextEl.setText(`Semantix · ${t('STATUS_REBUILD_NEEDED')}`);
             } else {
                 dotEl.addClass('dot-ready');
                 titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_READY')}`);
             }
-            const notesCount = this.dbMetrics?.total_indexed_docs ?? t('STATUS_UNKNOWN');
+            const docsCount = this.dbMetrics?.total_indexed_docs;
             const sizeStr = this.dbMetrics?.db_size_bytes === undefined
-                ? t('STATUS_UNKNOWN') : this.formatBytes(this.dbMetrics.db_size_bytes);
+                ? '' : this.formatBytes(this.dbMetrics.db_size_bytes);
             const modelName = health?.embedding_model?.split('/').pop() || t('STATUS_UNKNOWN');
             const profileTag = health?.model_profile ? ` [${health.model_profile}]` : '';
-            descEl.setText(t('STATUS_BANNER_DETAILS', {
-                version: health?.engine_version || t('STATUS_UNKNOWN'),
-                model: `${modelName}${profileTag}`,
-                count: notesCount,
-                size: sizeStr
-            }));
+            const relativeTime = this.formatRelativeTime(this.dbMetrics?.last_index_at);
+            const pendingCount = this.plugin.syncManager.getPendingCount();
+
+            let indexSummary: string;
+            if (pendingCount > 0) {
+                indexSummary = `${t('NOTES_INDEXED_COUNT', { count: docsCount ?? t('STATUS_UNKNOWN') })} · ${t('INDEX_SYNC_PENDING', { count: pendingCount })}`;
+            } else if (docsCount === undefined) {
+                indexSummary = t('INDEX_UNVERIFIED');
+            } else if (this.plugin.reconciliationStatus !== 'checked') {
+                indexSummary = `${t('NOTES_INDEXED_COUNT', { count: docsCount })} · ${t(this.plugin.reconciliationStatus === 'checking' ? 'INDEX_CHECKING' : 'INDEX_UNVERIFIED')}`;
+            } else if (docsCount === 0) {
+                indexSummary = t('INDEX_NOT_BUILT');
+            } else {
+                indexSummary = t('NOTES_INDEXED_COUNT', { count: docsCount });
+            }
+
+            const parts = [
+                `${modelName}${profileTag}`,
+                indexSummary,
+                relativeTime ? t('INDEX_LAST_UPDATED', { time: relativeTime }) : '',
+                sizeStr
+            ].filter(Boolean);
+            descEl.setText(parts.join(' · '));
         } else {
             dotEl.addClass('dot-disconnected');
             titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_DISCONNECTED')}`);
@@ -420,15 +426,27 @@ export class SemantixSettingTab extends PluginSettingTab {
                 ? health.message : t('STATUS_BANNER_DISCONNECTED_DESC'));
         }
 
-        if (health?.requires_rebuild) {
+        if (requiresRebuild) {
             infoEl.createDiv({
                 cls: 'semantix-rebuild-warning',
-                text: `${t('REBUILD_REQUIRED_WARNING', { reason: health.schema_error || 'vector dimension changed' })} ${t('REBUILD_SCHEMA_WARNING')}`
+                text: `${t('REBUILD_REQUIRED_WARNING', { reason: health?.schema_error || 'vector dimension changed' })} ${t('REBUILD_SCHEMA_WARNING')}`
             });
         }
 
-        const checkBtn = bannerEl.createEl('button', {
-            cls: 'mod-cta',
+        const actionsEl = bannerEl.createDiv({ cls: 'semantix-status-actions' });
+
+        if (isIndexing) {
+            const cancelBtn = actionsEl.createEl('button', {
+                text: t('CANCEL_INDEXING_BTN')
+            });
+            cancelBtn.onclick = () => {
+                this.plugin.cancelFullIndexing();
+                this.refreshStatusDisplay();
+            };
+            return;
+        }
+
+        const checkBtn = actionsEl.createEl('button', {
             text: t('BTN_CHECK_CONNECTION')
         });
         checkBtn.onclick = async () => {
@@ -446,77 +464,36 @@ export class SemantixSettingTab extends PluginSettingTab {
                 this.refreshStatusDisplay();
             }
         };
-    }
 
-    private renderVaultIndexStatus(slotEl: HTMLElement): void {
-        const isIndexing = this.plugin.isFullIndexingActive();
-        const indexingState = this.plugin.getIndexingState();
-        const docsCount = this.dbMetrics?.total_indexed_docs;
-        const relativeTime = this.formatRelativeTime(this.dbMetrics?.last_index_at);
-        const isConnected = this.plugin.getConnectionStatus() === 'connected';
-
-        const indexSetting = new Setting(slotEl).setName(t('INDEX_STATUS_NAME'));
-
-        if (isIndexing) {
-            const pct = indexingState.total > 0
-                ? Math.min(100, Math.round((indexingState.current / indexingState.total) * 100))
-                : 0;
-            indexSetting.setDesc(`${t('STATUS_BANNER_INDEXING')} ${pct}% (${indexingState.current}/${indexingState.total})`);
-            indexSetting.addButton(btn => btn
-                .setButtonText(t('CANCEL_INDEXING_BTN'))
-                .setWarning()
-                .onClick(() => {
-                    this.plugin.cancelFullIndexing();
-                    this.refreshStatusDisplay();
-                }));
-        } else if (!isConnected) {
-            indexSetting.setDesc(t('STATUS_BANNER_DISCONNECTED'));
-            indexSetting.addButton(btn => btn
-                .setButtonText(t('ARM_ACTION_REBUILD'))
-                .setDisabled(true));
-        } else {
-            const timeDesc = relativeTime ? ` · ${t('INDEX_LAST_UPDATED', { time: relativeTime })}` : "";
-            const pendingCount = this.plugin.syncManager.getPendingCount();
-            if (pendingCount > 0) {
-                const countLabel = t('NOTES_INDEXED_COUNT', { count: docsCount ?? t('STATUS_UNKNOWN') });
-                indexSetting.setDesc(`${countLabel} · ${t('INDEX_SYNC_PENDING', { count: pendingCount })}${timeDesc}`);
-            } else if (docsCount === undefined) {
-                indexSetting.setDesc(t('INDEX_UNVERIFIED'));
-            } else if (this.plugin.reconciliationStatus !== 'checked') {
-                const countLabel = t('NOTES_INDEXED_COUNT', { count: docsCount });
-                indexSetting.setDesc(`${countLabel} · ${t(this.plugin.reconciliationStatus === 'checking' ? 'INDEX_CHECKING' : 'INDEX_UNVERIFIED')}${timeDesc}`);
-            } else if (docsCount === 0) {
-                indexSetting.setDesc(t('INDEX_NOT_BUILT'));
-            } else {
-                const countLabel = t('NOTES_INDEXED_COUNT', { count: docsCount });
-                indexSetting.setDesc(`${t('INDEX_UP_TO_DATE')} (${countLabel}${timeDesc})`);
-            }
-            const requiresRebuild = Boolean(this.plugin.apiClient.lastHealthResponse?.requires_rebuild);
-            const rebuildLabel = requiresRebuild ? t('ARM_ACTION_RECREATE_REBUILD') : t('ARM_ACTION_REBUILD');
-            if (requiresRebuild) {
-                indexSetting.setDesc(t('REBUILD_SCHEMA_WARNING'));
-            }
-            indexSetting.addButton(btn => {
-                btn.setButtonText(rebuildLabel).setWarning();
-                btn.onClick(() => {
-                    this.armConfirm(btn, rebuildLabel, () => {
-                        btn.setButtonText(t('REBUILDING'));
-                        btn.setDisabled(true);
-                        new Notice(t('REBUILDING'));
-                        void this.plugin.checkConnection({ silent: true });
-                        try {
-                            (this.app as unknown as { setting?: { close: () => void } }).setting?.close();
-                        } catch {
-                            // ignore
-                        }
-                        void this.plugin.startFullIndexing({
-                            skipConfirm: true,
-                            allowSchemaRecreate: requiresRebuild
-                        });
-                    });
-                });
-            });
+        const rebuildLabel = requiresRebuild ? t('ARM_ACTION_RECREATE_REBUILD') : t('ARM_ACTION_REBUILD');
+        const rebuildBtnComp = new ButtonComponent(actionsEl)
+            .setButtonText(rebuildLabel)
+            .setDisabled(status !== 'connected');
+        if (requiresRebuild) {
+            rebuildBtnComp.setCta();
         }
+        rebuildBtnComp.onClick(() => {
+            this.armConfirm(
+                rebuildBtnComp,
+                rebuildLabel,
+                () => {
+                    rebuildBtnComp.setButtonText(t('REBUILDING'));
+                    rebuildBtnComp.setDisabled(true);
+                    new Notice(t('REBUILDING'));
+                    void this.plugin.checkConnection({ silent: true });
+                    try {
+                        (this.app as unknown as { setting?: { close: () => void } }).setting?.close();
+                    } catch {
+                        // ignore
+                    }
+                    void this.plugin.startFullIndexing({
+                        skipConfirm: true,
+                        allowSchemaRecreate: requiresRebuild
+                    });
+                },
+                requiresRebuild ? 'cta' : 'default'
+            );
+        });
     }
 
     /**
@@ -541,7 +518,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                     await this.plugin.onSearchSettingChanged('rankingMode');
                 }));
 
-        // 2. 写作实时自动联想 + 从属防抖延迟（紧邻其父开关）
+        // 2. 写作实时自动联想（防抖延迟移至高级参数区，保持日常设置简洁）
         new Setting(card)
             .setName(t('UPDATE_WHILE_WRITING_NAME'))
             .setDesc(t('UPDATE_WHILE_WRITING_DESC'))
@@ -555,21 +532,6 @@ export class SemantixSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings('synced');
                     this.debounceSettingEl?.toggleClass('is-disabled', !val);
                 }));
-
-        const debounceSetting = new Setting(card)
-            .setName(t('DEBOUNCE_DEPENDENT_NAME'))
-            .setDesc(t('DEBOUNCE_DEPENDENT_DESC'))
-            .addSlider(slider => slider
-                .setLimits(200, 2000, 50)
-                .setValue(this.plugin.settings.debounceDelay || 400)
-                .setDynamicTooltip()
-                .onChange(async (val) => {
-                    this.plugin.settings.debounceDelay = val;
-                    await this.plugin.saveSettings('synced');
-                }));
-        this.debounceSettingEl = debounceSetting.settingEl;
-        this.debounceSettingEl.addClass('semantix-setting-dependent');
-        this.debounceSettingEl.toggleClass('is-disabled', !(this.plugin.settings.autoTrigger ?? true));
 
         // 3. 单流呈现数量
         new Setting(card)
@@ -696,7 +658,6 @@ export class SemantixSettingTab extends PluginSettingTab {
         if (isRunning) {
             manageSetting.addButton(btn => btn
                 .setButtonText(t('BTN_STOP_ENGINE'))
-                .setWarning()
                 .onClick(async () => {
                     this.plugin.serviceManager.setUserIntentStopped(true);
                     this.plugin.serviceManager.stop();
@@ -730,16 +691,11 @@ export class SemantixSettingTab extends PluginSettingTab {
 
     private renderEngineBranch(slotEl: HTMLElement): void {
         slotEl.empty();
-        this.engineStatusSetting = null;
         this.engineProcessSlotEl = null;
         this.backendStatusTextEl = null;
         this.lastEngineProcessSignature = '';
 
         const isLocal = this.plugin.settings.backendMode === 'local';
-
-        this.engineStatusSetting = new Setting(slotEl)
-            .setName(t('ENGINE_STATUS_NAME'))
-            .setDesc(this.getEngineStatusDescription());
 
         if (isLocal) {
             if (Platform.isDesktop) {
@@ -759,15 +715,17 @@ export class SemantixSettingTab extends PluginSettingTab {
                 new Setting(slotEl)
                     .setName(t('BACKEND_PATH_NAME'))
                     .setDesc(t('BACKEND_PATH_DESC'))
-                    .addText(text => text
-                        .setPlaceholder(t('BACKEND_PATH_PLACEHOLDER'))
-                        .setValue(this.plugin.settings.backendPath)
-                        .onChange(async (val) => {
-                            this.plugin.settings.backendPath = val;
-                            await this.plugin.saveSettings('local');
-                            if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
-                            this.debounceTimer = window.setTimeout(() => this.validateBackend(val), 800);
-                        }));
+                    .addText(text => {
+                        text.inputEl.addClass('semantix-path-input');
+                        text.setPlaceholder(t('BACKEND_PATH_PLACEHOLDER'))
+                            .setValue(this.plugin.settings.backendPath)
+                            .onChange(async (val) => {
+                                this.plugin.settings.backendPath = val;
+                                await this.plugin.saveSettings('local');
+                                if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+                                this.debounceTimer = window.setTimeout(() => this.validateBackend(val), 800);
+                            });
+                    });
 
                 this.backendStatusTextEl = slotEl.createDiv({ cls: 'semantix-path-indicator is-hidden' });
                 this.updateBackendStatusEl();
@@ -776,13 +734,15 @@ export class SemantixSettingTab extends PluginSettingTab {
             new Setting(slotEl)
                 .setName(t('BACKEND_URL_NAME'))
                 .setDesc(t('BACKEND_URL_DESC'))
-                .addText(text => text
-                    .setPlaceholder(t('BACKEND_URL_PLACEHOLDER'))
-                    .setValue(this.plugin.settings.backendUrl)
-                    .onChange(async (val) => {
-                        this.plugin.settings.backendUrl = val;
-                        await this.plugin.saveSettings('local');
-                    }));
+                .addText(text => {
+                    text.inputEl.addClass('semantix-path-input');
+                    text.setPlaceholder(t('BACKEND_URL_PLACEHOLDER'))
+                        .setValue(this.plugin.settings.backendUrl)
+                        .onChange(async (val) => {
+                            this.plugin.settings.backendUrl = val;
+                            await this.plugin.saveSettings('local');
+                        });
+                });
 
             new Setting(slotEl)
                 .setName(t('API_TOKEN_NAME'))
@@ -803,6 +763,21 @@ export class SemantixSettingTab extends PluginSettingTab {
         const card = containerEl.createDiv({ cls: 'semantix-settings-card' });
         const header = card.createDiv({ cls: 'semantix-settings-card-header' });
         header.createDiv({ cls: 'semantix-settings-card-title', text: t('ADVANCED_ALGO_HEADER') });
+
+        const debounceSetting = new Setting(card)
+            .setName(t('DEBOUNCE_DEPENDENT_NAME'))
+            .setDesc(t('DEBOUNCE_DEPENDENT_DESC'))
+            .addSlider(slider => slider
+                .setLimits(200, 2000, 50)
+                .setValue(this.plugin.settings.debounceDelay || 400)
+                .setDynamicTooltip()
+                .onChange(async (val) => {
+                    this.plugin.settings.debounceDelay = val;
+                    await this.plugin.saveSettings('synced');
+                }));
+        this.debounceSettingEl = debounceSetting.settingEl;
+        this.debounceSettingEl.addClass('semantix-setting-dependent');
+        this.debounceSettingEl.toggleClass('is-disabled', !(this.plugin.settings.autoTrigger ?? true));
 
         new Setting(card)
             .setName(t('MMR_LAMBDA_NAME'))
@@ -859,7 +834,6 @@ export class SemantixSettingTab extends PluginSettingTab {
             .setDesc(this.getStorageDescription())
             .addButton(btn => btn
                 .setButtonText(t('BTN_OPTIMIZE_STORAGE'))
-                .setCta()
                 .onClick(async () => {
                     btn.setDisabled(true);
                     btn.setButtonText(t('MAINTENANCE_RUNNING'));
@@ -903,26 +877,27 @@ export class SemantixSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings('synced');
                 }));
 
-        new Setting(card)
-            .setName(t('VAULT_ID_NAME'))
-            .setDesc(this.plugin.vaultId || 'N/A')
-            .addButton(btn => btn
-                .setButtonText(t('BTN_COPY'))
-                .onClick(async () => {
-                    if (this.plugin.vaultId) {
-                        await navigator.clipboard.writeText(this.plugin.vaultId);
-                        new Notice(t('COPIED_TO_CLIPBOARD'));
-                    }
-                }));
-
         const health = this.plugin.apiClient.lastHealthResponse;
-        if (health) {
-            const dimStr = health.embedding_dim ? `${health.embedding_dim}d` : '';
-            const precStr = health.embedding_precision ? ` ${health.embedding_precision}` : '';
-            new Setting(card)
-                .setName(t('ENGINE_DIAGNOSTICS_NAME'))
-                .setDesc(`Engine: v${health.engine_version || '?'} · API: v${health.api_version || '?'} · Profile: ${health.model_profile || '?'} · Model: ${health.embedding_model || '?'} (${dimStr}${precStr})`);
-        }
+        const dimStr = health?.embedding_dim ? `${health.embedding_dim}d` : '';
+        const precStr = health?.embedding_precision ? ` ${health.embedding_precision}` : '';
+        const diagParts = [
+            `Vault: ${this.plugin.vaultId || 'N/A'}`,
+            health ? `Engine: v${health.engine_version || '?'}` : '',
+            health ? `API: v${health.api_version || '?'}` : '',
+            health ? `Profile: ${health.model_profile || '?'}` : '',
+            health ? `Model: ${health.embedding_model || '?'} (${dimStr}${precStr})`.trim() : '',
+        ].filter(Boolean);
+        const diagText = diagParts.join(' · ');
+
+        new Setting(card)
+            .setName(t('DIAGNOSTICS_NAME'))
+            .setDesc(diagText)
+            .addButton(btn => btn
+                .setButtonText(t('BTN_COPY_DIAGNOSTICS'))
+                .onClick(async () => {
+                    await navigator.clipboard.writeText(diagText);
+                    new Notice(t('COPIED_TO_CLIPBOARD'));
+                }));
 
         // 危险操作区
         const dangerZone = card.createDiv({ cls: 'semantix-danger-zone' });

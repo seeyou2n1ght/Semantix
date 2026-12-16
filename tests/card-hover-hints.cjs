@@ -48,7 +48,6 @@ const zh = load('src/i18n/locales/zh-cn.ts').default;
 for (const locale of [en, zh]) {
     assert.match(locale.POPOVER_CLICK_HINT, /Shift\+/);
     assert.match(locale.POPOVER_CLICK_HINT, /Mod\+/);
-    assert.match(locale.POPOVER_CLICK_HINT, /🔗/);
 }
 
 const document = { body: new Element() };
@@ -71,7 +70,9 @@ view.renderCardList(list, [item], 'Empty');
 const card = list.find('semantix-radar-card');
 const title = card.find('semantix-card-title');
 const insertButton = card.find('semantix-card-action-btn mod-insert');
+const ignoreButton = card.find('semantix-card-action-btn mod-ignore');
 const scoreBadge = card.find('semantix-card-score mod-high');
+assert.equal(ignoreButton, null, 'cards must not expose a permanent-exclusion × button');
 assert.equal(card.attributes.title, undefined);
 assert.equal(title.attributes.title, undefined);
 assert.equal(insertButton.attributes.title, undefined);
@@ -92,13 +93,22 @@ const { PopoverPreview } = load('src/ui/popover-preview.ts', {
 }, { document, window });
 const preview = new PopoverPreview();
 let previewOpened;
-preview.setCallbacks(() => {}, (_item, event) => { previewOpened = event; });
+let previewInserted;
+preview.setCallbacks((it) => { previewInserted = it; }, (_item, event) => { previewOpened = event; });
 preview.show(card, item);
 const popover = document.body.find('semantix-popover-preview is-hidden');
 assert.equal(popover.find('semantix-popover-path').attributes.title, undefined);
 const previewScore = popover.find('semantix-card-score mod-high semantix-popover-score-badge');
 if (previewScore) assert.equal(previewScore.attributes.title, undefined);
 assert.equal(popover.find('semantix-popover-footer-hint').text, en.POPOVER_CLICK_HINT);
-popover.onclick({ shiftKey: true });
+assert.equal(popover.onclick, undefined, 'popover body must remain selectable without triggering open');
+popover.find('semantix-popover-title-row').listeners.click({ shiftKey: true });
 assert.equal(previewOpened.shiftKey, true);
+const footerActions = popover.find('semantix-popover-footer-actions');
+assert.equal(footerActions.children.length, 2);
+footerActions.children[0].listeners.click({ stopPropagation() {} });
+assert.equal(previewInserted.path, item.path);
+// Root-level notes omit the redundant folder/path row
+preview.show(card, { title: 'DB-WorkLog-2026.md', path: 'DB-WorkLog-2026.md', snippet: 'snippet', score: 0.8 });
+assert.equal(popover.find('semantix-popover-meta'), null, 'root-level note omits redundant filename meta row');
 console.log('card and preview hover hints passed');

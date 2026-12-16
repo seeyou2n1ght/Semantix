@@ -10,11 +10,14 @@ class LabelResolver:
     """
 
     @staticmethod
-    def _resolve(feat: CandidateFeatures, island_score: float, island_threshold: float) -> List[str]:
+    def _resolve(
+        feat: CandidateFeatures,
+        island_score: float,
+        island_threshold: float,
+        allow_island: bool = False,
+    ) -> List[str]:
         if feat.is_title_mentioned and feat.relevance_score >= ranking_config.LABEL_MISSING_LINK_MIN_REL:
             return ["MISSING_LINK"]
-        if feat.is_island and island_score >= island_threshold:
-            return ["ISLAND_WAKE"]
         if feat.shared_links_count > 0 and not feat.is_direct_link:
             if feat.concept_bridge_target:
                 return [f"CONCEPT_BRIDGE:{feat.concept_bridge_target}"]
@@ -23,12 +26,14 @@ class LabelResolver:
             return ["CROSS_DOMAIN"]
         if feat.tag_overlap > 0:
             return ["TOPIC_TAG"]
+        if allow_island and feat.is_island and feat.is_cross_domain and island_score >= island_threshold:
+            return ["ISLAND_WAKE"]
         return []
 
     @staticmethod
     def resolve_related_labels(feat: CandidateFeatures) -> List[str]:
-        return LabelResolver._resolve(feat, feat.relevance_score, 0.50)
+        return LabelResolver._resolve(feat, feat.relevance_score, 0.50, allow_island=False)
 
     @staticmethod
     def resolve_discover_labels(feat: CandidateFeatures) -> List[str]:
-        return LabelResolver._resolve(feat, feat.discover_score, 0.40)
+        return LabelResolver._resolve(feat, feat.discover_score, 0.45, allow_island=True)

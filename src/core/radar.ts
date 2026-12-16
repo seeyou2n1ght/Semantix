@@ -225,7 +225,7 @@ export class RadarEngine {
         this.activeSearch = null;
         if (this.plugin.getConnectionStatus() !== 'connected') {
             this.clearLoading();
-            this.showActiveSearchError(trimmed);
+            this.forEachView(view => view.refreshStateBanner?.());
             return;
         }
 
@@ -491,7 +491,7 @@ export class RadarEngine {
         this.activeSearch = null;
         if (this.plugin.getConnectionStatus() !== 'connected') {
             this.clearLoading();
-            this.showSearchError(snapshot);
+            this.forEachView(view => view.refreshStateBanner?.());
             return;
         }
 

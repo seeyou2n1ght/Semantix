@@ -22,10 +22,55 @@ const Radar=load('src/core/radar.ts',{obsidian,'@codemirror/view':{},'../ui/rada
  await radar.triggerFocusScan();assert.equal(requests.length,2,'explicit focus scan remains available');
  plugin.settings.autoTrigger=true;text='';await radar.handleFocusTrigger(true);assert.equal(sidebar.insufficient,1);assert.equal(requests.length,2,'insufficient text never reaches engine');
  text='Captured excerpt for the current line';const snapshot=radar.contextEngine.captureFocusSnapshot(view.editor,view);assert.equal(snapshot.rawExcerpt,text);assert.equal(snapshot.isTooShort,false);
+ // Paragraph extraction stops at adjacent Markdown headings (e.g. DailyNote `## Note` / `## Event`)
+ const dailyLines=['## Note','树莓派从 rpigpio 切换到 lgpiod 驱动','## Event','下午团队同步会议'];
+ const dailyView=new MarkdownView();dailyView.file={path:'99_DailyNote/2025/2025-11-04.md',extension:'md',basename:'2025-11-04'};
+ dailyView.app={metadataCache:{getFileCache:()=>({headings:[{heading:'Note',position:{start:{line:0}}},{heading:'Event',position:{start:{line:2}}}]}),resolvedLinks:{}}};
+ dailyView.editor={getSelection:()=>'',getCursor:()=>({line:1,ch:0}),getLine:l=>dailyLines[l]??'',lineCount:()=>dailyLines.length,getValue:()=>dailyLines.join('\n')};
+ const dailySnap=radar.contextEngine.captureFocusSnapshot(dailyView.editor,dailyView);
+ assert.equal(dailySnap.context.heading,'Note');
+ assert.equal(dailySnap.cleanedText,'树莓派从 rpigpio 切换到 lgpiod 驱动');
+ assert.ok(!dailySnap.cleanedText.includes('Note') && !dailySnap.cleanedText.includes('Event'),'template headings must not bleed into paragraph text');
  radar.activeSearch={scope:'note',id:10};radar.lastRenderedScope='focus';radar.invalidateForSettingsChange();radar.invalidateForSettingsChange();assert.equal(radar.refreshScopeAfterSettingsChange,'note','repeated changes retain interrupted whole-note scope');
- // DOM-level source excerpt and subset exclusion cache invalidation use the real view implementation.
- const ActualView=load('src/ui/radar-view.ts',{obsidian:{ItemView:class{}},'./popover-preview':{PopoverPreview:class{}},'../i18n/helpers':{t:key=>key}}).RadarView;
- const actual=Object.create(ActualView.prototype);const attrs={};actual.contextSourceEl={setAttribute(k,v){attrs[k]=v;},removeAttribute(k){delete attrs[k];},setText(){},toggleClass(){}};
- actual.updateContextBreadcrumb('current.md','Heading','line',text);assert(attrs.title.includes(text));assert(attrs['aria-label'].includes(text));
- console.log('radar UX: auto-off semantics, explicit/file scans, empty context, captured excerpt, render exclusions and repeated settings scope passed');
+ // DOM-level source excerpt, basename breadcrumb, 4-chip cap, and disconnected state cleanup.
+ const ActualView=load('src/ui/radar-view.ts',{obsidian:{ItemView:class{},Platform:{isDesktop:true}},'./popover-preview':{PopoverPreview:class{}},'../i18n/helpers':{t:key=>key}}).RadarView;
+ const makeEl=()=>{const classes=new Set(),attrs={},children=[];const el={classes,attrs,children,text:'',disabled:false,setAttribute(k,v){attrs[k]=v;},removeAttribute(k){delete attrs[k];},setText(v){el.text=v;},addClass(...cs){cs.forEach(c=>classes.add(c));},removeClass(...cs){cs.forEach(c=>classes.delete(c));},toggleClass(c,flag){if(flag)classes.add(c);else classes.delete(c);},empty(){children.length=0;},createDiv(opts){const c=makeEl();if(opts?.text)c.text=opts.text;children.push(c);return c;},createEl(_t,opts){const c=makeEl();if(opts?.text)c.text=opts.text;children.push(c);return c;},createSpan(opts){const c=makeEl();if(opts?.text)c.text=opts.text;children.push(c);return c;},addEventListener(){},querySelectorAll(){return [];},classList:{add(...cs){cs.forEach(c=>classes.add(c));}}};return el;};
+ const actual=Object.create(ActualView.prototype);
+ actual.contextSourceEl=makeEl();
+ actual.updateContextBreadcrumb('99_DailyNote/2025/2025-11-04.md','Note','paragraph',text);
+ assert.equal(actual.contextSourceEl.text,'2025-11-04 · CONTEXT_PARAGRAPH');
+ assert.equal(actual.contextSourceEl.attrs.title,undefined,'omit native title to avoid duplicate Obsidian tooltips');
+ assert(actual.contextSourceEl.attrs['aria-label'].includes('99_DailyNote/2025/2025-11-04.md › Note'));
+ assert(actual.contextSourceEl.attrs['aria-label'].includes(text));
+ // Context chips cap at 4
+ actual.chipsContainerEl=makeEl();
+ actual.plugin={radar:{focusChipTerm(){},excludeChipTerm(){}},getConnectionStatus:()=>'disconnected',getIndexingState:()=>({active:false}),settings:{backendMode:'local',backendPath:'engine'},apiClient:{lastHealthResponse:null}};
+ actual.renderQueryChips(['a','b','c','d','e','f']);
+ assert.equal(actual.chipsContainerEl.children.length,4,'context chips cap at 4');
+ // Disconnected status disables search/scan controls, clears stale errors/chips, and hides empty content area
+ actual.scanNoteBtnEl=makeEl();actual.searchInputEl=makeEl();actual.searchErrorEl=makeEl();actual.searchInfoEl=makeEl();actual.contentAreaEl=makeEl();actual.relatedContainerEl=makeEl();actual.discoverContainerEl=makeEl();actual.stateBannerEl=makeEl();actual.indicatorEl=makeEl();actual.statusTextEl=makeEl();
+ actual.updateStatus('disconnected');
+ assert.equal(actual.scanNoteBtnEl.disabled,true);
+ assert.equal(actual.searchInputEl.disabled,true);
+ assert.ok(actual.contentAreaEl.classes.has('is-hidden'),'empty content area hidden when disconnected');
+ assert.ok(actual.searchErrorEl.classes.has('is-hidden'),'stale search error hidden when disconnected');
+ assert.ok(actual.chipsContainerEl.classes.has('is-hidden'),'stale chips hidden when disconnected');
+ actual.updateStatus('connected');
+ assert.equal(actual.scanNoteBtnEl.disabled,false);
+ assert.equal(actual.searchInputEl.disabled,false);
+ assert.ok(!actual.contentAreaEl.classes.has('is-hidden'),'content area restored when connected');
+ // Syncing during active indexing shows STATUS_INDEXING (not Connecting), keeps controls usable when connected, and replaces empty hint
+ actual.plugin.getConnectionStatus=()=>'connected';
+ actual.plugin.getIndexingState=()=>({active:true,current:10,total:50,label:'sync'});
+ actual.updateStatus('syncing');
+ assert.equal(actual.statusTextEl.text,'STATUS_INDEXING');
+ assert.equal(actual.scanNoteBtnEl.disabled,false,'controls remain usable while connected engine syncs');
+ assert.equal(actual.searchInputEl.disabled,false);
+ assert.equal(actual.relatedContainerEl.children.at(-1)?.text,'INDEXING_EMPTY_HINT');
+ // Active search hides redundant Context Chips, and snippet display cleans raw markdown code fences
+ actual.renderedItems=new WeakMap();actual.discoverSectionEl=makeEl();actual.relatedHeaderEl=makeEl();actual.clearLoading=()=>{};
+ actual.renderRadarResults([],[],undefined,undefined,'升级',[],false,undefined,'search',['升级']);
+ assert.ok(actual.chipsContainerEl.classes.has('is-hidden'),'chips hidden in active search mode');
+ assert.equal(actual.cleanSnippetForDisplay('```bash #系统升级 sudo apt update'),'#系统升级 sudo apt update');
+ console.log('radar UX: auto-off semantics, explicit/file scans, empty context, heading boundary, breadcrumb, 4-chip cap, disconnected/indexing cleanup passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

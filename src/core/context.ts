@@ -190,17 +190,35 @@ export class ContextEngine {
     }
 
     /**
-     * 提取光标所在段落（向上向下寻找空行边界）
+     * 判断是否为段落结构边界（空行、Markdown 标题、分隔线或代码块围栏），
+     * 避免把紧邻正文的模板章节标题（如 DailyNote 的 ## Note / ## Event）混入段落正文。
+     */
+    private isParagraphBoundaryLine(line: string): boolean {
+        const trimmed = line.trim();
+        if (trimmed === '') return true;
+        if (/^#{1,6}\s+/.test(trimmed)) return true;
+        if (/^([-*_])\1{2,}$/.test(trimmed)) return true;
+        if (/^(?:```|~~~)/.test(trimmed)) return true;
+        return false;
+    }
+
+    /**
+     * 提取光标所在段落（向上向下寻找空行或标题/分隔线边界）
      */
     private extractParagraph(editor: Editor, cursorLine: number): { text: string; startLine: number; endLine: number } {
-        let text = editor.getLine(cursorLine);
+        const currentLine = editor.getLine(cursorLine);
+        if (this.isParagraphBoundaryLine(currentLine)) {
+            return { text: currentLine, startLine: cursorLine, endLine: cursorLine };
+        }
+
+        let text = currentLine;
         let startLine = cursorLine;
         let endLine = cursorLine;
 
         let curr = cursorLine - 1;
         while (curr >= 0) {
             const line = editor.getLine(curr);
-            if (line.trim() === '') break;
+            if (this.isParagraphBoundaryLine(line)) break;
             text = line + '\n' + text;
             startLine = curr;
             curr--;
@@ -210,7 +228,7 @@ export class ContextEngine {
         const total = editor.lineCount();
         while (curr < total) {
             const line = editor.getLine(curr);
-            if (line.trim() === '') break;
+            if (this.isParagraphBoundaryLine(line)) break;
             text = text + '\n' + line;
             endLine = curr;
             curr++;

@@ -7,6 +7,7 @@ export default {
     STATUS_CONNECTED: "Connected",
     STATUS_DISCONNECTED: "Disconnected",
     STATUS_SYNCING: "Connecting",
+    STATUS_INDEXING: "Indexing",
     STATUS_SCANNING: "Scanning...",
     STATUS_DISABLED: "Disabled",
     STATUS_REBUILD_NEEDED: "Rebuild needed",
@@ -140,7 +141,9 @@ export default {
     MAINTENANCE_FAILED: "Database optimization failed. Please check engine health.",
     VAULT_ID_NAME: "Vault ID",
     ENGINE_DIAGNOSTICS_NAME: "Engine diagnostics",
+    DIAGNOSTICS_NAME: "Diagnostics",
     BTN_COPY: "Copy",
+    BTN_COPY_DIAGNOSTICS: "Copy diagnostics",
     COPIED_TO_CLIPBOARD: "Copied to clipboard",
 
     // Danger Zone & Armed Confirm
@@ -177,6 +180,7 @@ export default {
     STARTUP_READY: "Backend ready",
     STARTUP_FAILED: "Backend failed",
     SERVICE_STATUS_READY: "Engine ready",
+    SERVICE_STATUS_LOADING_MODELS: "HTTP server started, loading models...",
 
     // Commands
     CMD_OPEN_SIDEBAR: "Open sidebar",
@@ -192,6 +196,7 @@ export default {
     STREAM_RELATED_EMPTY: "Few connections found so far — keep writing",
     STREAM_DISCOVER_EMPTY: "No novel connections yet — discovered as context expands",
     WAITING_INPUT: "Start typing to discover relevant knowledge...",
+    INDEXING_EMPTY_HINT: "Syncing your notes — results will appear shortly...",
     DISCOVER_INITIAL: "Cross-topic connections and unlinked notes appear while writing...",
     SEARCH_FAILED: "Search failed. Shown results are incomplete or from the previous search.",
     SEARCH_DEGRADED: "Some search capabilities are unavailable; results may be incomplete.",
@@ -218,7 +223,9 @@ export default {
     SIDEBAR_BTN_OPEN_SETTINGS: "Open Settings",
     SIDEBAR_BTN_START_ENGINE: "Start Engine",
     SIDEBAR_BTN_BUILD_INDEX: "Build Index",
-    POPOVER_CLICK_HINT: "Click to open in current leaf · Shift+Click in new tab · Mod+Hover for Obsidian preview · 🔗 inserts link at cursor",
+    POPOVER_CLICK_HINT: "Shift+Click new tab · Mod+Hover preview",
+    POPOVER_OPEN_NOTE: "Open",
+    POPOVER_INSERT_LINK: "Insert link",
 
     // Labels
     LABEL_MISSING_LINK: "Missing Link",
@@ -239,7 +246,7 @@ export default {
     LABEL_SHARED_CONCEPT: "Shared Concept",
 
     // Active Search, Context Chips & Ignore Card
-    SEARCH_PLACEHOLDER: "Semantic search notes... (Esc to return)",
+    SEARCH_PLACEHOLDER: "Search notes...",
     SEARCH_CLEAR: "Clear search and return to Focus",
     SEARCH_RESULTS_TITLE: "SEARCH RESULTS",
     SEARCH_RESULTS_EMPTY: "No notes closely match this query.",

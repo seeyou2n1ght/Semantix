@@ -137,3 +137,138 @@ def test_api_reports_degradation_and_total_failure(monkeypatch):
     assert response.json()["warnings"] == ["lexical_unavailable"]
     pipeline.execute.side_effect = RuntimeError("No retrieval channel is available")
     assert client.post("/search/radar", json=payload).status_code == 500
+
+
+def test_focus_display_terms_suppress_oov_fragments_and_cap_to_four():
+    vault_idf = {
+        "rpigpio": 2.9,
+        "lgpiod": 3.1,
+        "gpio": 2.6,
+        "微雪": 2.8,
+        "树莓派": 2.4,
+        "集成": 2.7,
+        "社会": 2.5,
+        "生产者": 2.6,
+        "消费者": 2.7,
+        "浪潮": 2.5,
+        "持仓": 2.8,
+        "芝士": 3.0,
+        "科技": 2.4,
+    }
+    # Case 1: OOV CJK verb-complement fragment "升级成" must not outrank real terms or appear in display_terms
+    _, display1 = select_weighted_query_terms(
+        "树莓派从 rpigpio 升级成 lgpiod 后 gpio 和 微雪 电子纸驱动正常",
+        vault_idf=vault_idf,
+        query_mode="focus",
+    )
+    assert len(display1) <= 4
+    assert "升级成" not in display1
+    assert set(display1).issubset({"rpigpio", "lgpiod", "gpio", "微雪", "树莓派"})
+
+    # Case 2: Low-signal phrases ("依旧会", "所有人") suppressed in focus mode while core concepts kept
+    _, display2 = select_weighted_query_terms(
+        "在 AI 浪潮下，所有人依旧会成为生产者或消费者，影响社会结构",
+        vault_idf=vault_idf,
+        query_mode="focus",
+    )
+    assert len(display2) <= 4
+    assert "依旧会" not in display2
+    assert "所有人" not in display2
+    assert "生产者" in display2 and "消费者" in display2
+
+    # Case 3: "降到" suppressed while genuine in-vault nouns like "集成" and tech tokens like "15k" stay
+    _, display3 = select_weighted_query_terms(
+        "持仓降到 15k，保留芝士科技集成方案",
+        vault_idf=vault_idf,
+        query_mode="focus",
+    )
+    assert len(display3) <= 4
+    assert "降到" not in display3
+    assert "芝士" in display3 and "持仓" in display3
+
+    # Real in-vault noun ending in 成/会 ("集成", "社会") is NOT suppressed
+    _, display4 = select_weighted_query_terms(
+        "模块 集成 与 社会 协作 机制",
+        vault_idf=vault_idf,
+        query_mode="focus",
+    )
+    assert "集成" in display4
+    assert "社会" in display4
+
+
+def test_template_and_vault_boilerplate_headings_suppressed_in_focus_only(tmp_path):
+    storage = LanceDBStorage(str(tmp_path / "boilerplate"))
+    embedding = MagicMock()
+    embedding.encode.side_effect = lambda chunks: [[0.1] * storage.dim for _ in chunks]
+    idx_svc = IndexService(storage, embedding)
+
+    docs = [
+        {
+            "vault_id": "v1",
+            "path": f"99_DailyNote/2025/2025-11-0{i}.md",
+            "text": f"## Note\n讨论树莓派与微雪第{i}次测试\n\n## Event\n下午开会\n\n## 晨间复盘\n记录想法{i}",
+        }
+        for i in range(1, 6)
+    ]
+    idx_svc.upsert_documents(docs)
+    stats = idx_svc.compute_vault_lexical_stats("v1")
+    assert stats["total_docs"] == 5
+
+    boilerplate = storage.get_vault_boilerplate_headings("v1")
+    assert "note" in boilerplate
+    assert "event" in boilerplate
+    assert "晨间复盘" in boilerplate
+
+    vault_idf = storage.get_vault_idf("v1")
+    # Focus mode suppresses template/boilerplate headings from chips and structural boost
+    _, focus_display = select_weighted_query_terms(
+        "Note Event 晨间复盘 树莓派 微雪 驱动",
+        vault_idf=vault_idf,
+        heading="Note",
+        boilerplate_headings=boilerplate,
+        query_mode="focus",
+    )
+    assert "note" not in focus_display
+    assert "event" not in focus_display
+    assert "晨间复盘" not in focus_display
+    assert "树莓派" in focus_display or "微雪" in focus_display
+
+    # Explicit search mode preserves user-typed terms even if they match template headings
+    search_fts, search_display = select_weighted_query_terms(
+        "Event 复盘",
+        vault_idf=vault_idf,
+        boilerplate_headings=boilerplate,
+        query_mode="search",
+    )
+    assert "event" in search_fts
+    assert "event" in search_display
+    storage.close()
+
+
+def test_related_and_search_do_not_spam_island_wake_labels():
+    from services.ranking.features import CandidateFeatures
+    from services.ranking.labels import LabelResolver
+    from services.retrieval_service import RetrievalCandidate
+
+    cand = RetrievalCandidate(
+        "99_DailyNote/2025-11-04.md", "2025-11-04", "snippet", [1.0], 0.9, 1.0, 0, [], [], "99_DailyNote > 2025-11-04"
+    )
+    feat = CandidateFeatures(
+        candidate=cand, semantic_norm=0.9, rerank_norm=0.9, lexical_norm=0.8,
+        is_direct_link=False, is_same_folder=True, tag_overlap=0,
+        is_island=True, is_cross_domain=False,
+    )
+    feat.relevance_score = 0.85
+    feat.discover_score = 0.6
+    assert LabelResolver.resolve_related_labels(feat) == []
+    assert LabelResolver.resolve_discover_labels(feat) == []
+
+    cross_feat = CandidateFeatures(
+        candidate=cand, semantic_norm=0.6, rerank_norm=0.6, lexical_norm=0.2,
+        is_direct_link=False, is_same_folder=False, tag_overlap=0,
+        is_island=True, is_cross_domain=True,
+    )
+    cross_feat.relevance_score = 0.45
+    cross_feat.discover_score = 0.6
+    assert LabelResolver.resolve_related_labels(cross_feat) == []
+    assert LabelResolver.resolve_discover_labels(cross_feat) == ["ISLAND_WAKE"]

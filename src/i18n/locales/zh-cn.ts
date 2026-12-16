@@ -7,6 +7,7 @@ export default {
     STATUS_CONNECTED: "已连接",
     STATUS_DISCONNECTED: "未连接",
     STATUS_SYNCING: "连接中",
+    STATUS_INDEXING: "索引中",
     STATUS_SCANNING: "检索中...",
     STATUS_DISABLED: "已禁用",
     STATUS_REBUILD_NEEDED: "需重建索引",
@@ -140,7 +141,9 @@ export default {
     MAINTENANCE_FAILED: "数据库维护失败，请检查后端服务状态。",
     VAULT_ID_NAME: "仓库标识",
     ENGINE_DIAGNOSTICS_NAME: "引擎诊断信息",
+    DIAGNOSTICS_NAME: "诊断信息",
     BTN_COPY: "复制",
+    BTN_COPY_DIAGNOSTICS: "复制诊断信息",
     COPIED_TO_CLIPBOARD: "已复制到剪贴板",
 
     // 危险操作与二次确认
@@ -177,6 +180,7 @@ export default {
     STARTUP_READY: "后端就绪",
     STARTUP_FAILED: "后端启动失败",
     SERVICE_STATUS_READY: "后端已就绪",
+    SERVICE_STATUS_LOADING_MODELS: "HTTP 服务已启动，等待模型就绪...",
 
     // 命令
     CMD_OPEN_SIDEBAR: "打开侧边栏",
@@ -192,6 +196,7 @@ export default {
     STREAM_RELATED_EMPTY: "当前文字与已有笔记交集较少，请继续书写",
     STREAM_DISCOVER_EMPTY: "暂无新颖度关联，将随写作深入发掘跨主题连接",
     WAITING_INPUT: "输入文字时将自动发掘已有笔记关联...",
+    INDEXING_EMPTY_HINT: "正在同步索引，完成后将自动展示关联结果...",
     DISCOVER_INITIAL: "写作时将自动发掘跨主题关联与未链接笔记...",
     SEARCH_FAILED: "检索失败。当前展示的是部分结果或上次检索结果。",
     SEARCH_DEGRADED: "部分检索能力暂不可用，结果可能不完整。",
@@ -218,7 +223,9 @@ export default {
     SIDEBAR_BTN_OPEN_SETTINGS: "打开设置",
     SIDEBAR_BTN_START_ENGINE: "启动引擎",
     SIDEBAR_BTN_BUILD_INDEX: "建立索引",
-    POPOVER_CLICK_HINT: "点击在当前窗口打开 · Shift+点击在新标签页打开 · Mod+悬停使用 Obsidian 预览 · 🔗 在光标处插入链接",
+    POPOVER_CLICK_HINT: "Shift+点击新标签页 · Mod+悬停预览",
+    POPOVER_OPEN_NOTE: "打开",
+    POPOVER_INSERT_LINK: "插入双链",
 
     // 标签系统 (Labels)
     LABEL_MISSING_LINK: "潜在双链",
@@ -239,7 +246,7 @@ export default {
     LABEL_SHARED_CONCEPT: "共同概念",
 
     // 主动搜索、上下文 Chips 与一键忽略
-    SEARCH_PLACEHOLDER: "语义搜索笔记... (Esc 返回跟随)",
+    SEARCH_PLACEHOLDER: "语义搜索笔记...",
     SEARCH_CLEAR: "清空搜索并返回写作跟随",
     SEARCH_RESULTS_TITLE: "搜索结果",
     SEARCH_RESULTS_EMPTY: "未找到与当前查询高度相关的笔记。",

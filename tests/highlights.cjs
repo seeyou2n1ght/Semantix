@@ -18,12 +18,14 @@ const { RadarView } = load('src/ui/radar-view.ts', {
     obsidian: { ItemView: class {} }, '../i18n/helpers': { t: key => key }
 });
 const view = Object.create(RadarView.prototype);
-const sourceLabel = { text: '', hidden: true,
+const sourceLabel = { text: '', hidden: true, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },
     setText(value) { this.text = value; },
     toggleClass(_name, value) { this.hidden = value; } };
 view.contextSourceEl = sourceLabel;
 view.updateContextBreadcrumb('Notes/Draft.md', 'Plan', 'selection');
-assert.equal(sourceLabel.text, 'CONTEXT_SOURCE: Notes/Draft.md › Plan · CONTEXT_SELECTION');
+assert.equal(sourceLabel.text, 'Draft · CONTEXT_SELECTION');
+assert.equal(sourceLabel.attrs.title, undefined);
+assert.equal(sourceLabel.attrs['aria-label'], 'CONTEXT_SOURCE: Notes/Draft.md › Plan · CONTEXT_SELECTION');
 assert.equal(sourceLabel.hidden, false);
 view.updateContextBreadcrumb();
 assert.equal(sourceLabel.hidden, true);
