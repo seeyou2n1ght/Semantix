@@ -20,7 +20,7 @@ def test_health_endpoint():
     assert data["status"] in ["ok", "loading"]
     assert data["api_version"] == "2"
     assert data["index_version"] == "2"
-    assert data["engine_version"] == "0.14.1"
+    assert data["engine_version"] == "0.15.0"
     assert "continuous_idf" in data["capabilities"]
     assert "query_mode" in data["capabilities"]
     assert "note_scan_batch" in data["capabilities"]

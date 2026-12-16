@@ -7,7 +7,7 @@ Semantix runs beside your editor and surfaces two streams from your own vault—
 - **Related**: Notes most directly relevant to what you are writing or searching right now.
 - **Discover**: Relevant yet diverse notes from other topics or folders to spark unexpected connections.
 
-> Version: `v0.14.1` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
+> Version: `v0.15.0` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
 
 ---
 
@@ -15,7 +15,7 @@ Semantix runs beside your editor and surfaces two streams from your own vault—
 
 - **Paragraph Focus & Whole-Note Scan**: Follows the paragraph around your cursor (or text selection) while you write, or click **Scan Note** to analyze an entire note in a single pass.
 - **Active Semantic Search**: Type any concept or half-remembered idea in the sidebar search box; press `Esc` or clear to return to live writing focus.
-- **Interactive Context Chips**: See the keywords driving current results—click a chip to narrow your search, or click `×` to mute a noisy term for the session.
+- **Interactive Context Chips & Feedback Loop**: See the top keywords driving current results—click a chip to narrow your search, click `×` to hide a noisy term for the session, or dismiss twice / `Shift+Click ×` to permanently suppress it in Focus suggestions (editable in Settings, without blocking active search).
 - **One-Click Card Ignore**: Dismiss irrelevant suggestions right from the sidebar.
 - **Hardware-Adaptive Local Models**:
   - **NVIDIA GPU (`gpu_m3`, auto on CUDA)**: `BAAI/bge-m3` (1024-dim, FP16) + `BAAI/bge-reranker-v2-m3` (FP16) for strong bilingual (Chinese/English), code, and long-context retrieval.
