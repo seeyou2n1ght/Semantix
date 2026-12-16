@@ -31,9 +31,9 @@ FastAPI sidecar (Python, engine/)
 | `POST` | `/index/batch`, `/index/delete` | Vault-scoped document replacement (preserving prior valid chunks on failure) and path deletion. |
 | `POST` | `/index/clear/request`, `/index/clear/confirm` | Two-step Vault-scoped destructive clear. |
 | `POST` | `/index/recreate-schema/request`, `/index/recreate-schema/confirm` | Two-step schema recreation for dimension mismatches (returns HTTP `409` if already healthy). |
-| `POST` | `/index/compute-stopwords`, `/index/rebuild-fts` | Recompute Vault smoothed IDF stats (`vault_lexical_stats.json`) and rebuild FTS index. |
-| `POST` | `/search/radar` | Focus or Active Search query (`query_mode: "focus" \| "search"`), echoing `context_id` and returning `query_terms`, `related`, `discover`, and optional `warnings`. |
-| `POST` | `/search/note-scan` | Single-request multi-part whole-note scan with cross-part consensus, one unified rerank pass, and global MMR. |
+| `POST` | `/index/compute-stopwords`, `/index/rebuild-fts` | Recompute Vault lexical stats (`vault_lexical_stats.json`: smoothed IDF, domain terms, boilerplate headings, structural terms) and rebuild FTS index. |
+| `POST` | `/search/radar` | Focus or Active Search query (`query_mode: "focus" \| "search"`), supporting optional `custom_stopwords` and Focus-only soft `suppressed_display_terms`, echoing `context_id` and returning `query_terms`, `related`, `discover`, and optional `warnings`. |
+| `POST` | `/search/note-scan` | Single-request multi-part whole-note scan with cross-part consensus, Focus-only soft `suppressed_display_terms`, one unified rerank pass, and global MMR. |
 | `POST` | `/maintenance/run` | Physical maintenance: scheduled runs honor `retention_days >= 1` (default `7`); manual `reclaim_now: true` uses safe `grace_seconds >= 60` (`delete_unverified=False`). |
 
 ## 3. Core Data Flows & Isolation

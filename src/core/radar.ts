@@ -1,9 +1,11 @@
-import { Editor, MarkdownView, TFile, debounce, Debouncer } from 'obsidian';
+import { Editor, MarkdownView, Notice, TFile, debounce, Debouncer } from 'obsidian';
 import { ViewPlugin, ViewUpdate } from '@codemirror/view';
 import type { Extension } from '@codemirror/state';
 import SemantixPlugin from '../main';
+import { t } from '../i18n/helpers';
 import { RADAR_VIEW_TYPE, RadarView } from '../ui/radar-view';
 import { ContextEngine, ContextSnapshot } from './context';
+import { loadChipDismissCounts, saveChipDismissCounts } from './local-storage';
 import { QueryChangeGate } from './query-gate';
 import { ResultStabilizer } from './result-stabilizer';
 import { mergeNoteResults, splitNoteQueries } from './note-scan';
@@ -95,10 +97,35 @@ export class RadarEngine {
         return leaf?.view instanceof MarkdownView ? leaf.view : null;
     }
 
+    private parseTermList(raw: string | undefined): string[] {
+        return (raw || '').split(/[\s,，]+/).map(item => item.trim()).filter(Boolean);
+    }
+
+    private getConfiguredStopwords(): string[] {
+        return this.parseTermList(this.plugin.settings.customStopwords);
+    }
+
     private getEffectiveStopwords(): string[] {
-        const configured = (this.plugin.settings.customStopwords || '').split(/[\s,，]+/).filter(Boolean);
+        const configured = this.getConfiguredStopwords();
         if (!this.sessionExcludedTerms.length) return configured;
         return [...new Set([...configured, ...this.sessionExcludedTerms])];
+    }
+
+    private getSuppressedDisplayTerms(): string[] {
+        const configured = this.parseTermList(this.plugin.settings.suppressedChipTerms);
+        if (!this.sessionExcludedTerms.length) return configured;
+        return [...new Set([...configured, ...this.sessionExcludedTerms])];
+    }
+
+    private promoteSuppressedChipTerm(term: string): void {
+        const existing = this.parseTermList(this.plugin.settings.suppressedChipTerms);
+        const lower = term.toLowerCase();
+        if (!existing.some(item => item.toLowerCase() === lower)) {
+            existing.push(term);
+            this.plugin.settings.suppressedChipTerms = existing.join(', ');
+            void this.plugin.saveSettings?.('synced');
+            new Notice(t('CHIP_SUPPRESSED_PERMANENT_NOTICE', { term }));
+        }
     }
 
     public onFileOpen(file: TFile | null): void {
@@ -310,17 +337,36 @@ export class RadarEngine {
     }
 
     /**
-     * 点击上下文 Chip 的 ×：在当前会话中抑制噪音词并重查
+     * 点击上下文 Chip 的 ×：在当前会话中抑制噪音词并重查；
+     * Focus 模式下累计点 × 两次，或 Shift+点击 ×，将自动加入「隐藏的跟随关键词」持久化配置。
      */
-    public excludeChipTerm(term: string): void {
+    public excludeChipTerm(term: string, permanent: boolean = false): void {
         const normalized = term.trim();
         if (!normalized) return;
         if (!this.sessionExcludedTerms.includes(normalized)) {
             this.sessionExcludedTerms.push(normalized);
         }
+        const key = normalized.toLowerCase();
         if (this.isInActiveSearch()) {
+            if (permanent) {
+                const counts = loadChipDismissCounts(this.plugin.app);
+                delete counts[key];
+                saveChipDismissCounts(this.plugin.app, counts);
+                this.promoteSuppressedChipTerm(normalized);
+            }
             void this.triggerActiveSearch(this.activeSearchQuery);
         } else {
+            const counts = loadChipDismissCounts(this.plugin.app);
+            const nextCount = (counts[key] || 0) + 1;
+            if (permanent || nextCount >= 2) {
+                delete counts[key];
+                saveChipDismissCounts(this.plugin.app, counts);
+                this.promoteSuppressedChipTerm(normalized);
+            } else {
+                delete counts[key];
+                counts[key] = nextCount;
+                saveChipDismissCounts(this.plugin.app, counts);
+            }
             void this.triggerFocusScan();
         }
     }
@@ -504,7 +550,8 @@ export class RadarEngine {
             if (!excludes.includes(p)) excludes.push(p);
         }
 
-        const effectiveStopwords = this.getEffectiveStopwords();
+        const configuredStopwords = this.getConfiguredStopwords();
+        const suppressedDisplayTerms = this.getSuppressedDisplayTerms();
 
         try {
             const queries = snapshot.context.scope === 'note'
@@ -530,7 +577,8 @@ export class RadarEngine {
                     top_k_discover: this.plugin.settings.topNResults || 4,
                     ranking_mode: this.plugin.settings.rankingMode || 'balanced',
                     exclude_paths: excludes,
-                    custom_stopwords: effectiveStopwords,
+                    custom_stopwords: configuredStopwords,
+                    suppressed_display_terms: suppressedDisplayTerms,
                     mmr_lambda: this.plugin.settings.mmrLambda ?? 0.65
                 }, searchId);
                 if (searchId !== this.currentSearchId) return;
@@ -553,7 +601,8 @@ export class RadarEngine {
                         top_k_discover: this.plugin.settings.topNResults || 4,
                         ranking_mode: this.plugin.settings.rankingMode || 'balanced',
                         exclude_paths: excludes,
-                        custom_stopwords: effectiveStopwords,
+                        custom_stopwords: configuredStopwords,
+                        suppressed_display_terms: suppressedDisplayTerms,
                         mmr_lambda: this.plugin.settings.mmrLambda ?? 0.65
                     }, searchId);
                     if (searchId !== this.currentSearchId) return;

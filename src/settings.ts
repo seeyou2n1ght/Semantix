@@ -44,6 +44,7 @@ export interface SyncedSettings {
     syncBatchInterval: number;
     dbRetentionDays: number;
     customStopwords: string;
+    suppressedChipTerms: string;
 }
 
 export type SemantixSettings = LocalSettings & SyncedSettings;
@@ -68,7 +69,8 @@ export const DEFAULT_SYNCED_SETTINGS: SyncedSettings = {
 
     syncBatchInterval: 60,
     dbRetentionDays: 7,
-    customStopwords: ''
+    customStopwords: '',
+    suppressedChipTerms: ''
 };
 
 export const DEFAULT_SETTINGS: SemantixSettings = {
@@ -813,6 +815,17 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .onChange(async (val) => {
                     this.plugin.settings.customStopwords = val;
                     await this.plugin.onSearchSettingChanged('customStopwords');
+                }));
+
+        new Setting(card)
+            .setName(t('SUPPRESSED_CHIP_TERMS_NAME'))
+            .setDesc(t('SUPPRESSED_CHIP_TERMS_DESC'))
+            .addTextArea(text => text
+                .setPlaceholder(t('SUPPRESSED_CHIP_TERMS_PLACEHOLDER'))
+                .setValue(this.plugin.settings.suppressedChipTerms || "")
+                .onChange(async (val) => {
+                    this.plugin.settings.suppressedChipTerms = val;
+                    await this.plugin.onSearchSettingChanged('suppressedChipTerms');
                 }));
     }
 

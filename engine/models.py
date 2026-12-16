@@ -54,6 +54,7 @@ class RadarSearchRequest(BaseModel):
     exclude_paths: Optional[List[str]] = Field(default_factory=list, description="Paths to exclude")
     enable_adaptive_filtering: bool = True
     custom_stopwords: List[str] = Field(default_factory=list)
+    suppressed_display_terms: List[str] = Field(default_factory=list)
     mmr_lambda: Optional[float] = Field(0.65, ge=0.1, le=0.9, description="MMR diversity trade-off (lower = more diverse)")
 
 
@@ -70,6 +71,7 @@ class NoteScanRequest(BaseModel):
     top_k_discover: Optional[int] = Field(4)
     ranking_mode: Optional[str] = Field("balanced")
     custom_stopwords: List[str] = Field(default_factory=list)
+    suppressed_display_terms: List[str] = Field(default_factory=list)
     mmr_lambda: Optional[float] = Field(0.65, ge=0.1, le=0.9)
 
 

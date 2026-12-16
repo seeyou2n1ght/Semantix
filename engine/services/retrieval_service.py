@@ -174,6 +174,7 @@ class RetrievalService:
         heading: Optional[str] = None,
         meta_out: Optional[Dict[str, Any]] = None,
         query_mode: str = "focus",
+        suppressed_display_terms: Optional[List[str]] = None,
     ) -> List[RetrievalCandidate]:
         """
         执行 Vector 与 FTS 独立召回并通过标准 Reciprocal Rank Fusion (RRF) 融合。
@@ -202,6 +203,11 @@ class RetrievalService:
                 if hasattr(self.storage, "get_vault_boilerplate_headings")
                 else set()
             )
+            vault_structural_terms = (
+                self.storage.get_vault_structural_terms(vault_id)
+                if hasattr(self.storage, "get_vault_structural_terms")
+                else set()
+            )
             terms, display_terms = select_weighted_query_terms(
                 query_text or "",
                 vault_idf=vault_idf,
@@ -210,6 +216,8 @@ class RetrievalService:
                 heading=heading,
                 boilerplate_headings=boilerplate_headings,
                 query_mode=query_mode,
+                vault_structural_terms=vault_structural_terms,
+                suppressed_display_terms=suppressed_display_terms,
             )
             if meta_out is not None:
                 meta_out["query_terms"] = display_terms

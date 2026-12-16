@@ -124,7 +124,8 @@ function createHarness(existingPaths = new Set()) {
         exclusionRules: '',
         syncBatchInterval: 60,
         dbRetentionDays: 7,
-        customStopwords: ''
+        customStopwords: '',
+        suppressedChipTerms: ''
     };
     const defaults = { ...localDefaults, ...syncedDefaults };
     const settingsStub = {
@@ -374,6 +375,29 @@ function attachDevice(plugin, { vaultId = 'vault-a', syncedRef, localMap, idbFac
         assert.equal(cpuDevice.settings.rankingMode, 'fast', 'shared settings still apply');
         assert.equal(syncedRef.saves, 0, 'must not strip legacy data.json before the un-upgraded foreign machine migrates');
         assert.equal(localMap.get(localStorageMod.LOCAL_SETTINGS_STORAGE_KEY).modelProfile, 'auto');
+    }
+
+    // 5. Chip dismiss counts sanitize malformed entries and stay bounded at 200 entries.
+    {
+        const { localStorageMod } = createHarness();
+        const localMap = new Map();
+        const fakeApp = {
+            loadLocalStorage: key => (localMap.has(key) ? JSON.parse(JSON.stringify(localMap.get(key))) : null),
+            saveLocalStorage: (key, val) => { localMap.set(key, JSON.parse(JSON.stringify(val))); }
+        };
+        const largeCounts = {};
+        for (let i = 0; i < 230; i++) {
+            largeCounts[`term_${i}`] = 1;
+        }
+        largeCounts['bad_zero'] = 0;
+        largeCounts['bad_float'] = 1.5;
+        localStorageMod.saveChipDismissCounts(fakeApp, largeCounts);
+        const loaded = localStorageMod.loadChipDismissCounts(fakeApp);
+        assert.equal(Object.keys(loaded).length, 200);
+        assert.equal(loaded['term_0'], undefined, 'oldest entries evicted beyond cap');
+        assert.equal(loaded['term_229'], 1, 'newest entries retained');
+        assert.equal(loaded['bad_zero'], undefined);
+        assert.equal(loaded['bad_float'], undefined);
     }
 
     console.log('local storage: device-local settings split, IndexedDB signatures, legacy migration, and foreign-device protection passed');

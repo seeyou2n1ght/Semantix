@@ -88,6 +88,7 @@ export interface RadarSearchRequest {
     exclude_paths?: string[];
     mmr_lambda?: number;
     custom_stopwords?: string[];
+    suppressed_display_terms?: string[];
 }
 
 export interface NoteScanRequest {
@@ -103,6 +104,7 @@ export interface NoteScanRequest {
     ranking_mode?: 'fast' | 'balanced' | 'high_quality';
     exclude_paths?: string[];
     custom_stopwords?: string[];
+    suppressed_display_terms?: string[];
     mmr_lambda?: number;
 }
 

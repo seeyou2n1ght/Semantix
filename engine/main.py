@@ -567,6 +567,7 @@ def radar_search(request: RadarSearchRequest):
             query_text=query_text,
             enable_adaptive_filtering=request.enable_adaptive_filtering,
             custom_stopwords=request.custom_stopwords,
+            suppressed_display_terms=request.suppressed_display_terms,
             current_path=ctx.path,
             title=ctx.title,
             heading=ctx.heading,
@@ -625,6 +626,7 @@ def note_scan_search(request: NoteScanRequest):
             ranking_mode=request.ranking_mode or "balanced",
             mmr_lambda=request.mmr_lambda if request.mmr_lambda is not None else 0.65,
             custom_stopwords=request.custom_stopwords,
+            suppressed_display_terms=request.suppressed_display_terms,
         )
     except Exception as e:
         logger.error("Note scan search failed: %s", e)

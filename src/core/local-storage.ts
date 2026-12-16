@@ -15,6 +15,8 @@ export interface SignatureStore {
 }
 
 export const LOCAL_SETTINGS_STORAGE_KEY = 'semantix-local-settings';
+export const CHIP_DISMISS_COUNTS_STORAGE_KEY = 'semantix-chip-dismiss-counts';
+const MAX_CHIP_DISMISS_TRACKED = 200;
 const SIGNATURE_DB_NAME = 'semantix-local-state';
 const SIGNATURE_DB_VERSION = 1;
 const SIGNATURE_STORE_NAME = 'index-signatures';
@@ -73,6 +75,55 @@ export function saveLocalDeviceSettings(app: App | undefined, settings: LocalSet
     }
     const payload = pickLocalSettings(settings);
     storageApp.saveLocalStorage(LOCAL_SETTINGS_STORAGE_KEY, payload);
+}
+
+export function loadChipDismissCounts(app: App | undefined): Record<string, number> {
+    const storageApp = app as LocalStorageApp | undefined;
+    if (!storageApp || typeof storageApp.loadLocalStorage !== 'function') {
+        return {};
+    }
+    try {
+        const raw = storageApp.loadLocalStorage(CHIP_DISMISS_COUNTS_STORAGE_KEY);
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            return {};
+        }
+        const cleaned: Record<string, number> = {};
+        const entries = Object.entries(raw as Record<string, unknown>).slice(-MAX_CHIP_DISMISS_TRACKED);
+        for (const [term, count] of entries) {
+            const key = term.trim().toLowerCase();
+            if (key && typeof count === 'number' && Number.isInteger(count) && count > 0) {
+                cleaned[key] = count;
+            }
+        }
+        return cleaned;
+    } catch (error) {
+        console.warn('Semantix: Could not read chip dismiss counts.', error);
+        return {};
+    }
+}
+
+export function saveChipDismissCounts(app: App | undefined, counts: Record<string, number>): void {
+    const storageApp = app as LocalStorageApp | undefined;
+    if (!storageApp || typeof storageApp.saveLocalStorage !== 'function') {
+        return;
+    }
+    const validEntries: [string, number][] = [];
+    for (const [term, count] of Object.entries(counts)) {
+        const key = term.trim().toLowerCase();
+        if (key && Number.isInteger(count) && count > 0) {
+            validEntries.push([key, count]);
+        }
+    }
+    const trimmed = validEntries.slice(-MAX_CHIP_DISMISS_TRACKED);
+    const payload: Record<string, number> = {};
+    for (const [key, count] of trimmed) {
+        payload[key] = count;
+    }
+    try {
+        storageApp.saveLocalStorage(CHIP_DISMISS_COUNTS_STORAGE_KEY, payload);
+    } catch (error) {
+        console.warn('Semantix: Could not persist chip dismiss counts.', error);
+    }
 }
 
 export function sanitizeSignatureSnapshots(

@@ -182,6 +182,7 @@ class RadarPipeline:
         mmr_lambda: float = 0.65,
         enable_adaptive_filtering: bool = True,
         custom_stopwords: Optional[List[str]] = None,
+        suppressed_display_terms: Optional[List[str]] = None,
         query_mode: str = "focus",
         precomputed_query_vector: Optional[List[float]] = None,
         vectors_out: Optional[Dict[str, List[float]]] = None,
@@ -221,6 +222,7 @@ class RadarPipeline:
             heading=None if normalized_mode == "search" else heading,
             meta_out=meta_out,
             query_mode=normalized_mode,
+            suppressed_display_terms=suppressed_display_terms,
         )
         recalled = time.perf_counter()
         display_query_terms = meta_out.get("query_terms", [])
@@ -354,6 +356,7 @@ class RadarPipeline:
         ranking_mode: str = "balanced",
         mmr_lambda: float = 0.65,
         custom_stopwords: Optional[List[str]] = None,
+        suppressed_display_terms: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         单次批量全篇扫描：
@@ -380,6 +383,7 @@ class RadarPipeline:
                 ranking_mode=ranking_mode,
                 mmr_lambda=mmr_lambda,
                 custom_stopwords=custom_stopwords,
+                suppressed_display_terms=suppressed_display_terms,
                 query_mode="focus",
             )
 
@@ -417,6 +421,7 @@ class RadarPipeline:
                 title=title,
                 heading=None,
                 meta_out=meta_out,
+                suppressed_display_terms=suppressed_display_terms,
             )
             for w in part_warnings:
                 if w not in all_warnings:

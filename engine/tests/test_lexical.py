@@ -272,3 +272,138 @@ def test_related_and_search_do_not_spam_island_wake_labels():
     cross_feat.discover_score = 0.6
     assert LabelResolver.resolve_related_labels(cross_feat) == []
     assert LabelResolver.resolve_discover_labels(cross_feat) == ["ISLAND_WAKE"]
+
+
+def test_golden_focus_chip_quality_pos_structural_and_suppression(tmp_path):
+    """Golden chip-quality regression across literary, tech, work, and structural-prior cases."""
+    # 1. Literary dialogue quote (The Little Prince): colloquial cues dropped, real entities kept
+    lit_idf = {
+        "狐狸": 2.8,
+        "小王子": 3.0,
+        "驯养": 3.2,
+        "联系": 1.6,
+        "叫做": 1.8,
+        "意思": 1.5,
+        "明白": 1.7,
+    }
+    _, lit_display = select_weighted_query_terms(
+        "狐狸说，什么叫做驯养？这是早已被人遗忘的事情，它的意思就是建立联系。小王子这才明白狐狸的话。",
+        vault_idf=lit_idf,
+        vault_structural_terms={"小王子", "狐狸", "驯养"},
+        query_mode="focus",
+    )
+    assert len(lit_display) <= 4
+    for noise in ("叫做", "这是", "意思", "明白", "什么", "早已"):
+        assert noise not in lit_display
+    assert "狐狸" in lit_display
+    assert "小王子" in lit_display
+    assert "驯养" in lit_display
+
+    # 2. Tech log: adverbs ("正常") and HMM OOV fragments ("升级成", "依旧会") filtered out
+    tech_idf = {"rpigpio": 2.9, "lgpiod": 3.1, "gpio": 2.6, "微雪": 2.8, "树莓派": 2.4}
+    _, tech_display = select_weighted_query_terms(
+        "树莓派从 rpigpio 升级成 lgpiod 后 gpio 和 微雪 电子纸驱动正常，但依旧会偶发超时",
+        vault_idf=tech_idf,
+        vault_structural_terms={"树莓派", "微雪"},
+        query_mode="focus",
+    )
+    assert len(tech_display) <= 4
+    for noise in ("升级成", "依旧会", "正常"):
+        assert noise not in tech_display
+    assert {"rpigpio", "lgpiod"}.issubset(set(tech_display))
+
+    # 3. Vault structural terms extracted by compute_vault_lexical_stats exclude boilerplate headings
+    storage = LanceDBStorage(str(tmp_path / "structural"))
+    embedding = MagicMock()
+    embedding.encode.side_effect = lambda chunks: [[0.1] * storage.dim for _ in chunks]
+    idx_svc = IndexService(storage, embedding)
+    docs = [
+        {
+            "vault_id": "v1",
+            "path": f"99_DailyNote/2025-11-0{i}.md",
+            "text": f"## Note\n记录 {i}\n\n## Event\n例会 {i}",
+            "tags": ["daily"],
+            "links": ["book_小王子.md"],
+        }
+        for i in range(1, 5)
+    ] + [
+        {
+            "vault_id": "v1",
+            "path": "30_Resource/book_小王子.md",
+            "text": "## 驯养与联系\n狐狸向小王子解释驯养的意义。",
+            "tags": ["阅读笔记", "电子纸"],
+            "links": ["狐狸寓言.md"],
+        }
+    ]
+    idx_svc.upsert_documents(docs)
+    idx_svc.compute_vault_lexical_stats("v1")
+    structural = storage.get_vault_structural_terms("v1")
+    assert "小王子" in structural
+    assert "驯养" in structural
+    assert "电子纸" in structural
+    assert "note" not in structural
+    assert "event" not in structural
+    storage.close()
+
+    # 4. Soft suppressed_display_terms: suppresses Focus chips, NEVER blocks explicit Active Search
+    work_idf = {"klwc": 3.2, "批次": 2.5, "延迟": 2.4, "汇报": 2.3, "login": 2.6}
+    _, focus_before = select_weighted_query_terms(
+        "KLWC 升级后批次报告延迟，需要检查 Login 参数并汇报",
+        vault_idf=work_idf,
+        query_mode="focus",
+    )
+    assert "汇报" in focus_before or "延迟" in focus_before
+
+    _, focus_suppressed = select_weighted_query_terms(
+        "KLWC 升级后批次报告延迟，需要检查 Login 参数并汇报",
+        vault_idf=work_idf,
+        suppressed_display_terms=["汇报", "延迟"],
+        query_mode="focus",
+    )
+    assert "汇报" not in focus_suppressed
+    assert "延迟" not in focus_suppressed
+    assert "klwc" in focus_suppressed
+
+    search_fts, search_display = select_weighted_query_terms(
+        "汇报 延迟",
+        vault_idf=work_idf,
+        suppressed_display_terms=["汇报", "延迟"],
+        query_mode="search",
+    )
+    assert "汇报" in search_fts
+    assert "汇报" in search_display
+    assert "延迟" in search_display
+
+
+def test_api_forwards_suppressed_display_terms_for_radar_and_note_scan(monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+
+    pipeline = MagicMock()
+    pipeline.execute.return_value = {
+        "related": [], "discover": [], "query_terms": ["klwc"], "query_mode": "focus", "warnings": []
+    }
+    pipeline.execute_note_scan.return_value = {
+        "related": [], "discover": [], "query_terms": ["klwc"], "query_mode": "focus", "warnings": []
+    }
+    monkeypatch.setattr(main, "radar_pipeline", pipeline)
+    client = TestClient(main.app)
+
+    r1 = client.post("/search/radar", json={
+        "vault_id": "v1",
+        "context_id": "ctx1",
+        "context": {"text": "KLWC 汇报"},
+        "query_mode": "focus",
+        "suppressed_display_terms": ["汇报"],
+    })
+    assert r1.status_code == 200
+    assert pipeline.execute.call_args.kwargs["suppressed_display_terms"] == ["汇报"]
+
+    r2 = client.post("/search/note-scan", json={
+        "vault_id": "v1",
+        "context_id": "note1",
+        "parts": ["KLWC 汇报", "第二段内容"],
+        "suppressed_display_terms": ["汇报"],
+    })
+    assert r2.status_code == 200
+    assert pipeline.execute_note_scan.call_args.kwargs["suppressed_display_terms"] == ["汇报"]

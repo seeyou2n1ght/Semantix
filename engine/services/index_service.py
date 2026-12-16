@@ -233,6 +233,29 @@ class IndexService:
                 continue
             target_set.add(tok)
 
+    _STRUCTURAL_SPLIT_RE = re.compile(r"[\s_\-/\\.,:;!?()\[\]{}<>|·•、，。：；（）【】《》\"'#@+]+")
+
+    @classmethod
+    def _extract_structural_tokens(cls, text: str, vault_vocab: Set[str]) -> Set[str]:
+        """Extract structural concept tokens without invoking jieba on the fts_tokens fast path."""
+        tokens: Set[str] = set()
+        if not text:
+            return tokens
+        for raw_piece in cls._STRUCTURAL_SPLIT_RE.split(text):
+            piece = raw_piece.strip().lower()
+            if len(piece) < 2 or piece.isdigit() or piece in BASE_STOPWORDS:
+                continue
+            if len(piece) <= 16:
+                tokens.add(piece)
+            if len(piece) > 2 and any("\u4e00" <= ch <= "\u9fff" for ch in piece):
+                max_span = min(8, len(piece))
+                for start in range(len(piece)):
+                    for end in range(start + 2, min(len(piece), start + max_span) + 1):
+                        sub = piece[start:end]
+                        if sub in vault_vocab and sub not in BASE_STOPWORDS:
+                            tokens.add(sub)
+        return tokens
+
     def compute_vault_lexical_stats(self, vault_id: str) -> Dict[str, Any]:
         """计算 Vault 级连续 IDF 权重表与 Obsidian 结构短语词典（标题、层级、双链）。"""
         if self.storage.table is None or self.storage.table.count_rows() == 0:
@@ -242,12 +265,18 @@ class IndexService:
             where_clause = f"vault_id = '{self.storage._escape_sql_string(vault_id)}'"
             schema = getattr(self.storage.table, "schema", None)
             has_fts_col = False
+            has_tags_col = False
             if schema is not None:
                 try:
-                    has_fts_col = any(getattr(f, "name", "") == "fts_tokens" for f in schema)
+                    field_names = {getattr(f, "name", "") for f in schema}
+                    has_fts_col = "fts_tokens" in field_names
+                    has_tags_col = "tags" in field_names
                 except TypeError:
                     has_fts_col = False
+                    has_tags_col = False
             select_cols = ["fts_tokens", "path", "full_path", "links"] if has_fts_col else ["text", "path", "full_path", "links"]
+            if has_tags_col:
+                select_cols.append("tags")
             rows = (
                 self.storage.table.search()
                 .where(where_clause)
@@ -260,6 +289,7 @@ class IndexService:
             doc_heading_segments: Dict[str, Set[str]] = {}
             fallback_doc_texts: Dict[str, List[str]] = {}
             domain_terms_set: Set[str] = set()
+            structural_raw_texts: List[str] = []
             for row in rows:
                 path = row.get("path")
                 if not path:
@@ -275,6 +305,8 @@ class IndexService:
                 base = os.path.splitext(os.path.basename(path))[0].strip()
                 if 2 <= len(base) <= 16:
                     domain_terms_set.add(base)
+                if base:
+                    structural_raw_texts.append(base)
                 full_path = row.get("full_path") or ""
                 dir_name = os.path.dirname(path).replace("\\", "/").strip("/")
                 heading_start = 2 if dir_name else 1
@@ -288,6 +320,12 @@ class IndexService:
                     link_base = os.path.splitext(os.path.basename(str(link)))[0].strip()
                     if 2 <= len(link_base) <= 16:
                         domain_terms_set.add(link_base)
+                    if link_base:
+                        structural_raw_texts.append(link_base)
+                for tag in row.get("tags") or []:
+                    tag_clean = str(tag).lstrip("#").strip()
+                    if tag_clean:
+                        structural_raw_texts.append(tag_clean.replace("/", " "))
 
             for path, chunks in fallback_doc_texts.items():
                 combined = " ".join(chunks)
@@ -298,9 +336,14 @@ class IndexService:
                 domain_terms = sorted(domain_terms_set)
                 register_domain_terms(domain_terms)
                 self.storage.set_vault_lexical_stats(
-                    vault_id, {}, domain_terms, 0, boilerplate_headings=[]
+                    vault_id, {}, domain_terms, 0, boilerplate_headings=[], structural_terms=[]
                 )
                 return {"total_docs": 0, "idf_terms": 0, "domain_terms": len(domain_terms)}
+
+            df_counter = Counter()
+            for words in doc_words.values():
+                df_counter.update(words)
+            vault_vocab = set(df_counter.keys())
 
             # 自动识别高频重复模板章节标题（如 DailyNote 的 Note / Event / Todo / 日志）
             heading_seg_df: Counter = Counter()
@@ -313,14 +356,21 @@ class IndexService:
                 if seg_df >= 4 and ((seg_df / total_docs) >= 0.12 or seg_df >= 8):
                     boilerplate_segments.add(seg_lower)
                     boilerplate_terms.add(seg_lower)
-                    boilerplate_terms.update(self._extract_tokens(seg_lower))
+                    boilerplate_terms.update(self._extract_structural_tokens(seg_lower, vault_vocab))
 
             domain_terms = sorted(t for t in domain_terms_set if t.lower() not in boilerplate_segments)
             register_domain_terms(domain_terms)
 
-            df_counter = Counter()
-            for words in doc_words.values():
-                df_counter.update(words)
+            # 提取 Vault 结构位概念词（非模板标题、文件名、双链、标签中的词）用于 Focus 概念先验加权
+            structural_terms_set: Set[str] = set()
+            for segs in doc_heading_segments.values():
+                for seg in segs:
+                    if seg.lower() not in boilerplate_segments:
+                        structural_raw_texts.append(seg)
+            for raw_struct in structural_raw_texts:
+                for tok in self._extract_structural_tokens(raw_struct, vault_vocab):
+                    if tok not in boilerplate_terms:
+                        structural_terms_set.add(tok)
 
             # 平滑连续 IDF：出现在大量笔记里的泛化词权重自然衰减，稀有专词权重高
             idf_map: Dict[str, float] = {}
@@ -333,18 +383,25 @@ class IndexService:
                 idf_map[term] = round(raw_idf, 4)
 
             boilerplate_list = sorted(boilerplate_terms)
+            structural_list = sorted(structural_terms_set)
             self.storage.set_vault_lexical_stats(
-                vault_id, idf_map, domain_terms, total_docs, boilerplate_headings=boilerplate_list
+                vault_id,
+                idf_map,
+                domain_terms,
+                total_docs,
+                boilerplate_headings=boilerplate_list,
+                structural_terms=structural_list,
             )
             logger.info(
-                "Computed lexical stats for vault %s (total_docs=%d, idf_terms=%d, domain_terms=%d, boilerplate_headings=%d)",
-                vault_id, total_docs, len(idf_map), len(domain_terms), len(boilerplate_list),
+                "Computed lexical stats for vault %s (total_docs=%d, idf_terms=%d, domain_terms=%d, boilerplate_headings=%d, structural_terms=%d)",
+                vault_id, total_docs, len(idf_map), len(domain_terms), len(boilerplate_list), len(structural_list),
             )
             return {
                 "total_docs": total_docs,
                 "idf_terms": len(idf_map),
                 "domain_terms": len(domain_terms),
                 "boilerplate_headings": len(boilerplate_list),
+                "structural_terms": len(structural_list),
             }
         except Exception as e:
             logger.error("Error computing vault lexical stats: %s", e)

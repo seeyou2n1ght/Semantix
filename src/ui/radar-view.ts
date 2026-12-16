@@ -248,7 +248,7 @@ export class RadarView extends ItemView implements HoverParent {
             });
             dismissBtn.addEventListener("click", (e: MouseEvent) => {
                 e.stopPropagation();
-                this.plugin.radar.excludeChipTerm(term);
+                this.plugin.radar.excludeChipTerm(term, e.shiftKey);
             });
         }
     }

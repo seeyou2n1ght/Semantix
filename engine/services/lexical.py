@@ -6,6 +6,7 @@ from functools import lru_cache
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import jieba
+import jieba.posseg as pseg
 
 from config import ranking_config
 
@@ -83,6 +84,11 @@ _CJK_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]+$")
 _CJK_LOW_VALUE_SUFFIXES = ("会", "了", "着", "过", "到", "成", "得", "的", "地", "吗", "呢", "吧", "呀")
 _CJK_LOW_VALUE_PREFIXES = ("依旧", "依然", "仍然", "可能", "应该", "不会", "不能", "没有", "有点", "有些", "一直", "总是")
 
+# POS tags representing grammatical function words / non-concept fillers in jieba.posseg.
+_POS_DROP_FLAGS = frozenset({"r", "d", "c", "p", "u", "y", "e", "o", "f", "m", "q"})
+_POS_CONTENT_FLAGS = frozenset({"n", "nr", "ns", "nt", "nz", "ng", "vn", "eng"})
+_POS_WEAK_FLAGS = frozenset({"v", "a", "ad", "an"})
+
 
 def _is_cjk_only(term: str) -> bool:
     return bool(_CJK_ONLY_RE.fullmatch(term))
@@ -93,23 +99,32 @@ def _is_low_signal_display_term(
     *,
     in_vault: bool,
     is_emphasized: bool,
+    is_structural: bool,
+    pos_flag: Optional[str],
     boilerplate: Set[str],
+    suppressed: Set[str],
 ) -> bool:
-    if term in boilerplate or term in LOW_SIGNAL_DISPLAY_TERMS:
+    if term in suppressed or term in boilerplate or term in LOW_SIGNAL_DISPLAY_TERMS:
         return True
-    if is_emphasized or term in _TOKEN_TO_DISPLAY:
+    if is_emphasized or is_structural or term in _TOKEN_TO_DISPLAY:
         return False
-    if _is_cjk_only(term) and len(term) <= 3:
-        if term.endswith(_CJK_LOW_VALUE_SUFFIXES) and not in_vault:
+    if _is_cjk_only(term):
+        if pos_flag in _POS_DROP_FLAGS:
             return True
-        if term.startswith(_CJK_LOW_VALUE_PREFIXES):
+        # HMM-glued unknown CJK fragments (e.g. 升级成 / 依旧会) often receive flag "l"
+        if pos_flag == "l" and not in_vault:
             return True
-        # Common verb-complement fragments like 降到 / 看到 / 升级成 even if seen in vault,
-        # without suppressing real nouns like 集成 / 生成 / 社会 / 发布会.
-        if term.endswith(("着", "了", "得", "到")) and len(term) >= 2:
-            return True
-        if len(term) == 3 and term.endswith("成"):
-            return True
+        if len(term) <= 3:
+            if term.endswith(_CJK_LOW_VALUE_SUFFIXES) and not in_vault:
+                return True
+            if term.startswith(_CJK_LOW_VALUE_PREFIXES):
+                return True
+            # Common verb-complement fragments like 降到 / 看到 / 升级成 even if seen in vault,
+            # without suppressing real nouns like 集成 / 生成 / 社会 / 发布会.
+            if term.endswith(("着", "了", "得", "到")) and len(term) >= 2:
+                return True
+            if len(term) == 3 and term.endswith("成"):
+                return True
     return False
 
 
@@ -211,25 +226,43 @@ def select_weighted_query_terms(
     boilerplate_headings: Optional[Iterable[str]] = None,
     query_mode: str = "focus",
     max_display_terms: int = 4,
+    vault_structural_terms: Optional[Iterable[str]] = None,
+    suppressed_display_terms: Optional[Iterable[str]] = None,
 ) -> Tuple[List[str], List[str]]:
     """
-    Select FTS query terms and top display terms using Markdown structure prior * Vault IDF.
+    Select FTS query terms and top display terms using Markdown structure prior * Vault IDF * POS prior.
 
     Returns:
         (fts_terms, top_display_terms)
     """
     stops = BASE_STOPWORDS | {word.strip().lower() for word in stopwords if word and word.strip()}
     protected = normalize_tech_symbols(text or "")
+    is_focus_mode = query_mode != "search"
     raw_tokens: List[str] = []
-    for part in jieba.cut(protected):
-        token = part.strip().lower()
-        if not token or token in stops:
-            continue
-        if not any(char.isalpha() for char in token):
-            continue
-        if not all(char.isalnum() or char == "_" for char in token):
-            continue
-        raw_tokens.append(token)
+    token_pos_flags: Dict[str, str] = {}
+
+    if is_focus_mode:
+        for pair in pseg.cut(protected):
+            token = pair.word.strip().lower()
+            if not token or token in stops:
+                continue
+            if not any(char.isalpha() for char in token):
+                continue
+            if not all(char.isalnum() or char == "_" for char in token):
+                continue
+            raw_tokens.append(token)
+            if token not in token_pos_flags:
+                token_pos_flags[token] = pair.flag
+    else:
+        for part in jieba.cut(protected):
+            token = part.strip().lower()
+            if not token or token in stops:
+                continue
+            if not any(char.isalpha() for char in token):
+                continue
+            if not all(char.isalnum() or char == "_" for char in token):
+                continue
+            raw_tokens.append(token)
 
     if not raw_tokens:
         return [], []
@@ -245,11 +278,18 @@ def select_weighted_query_terms(
         median_idf = 2.0
         max_idf = 2.0
 
-    is_focus_mode = query_mode != "search"
     boilerplate: Set[str] = set()
+    vault_struct: Set[str] = set()
+    suppressed: Set[str] = set()
     if is_focus_mode:
         boilerplate = set(TEMPLATE_HEADING_TERMS) | {
             str(h).strip().lower() for h in (boilerplate_headings or ()) if h and str(h).strip()
+        }
+        vault_struct = {
+            str(t).strip().lower() for t in (vault_structural_terms or ()) if t and str(t).strip()
+        }
+        suppressed = {
+            str(t).strip().lower() for t in (suppressed_display_terms or ()) if t and str(t).strip()
         }
 
     structural_boost, inline_emphasis = _extract_structural_boost_terms(
@@ -264,17 +304,45 @@ def select_weighted_query_terms(
         # while unseen conversational CJK fragments (e.g. 升级成, 依旧会) are conservatively damped.
         if term in _TOKEN_TO_DISPLAY or not _is_cjk_only(term):
             return min(max_idf, median_idf * 1.15)
-        if term in inline_emphasis:
+        if term in inline_emphasis or term in vault_struct:
             return median_idf
         return median_idf * 0.55
+
+    def _pos_weight_for(term: str) -> float:
+        if not is_focus_mode:
+            return 1.0
+        if term in _TOKEN_TO_DISPLAY or not _is_cjk_only(term):
+            return 1.15
+        flag = token_pos_flags.get(term)
+        if not flag:
+            return 1.0
+        if flag in _POS_CONTENT_FLAGS:
+            return 1.15
+        if flag in _POS_DROP_FLAGS:
+            return 0.45
+        if flag in _POS_WEAK_FLAGS and term not in vault_struct and term not in inline_emphasis:
+            return 0.85
+        return 1.0
 
     def term_weight(term: str) -> float:
         base_idf = _base_idf_for(term)
         struct_mult = 1.6 if term in structural_boost else 1.0
+        vault_struct_mult = 1.25 if term in vault_struct else 1.0
+        pos_mult = _pos_weight_for(term)
         boilerplate_mult = 0.45 if term in boilerplate else 1.0
+        suppressed_mult = 0.35 if term in suppressed else 1.0
         len_mult = 1.15 if len(display_token(term)) >= 2 else 0.7
         tf_mult = 1.0 + 0.25 * math.log1p(tf[term])
-        return base_idf * struct_mult * boilerplate_mult * len_mult * tf_mult
+        return (
+            base_idf
+            * struct_mult
+            * vault_struct_mult
+            * pos_mult
+            * boilerplate_mult
+            * suppressed_mult
+            * len_mult
+            * tf_mult
+        )
 
     term_pos = {t: i for i, t in enumerate(unique_terms)}
     scored = sorted(unique_terms, key=lambda t: (-term_weight(t), term_pos[t]))
@@ -289,16 +357,19 @@ def select_weighted_query_terms(
                 t,
                 in_vault=(t in idf_map),
                 is_emphasized=(t in inline_emphasis),
+                is_structural=(t in vault_struct),
+                pos_flag=token_pos_flags.get(t),
                 boilerplate=boilerplate,
+                suppressed=suppressed,
             )
         )
     ]
     # In focus mode when vault stats exist, prefer terms that actually exist in the vault or are
-    # high-signal technical/emphasized identifiers so clicking a chip yields real matches.
-    if is_focus_mode and idf_map:
+    # high-signal structural/technical/emphasized identifiers so clicking a chip yields real matches.
+    if is_focus_mode and (idf_map or vault_struct):
         display_candidates.sort(
             key=lambda t: (
-                0 if (t in idf_map or t in inline_emphasis or not _is_cjk_only(t)) else 1,
+                0 if (t in idf_map or t in vault_struct or t in inline_emphasis or not _is_cjk_only(t)) else 1,
                 -term_weight(t),
                 term_pos[t],
             )

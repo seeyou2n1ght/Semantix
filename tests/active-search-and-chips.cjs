@@ -32,14 +32,21 @@ class RadarView {
     }
     showScanCancelled() {}
 }
+const notices = [];
+class Notice { constructor(message) { notices.push(message); } }
 class MarkdownView {}
 class TFile {}
 
 const noteScan = require('./note-scan.cjs');
+const localStorageMod = loadTs('src/core/local-storage.ts', {
+    '../settings': { LOCAL_SETTING_KEYS: [], SYNCED_SETTING_KEYS: [] }
+});
 const radarExports = loadTs('src/core/radar.ts', {
-    obsidian: { MarkdownView, TFile, debounce: fn => Object.assign(fn, { cancel() {} }) },
+    obsidian: { MarkdownView, Notice, TFile, debounce: fn => Object.assign(fn, { cancel() {} }) },
     '@codemirror/view': {},
+    '../i18n/helpers': { t: (key, vars) => vars?.term ? `${key}:${vars.term}` : key },
     '../ui/radar-view': { RADAR_VIEW_TYPE: 'radar', RadarView },
+    './local-storage': localStorageMod,
     './context': {
         ContextEngine: class {
             reset() {}
@@ -87,13 +94,25 @@ const radarExports = loadTs('src/core/radar.ts', {
     const markdownView = Object.assign(new MarkdownView(), { file: { path: 'current.md', basename: 'current', extension: 'md' } });
     const searchRequests = [];
     const noteScanRequests = [];
+    const localMap = new Map();
+    const savedScopes = [];
     const plugin = {
-        settings: { debounceDelay: 400, topNResults: 4, rankingMode: 'balanced', customStopwords: '', autoTrigger: true },
+        settings: {
+            debounceDelay: 400,
+            topNResults: 4,
+            rankingMode: 'balanced',
+            customStopwords: '',
+            suppressedChipTerms: '',
+            autoTrigger: true
+        },
+        saveSettings: async scope => { savedScopes.push(scope); },
         getExcludedPathsForQuery: () => [],
         getExclusionMatcher: () => ({ isExcluded: () => false }),
         vaultId: 'v',
         getConnectionStatus: () => 'connected',
         app: {
+            loadLocalStorage: key => (localMap.has(key) ? JSON.parse(JSON.stringify(localMap.get(key))) : null),
+            saveLocalStorage: (key, val) => { localMap.set(key, JSON.parse(JSON.stringify(val))); },
             vault: { getAbstractFileByPath: () => new TFile() },
             workspace: {
                 getActiveViewOfType: () => markdownView,
@@ -165,7 +184,48 @@ const radarExports = loadTs('src/core/radar.ts', {
     assert.ok(noteScanRequests[0].parts.length > 1);
     assert.equal(view.lastRender.related[0].path, 'b.md');
 
-    // 7. When engine is disconnected, active search does NOT stack a redundant Search Failed box
+    // 7. Focus chip dismissal feedback loop:
+    //    1st click = session-only suppression + count=1 (no synced settings write);
+    //    2nd click across notes = auto-promotes to synced suppressedChipTerms + clears count + shows notice;
+    //    Shift+Click = immediate permanent promotion;
+    //    Active search is never blocked by suppressedChipTerms.
+    radar.excludeChipTerm('叫做');
+    await new Promise(r => setTimeout(r, 10));
+    assert.ok(searchRequests.at(-1).suppressed_display_terms.includes('叫做'));
+    assert.equal(searchRequests.at(-1).custom_stopwords.includes('叫做'), false);
+    assert.equal(plugin.settings.suppressedChipTerms, '');
+    assert.equal(savedScopes.length, 0);
+    assert.equal(localMap.get(localStorageMod.CHIP_DISMISS_COUNTS_STORAGE_KEY)['叫做'], 1);
+
+    // Simulate file switch clearing sessionExcludedTerms, then dismiss '叫做' a 2nd time
+    radar.onFileOpen({ path: 'other.md', extension: 'md' });
+    radar.excludeChipTerm('叫做');
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(plugin.settings.suppressedChipTerms, '叫做');
+    assert.deepEqual(savedScopes, ['synced']);
+    assert.equal(localMap.get(localStorageMod.CHIP_DISMISS_COUNTS_STORAGE_KEY)['叫做'], undefined);
+    assert.ok(notices.includes('CHIP_SUPPRESSED_PERMANENT_NOTICE:叫做'));
+    assert.ok(searchRequests.at(-1).suppressed_display_terms.includes('叫做'));
+
+    // Shift+Click promotes immediately on 1st dismissal
+    radar.excludeChipTerm('意思', true);
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(plugin.settings.suppressedChipTerms, '叫做, 意思');
+    assert.deepEqual(savedScopes, ['synced', 'synced']);
+    assert.ok(notices.includes('CHIP_SUPPRESSED_PERMANENT_NOTICE:意思'));
+
+    // Note-scan also forwards persisted suppressed_display_terms
+    await radar.triggerNoteScan();
+    assert.deepEqual(Array.from(noteScanRequests.at(-1).suppressed_display_terms), ['叫做', '意思']);
+
+    // Active search is NOT blocked by Focus suppressedChipTerms
+    radar.clearActiveSearch();
+    await radar.triggerActiveSearch('叫做');
+    assert.equal(searchRequests.at(-1).query_mode, 'search');
+    assert.equal(searchRequests.at(-1).suppressed_display_terms, undefined);
+    assert.equal(searchRequests.at(-1).custom_stopwords.includes('叫做'), false);
+
+    // 8. When engine is disconnected, active search does NOT stack a redundant Search Failed box
     plugin.getConnectionStatus = () => 'disconnected';
     const errorsBefore = view.searchErrors;
     const bannersBefore = view.bannerRefreshes;

@@ -182,6 +182,12 @@ class LanceDBStorage:
             raw = entry.get("boilerplate_headings", [])
             return {str(t).strip().lower() for t in raw if t} if isinstance(raw, list) else set()
 
+    def get_vault_structural_terms(self, vault_id: str) -> Set[str]:
+        with self._stopword_lock:
+            entry = self.vault_lexical_stats.get(vault_id, {})
+            raw = entry.get("structural_terms", [])
+            return {str(t).strip().lower() for t in raw if t} if isinstance(raw, list) else set()
+
     def set_vault_lexical_stats(
         self,
         vault_id: str,
@@ -189,6 +195,7 @@ class LanceDBStorage:
         domain_terms: List[str],
         total_docs: int,
         boilerplate_headings: Optional[List[str]] = None,
+        structural_terms: Optional[List[str]] = None,
     ):
         with self._stopword_lock:
             updated = {
@@ -198,6 +205,7 @@ class LanceDBStorage:
                     "idf": idf,
                     "domain_terms": domain_terms,
                     "boilerplate_headings": list(boilerplate_headings or []),
+                    "structural_terms": list(structural_terms or []),
                 },
             }
             self._save_lexical_stats(updated)
