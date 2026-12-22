@@ -363,3 +363,24 @@ Choose option 4:
 - **Index/display granularity decoupling**:
   - Keep `chunker.py` merging intact. Add `<1ms` zero-model `snippet_focus.py` to select the most relevant sub-paragraph as additive `focus_text` + focused `snippet`, while preserving full `source_text` as the unique anchor.
   - Upgrade `PopoverPreview` and jump-to-note to two-stage locating (`source_text` chunk anchor -> `focus_text` sub-paragraph), bounded expansion (stopping at headings, list boundaries, or 3 lines/side), keyword highlighting, and an on-demand "Show surrounding context" toggle.
+
+## ADR-0018: Search/Focus gate separation, reranked-only cross-lingual calibration, and single-recall streaming
+
+**Status:** Accepted (`v0.17.1`)  
+**Date:** 2026-12-23  
+**Nature:** Lexical chip filtering, retrieval/ranking calibration, and streaming/note-scan pipeline consistency; keeping `API_VERSION="1"`, `INDEX_VERSION="1"`.
+
+### Context
+
+Live-vault testing on a 697-note bilingual Obsidian vault (`gpu_m3`) and a subsequent end-to-end pipeline audit exposed four classes of defects:
+1. **Focus Context Chips**: Gating `l` POS and colloquial suffix filters on `not in_vault` let colloquial fragments pass once indexed, while raw Vault-IDF sorted `df == 1` singletons (27.5% of chip slots) ahead of `df >= 2` cross-note terms.
+2. **Active Search vs. Focus gates & cross-lingual recall**: Sharing Focus's high `RELATED_MIN_RELEVANCE=0.35` starved active search queries, while single-term low-coverage BM25 overlaps inflated negative FPR (30%) and pure-ASCII queries matching CJK notes lost 15% score ceiling (`lexical_norm=0`). However, applying cross-lingual renormalization in `fast` mode (`rr_norm == sem_norm`) inflated `0.85*sem` to `1.0*sem` and raised English negative FPR to 80%.
+3. **Pipeline inconsistencies**: `select_by_mmr` returned `len <= top_k` pools unsorted; `execute_note_scan` defeated near-duplicate deferral (`top_k=len(features)`), omitted 3rd-channel graph bridge recall, and skipped dual-passage reranking; `_select_rerank_shortlist` filtered out `< 0.35` cosine 2-hop bridges that `DiscoverRanker` explicitly exempted; `execute_stream` executed Vector/FTS/Graph recall twice.
+4. **Markdown sanitization**: `/<[^>]*>?/gm` in `src/utils/markdown.ts` truncated note bodies after unclosed `<` characters.
+
+### Decision and consequences
+
+- **Focus chips**: Apply `l`/`t`/`b` POS and colloquial/generic-ASCII display filters unconditionally in Focus (leaving FTS/Search untouched) and tier `df >= 2` / structural / emphasized terms above `df == 1` singletons when Vault IDF stats are mature (`len(idf_map) >= 50`, `max_idf >= 4.0`).
+- **Search & cross-lingual calibration**: Use dedicated `SEARCH_*` gates (`SEARCH_MIN_RELEVANCE=0.22`, `SEARCH_MIN_RERANK_NORM=0.06`, `SEARCH_FAST_MIN_RELEVANCE=0.42`, `SEARCH_RERANK_LIMIT_BALANCED=24`, `SEARCH_RERANK_LIMIT_HIGH_QUALITY=28`), apply `cov / 0.30` damping below `cov=0.30` with `LEXICAL_BM25_NORM_FLOOR=3.0`, and restrict cross-lingual ASCII→CJK weight renormalization to `is_reranked=True` only (avoiding `fast`-mode negative inflation). Add `RELATED_MIN_RERANK_NORM=0.015` (direct-link exempt) for Focus Related.
+- **Single-recall streaming & note-scan parity**: Share one `_recall_candidates_stage` across Stage 1 and Stage 2 of `execute_stream` (`-31.2%` total latency); pass note-scan consensus bonuses into `RelatedRanker.rank(..., top_k=top_k_related, extra_bonus_by_path=...)` so near-duplicate deferral remains active, attach single-pass graph bridge recall on part 0, and preserve `max(alt.semantic_score, main.semantic_score)` on dual-passage wins.
+- **Trade-offs**: Fixing Markdown `<` truncation benefits notes containing unclosed `<` only after those notes are re-indexed; all Python ranking/lexical improvements take effect immediately on engine restart without rebuilding the index.

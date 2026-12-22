@@ -118,5 +118,24 @@ class StorageEngine:
     assert avg_ms < 5.0
 
 
+def test_chunker_sliding_window_snaps_to_line_or_sentence_boundary():
+    items = [
+        "- 指标定义一：分析主干路径和高频异常分支的执行耗时。",
+        "- 指标定义二：统计等待队列时长以及跨部门审批节点的平均滞留时间。",
+        "- 指标定义三：返工率是指发生同一活动重复执行（自循环）或退回前序节点（回路）的案例占比。",
+        "- 指标定义四：合规与一致性衡量实际业务流转与标准业务模型的偏离程度与风险类型。",
+    ]
+    text = "# 流程挖掘\n" + "\n".join(items)
+    chunks = split_into_chunks(text, max_child_length=95, overlap=25)
+    assert len(chunks) >= 2
+    # Subsequent chunks should start at a clean line/sentence boundary, never mid-word
+    for _, c_text, _, _ in chunks[1:]:
+        assert c_text.startswith("- ") or c_text.startswith("指标"), f"Chunk started mid-word: {c_text!r}"
+    joined = "\n".join(c for _, c, _, _ in chunks)
+    assert "返工率" in joined
+    assert "合规与一致性" in joined
+
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-s"])

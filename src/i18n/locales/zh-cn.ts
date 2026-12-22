@@ -235,7 +235,6 @@ export default {
     CHIP_FOCUS_TOOLTIP: "聚焦搜索“{{term}}”",
     CHIP_EXCLUDE_TOOLTIP: "本次隐藏“{{term}}”（Shift+点击在写作跟随中永久隐藏）",
     CHIP_SUPPRESSED_PERMANENT_NOTICE: "已在写作跟随中永久隐藏“{{term}}”（可在设置中恢复）",
-    CARD_IGNORED_NOTICE: "已加入排除规则：{{path}}",
     SERVICE_HEALING_SUSPENDED: "Semantix: 引擎连续多次异常退出，已暂停自动拉起。请检查环境或手动启动。",
     SERVICE_MISSING_BACKEND_PATH: "Semantix: 请先在设置中配置后端项目路径。",
 };

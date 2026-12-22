@@ -235,7 +235,6 @@ export default {
     CHIP_FOCUS_TOOLTIP: "Search for \"{{term}}\"",
     CHIP_EXCLUDE_TOOLTIP: "Hide \"{{term}}\" for now (Shift+Click to hide permanently in Focus)",
     CHIP_SUPPRESSED_PERMANENT_NOTICE: "Hidden \"{{term}}\" in Focus suggestions (editable in Settings)",
-    CARD_IGNORED_NOTICE: "Added to exclusion rules: {{path}}",
     SERVICE_HEALING_SUSPENDED: "Semantix: Engine crashed repeatedly; auto-restart paused. Check environment or start manually.",
     SERVICE_MISSING_BACKEND_PATH: "Semantix: Configure the backend project path in Settings first.",
 };

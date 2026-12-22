@@ -123,8 +123,8 @@ def test_unscored_candidates_cannot_bypass_reranker(monkeypatch):
     predict.assert_called_once()
     predict.reset_mock()
 
-    # Search mode uses exact balanced budget without Discover overflow
-    predict.return_value = [-10.] * ranking_config.RERANK_LIMIT_BALANCED
+    # Search mode uses its dedicated balanced budget without Discover overflow
+    predict.return_value = [-10.] * ranking_config.SEARCH_RERANK_LIMIT_BALANCED
     res_search = pipeline.execute('a', 'query', query_mode='search')
     assert res_search['related'] == [] and res_search['discover'] == [] and res_search['warnings'] == []
     predict.assert_called_once()

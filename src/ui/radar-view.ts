@@ -333,6 +333,8 @@ export class RadarView extends ItemView implements HoverParent {
     ) {
         this.clearLoading();
         this.searchErrorEl?.addClass('is-hidden');
+        this.renderQueryChips([]);
+        this.contentAreaEl?.addClass('is-hidden');
         this.relatedContainerEl?.addClass('is-stale');
         this.discoverContainerEl?.addClass('is-stale');
         this.updateContextBreadcrumb(contextPath, contextHeading, sourceKind, excerpt);

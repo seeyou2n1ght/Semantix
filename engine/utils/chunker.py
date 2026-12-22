@@ -154,9 +154,35 @@ def _sliding_window_split(text: str, max_len: int, overlap: int) -> List[str]:
         chunks.append(chunk.strip())
         if end >= text_len:
             break
-        start = end - overlap
 
         if overlap >= max_len:
             start = end
+            continue
+
+        prev_start = start
+        raw_start = max(prev_start + 1, end - overlap)
+        # Snap overlap start to a line or sentence boundary to avoid mid-word snippet heads
+        snapped = raw_start
+        back_floor = max(prev_start + 1, raw_start - 40)
+        best_back = -1
+        for sep in ("\n", "。", "！", "？", ".", "!", "?"):
+            pos = text.rfind(sep, back_floor, raw_start)
+            if pos > best_back:
+                best_back = pos
+        if best_back >= back_floor:
+            snapped = best_back + 1
+        else:
+            fwd_ceil = min(end - 1, raw_start + max(16, overlap // 2))
+            best_fwd = -1
+            for sep in ("\n", "。", "！", "？", ".", "!", "?", " "):
+                pos = text.find(sep, raw_start, fwd_ceil)
+                if pos != -1 and (best_fwd == -1 or pos < best_fwd):
+                    best_fwd = pos
+            if best_fwd != -1 and best_fwd + 1 < end:
+                snapped = best_fwd + 1
+
+        while snapped < end and text[snapped] in " \t\r\n":
+            snapped += 1
+        start = snapped if prev_start < snapped < end else raw_start
 
     return chunks

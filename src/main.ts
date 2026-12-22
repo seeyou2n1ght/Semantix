@@ -888,22 +888,6 @@ export default class SemantixPlugin extends Plugin {
         if (this.radar) void this.radar.refreshCurrentScope();
     }
 
-    public async addExclusionRule(path: string): Promise<void> {
-        const trimmed = path.trim();
-        if (!trimmed) return;
-        const lines = (this.settings.exclusionRules || '')
-            .split('\n')
-            .map(s => s.trim())
-            .filter(Boolean);
-        if (!lines.includes(trimmed)) {
-            lines.push(trimmed);
-            this.settings.exclusionRules = lines.join('\n');
-        }
-        new Notice(t('CARD_IGNORED_NOTICE', { path: trimmed }));
-        await this.onSearchSettingChanged('exclusionRules');
-    }
-
-
     public invalidateExcludedPathsCache(): void {
         this.cachedExcludedPaths = null;
     }

@@ -14,9 +14,13 @@ class RankingConfig:
     MAX_CHUNKS_PER_DOC_RECALL: int = 2
     RERANK_LIMIT_BALANCED: int = 16
     RERANK_LIMIT_HIGH_QUALITY: int = 20
+    SEARCH_RERANK_LIMIT_BALANCED: int = 24
+    SEARCH_RERANK_LIMIT_HIGH_QUALITY: int = 28
     RERANK_DUAL_PASSAGE_LIMIT_BALANCED: int = 6
     RERANK_DUAL_PASSAGE_LIMIT_HIGH_QUALITY: int = 12
     NOTE_SCAN_PART_RECALL_LIMIT: int = 20
+    NOTE_SCAN_CONSENSUS_STEP: float = 0.03
+    NOTE_SCAN_CONSENSUS_MAX: float = 0.10
     RERANK_QUERY_MAX_CHARS: int = 480
     RERANK_PASSAGE_MAX_CHARS: int = 480
 
@@ -25,11 +29,17 @@ class RankingConfig:
     QUERY_REDUCTION_MAX_TERMS: int = 10
     SHORTLIST_SEMANTIC_GUARD_TOP_K: int = 3
     SHORTLIST_SEMANTIC_GUARD_MIN_COSINE: float = 0.65
+    SHORTLIST_SEMANTIC_GUARD_MARGIN: float = 0.05
+    SEARCH_ASCII_SEMANTIC_GUARD_TOP_K: int = 6
+    SEARCH_ASCII_SEMANTIC_GUARD_MIN_COSINE: float = 0.48
 
-    # RRF 倒数排名融合常数
+    # RRF 倒数排名融合常数与归一化锚点
     RRF_K: float = 60.0
     HIT_BONUS_STEP: float = 0.05
     HIT_BONUS_MAX: float = 0.15
+    RERANK_LOGIT_EXPONENT: float = 0.7
+    LEXICAL_LOW_COVERAGE_THRESHOLD: float = 0.30
+    LEXICAL_BM25_NORM_FLOOR: float = 3.0
 
     # Related 流权重、微调加成与拒答门控
     RELATED_RERANK_WEIGHT: float = 0.50
@@ -38,11 +48,21 @@ class RankingConfig:
     RELATED_TAG_OVERLAP_BOOST: float = 0.01
     RELATED_MAX_TAG_BOOST: float = 0.03
     RELATED_MIN_RELEVANCE: float = 0.35
+    RELATED_MIN_RERANK_NORM: float = 0.015
     RELATED_DIRECT_LINK_THRESHOLD: float = 0.25
     RELATED_NEAR_DUPLICATE_THRESHOLD: float = 0.90
     # fast / 降级无精排模式独立余弦门控（抑制 Bi-Encoder 余弦底噪误召回）
     RELATED_FAST_MIN_RELEVANCE: float = 0.56
     RELATED_FAST_DIRECT_LINK_THRESHOLD: float = 0.45
+
+    # Active Search (query_mode="search") 独立门控（主动搜索容忍度高于 Focus 后台防打扰）
+    SEARCH_MIN_RELEVANCE: float = 0.22
+    SEARCH_MIN_RERANK_NORM: float = 0.06
+    SEARCH_FAST_MIN_RELEVANCE: float = 0.42
+    SEARCH_FAST_LEXICAL_FLOOR: float = 0.80
+    SEARCH_FAST_LEXICAL_MIN_RELEVANCE: float = 0.34
+    SEARCH_CROSS_LINGUAL_MIN_SEMANTIC: float = 0.54
+    SEARCH_CROSS_LINGUAL_MIN_RERANK_NORM: float = 0.015
 
     # Discover 流门控、独立补录与惩罚/奖励参数
     DISCOVER_MIN_RELEVANCE: float = 0.26
@@ -50,6 +70,7 @@ class RankingConfig:
     DISCOVER_MIN_RERANK_NORM: float = 0.05
     DISCOVER_FAST_MIN_RELEVANCE: float = 0.52
     DISCOVER_EXTRA_RERANK_BUDGET: int = 6
+    DISCOVER_EXTRA_MIN_SEMANTIC: float = 0.35
     DISCOVER_HARD_DUPLICATE_THRESHOLD: float = 0.88
     DISCOVER_ALPHA_RELATED_PENALTY: float = 0.20
     DISCOVER_BRIDGE_SHARED_LINKS_UNIT: float = 0.04
@@ -61,6 +82,7 @@ class RankingConfig:
 
     # 特征标签仲裁阈值
     LABEL_MISSING_LINK_MIN_REL: float = 0.70
+    LABEL_ISLAND_WAKE_MIN_DISCOVER: float = 0.45
 
 
 # Shared ranking configuration

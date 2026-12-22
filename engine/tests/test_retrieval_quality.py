@@ -92,7 +92,7 @@ def test_note_scan_aggregates_consensus_and_runs_global_mmr(monkeypatch):
         semantic_score=0.75,
         lexical_score=0.4,
         rrf_score=0.033,
-        vector=[0.9, 0.435],
+        vector=[0.85, 0.527],
     )
     d2 = RetrievalCandidate(
         path="d2.md",

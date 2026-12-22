@@ -1,6 +1,6 @@
 {
 	"name": "semantix",
-	"version": "0.17.0",
+	"version": "0.17.1",
 	"description": "Surface related notes and unexpected semantic connections as you write.",
 	"main": "main.js",
 	"type": "module",

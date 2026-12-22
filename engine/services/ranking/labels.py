@@ -30,7 +30,7 @@ class LabelResolver:
         if (
             feat.is_island
             and feat.max_sim_to_related < ranking_config.DISCOVER_ISLAND_MAX_SIM_TO_RELATED
-            and feat.discover_score >= 0.45
+            and feat.discover_score >= ranking_config.LABEL_ISLAND_WAKE_MIN_DISCOVER
         ):
             return ["ISLAND_WAKE"]
         return []

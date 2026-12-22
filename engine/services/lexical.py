@@ -75,17 +75,39 @@ LOW_SIGNAL_DISPLAY_TERMS = frozenset({
     "不是", "不会", "不能", "不要", "一定", "必须", "当然", "确实", "本来",
     "原本", "一直", "其实", "就是", "还是", "或者", "因为", "所以", "但是",
     "叫做", "这是", "那是", "意思", "明白", "谢谢", "什么", "怎么", "为什么", "这样", "那样",
+    "高度", "程度", "概念", "人士", "部分", "主要", "相关", "一般", "通常", "比较", "非常", "具体", "方式", "过程",
     "people", "everyone", "someone", "anyone", "something", "anything", "nothing",
     "today", "yesterday", "tomorrow", "still", "just", "really", "actually",
     "maybe", "probably", "always", "never", "often", "sometimes", "thing", "things",
+    "all", "any", "each", "more", "most", "other", "some", "such", "than", "too",
+    "only", "same", "own", "new", "old", "good", "bad", "big", "small", "high", "low",
+    "long", "short", "first", "last", "next", "back", "well", "way", "use", "used", "using",
+    "make", "made", "get", "got", "set", "see", "need", "want", "like", "know", "think",
+    "look", "come", "take", "give", "find", "work", "time", "year", "day", "part", "case",
+    "point", "fact", "hand", "place", "larger", "smaller", "better", "worse", "different",
+    "important", "possible", "available", "common", "simple", "basic", "general", "specific",
+    "certain", "various", "class", "header", "footer", "value", "type", "name", "item",
+    "data", "list", "info", "test", "file", "line", "code", "text", "null", "true", "false",
+    "return", "import", "const", "function", "var", "let", "reference", "example", "default",
+    "option", "result", "error", "status", "check", "update", "create", "delete", "read",
+    "write", "start", "stop", "open", "close",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+    "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
+})
+
+_TECH_SHORT_ASCII_ALLOWLIST = frozenset({
+    "ai", "ml", "dl", "cv", "rl", "ui", "ux", "db", "os", "io", "ip", "js", "ts", "go",
+    "ci", "cd", "qa", "vr", "ar", "xr", "3d", "2d", "5g", "4k", "8k", "pr", "mr", "bi",
+    "hr", "pm", "op", "ec", "pc", "tv", "bt", "rf", "ir", "ac", "dc",
 })
 
 _CJK_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]+$")
 _CJK_LOW_VALUE_SUFFIXES = ("会", "了", "着", "过", "到", "成", "得", "的", "地", "吗", "呢", "吧", "呀")
+_CJK_LOW_VALUE_LONG_SUFFIXES = ("出来", "回来", "下去", "起来", "进去", "过去", "不到", "不了")
 _CJK_LOW_VALUE_PREFIXES = ("依旧", "依然", "仍然", "可能", "应该", "不会", "不能", "没有", "有点", "有些", "一直", "总是")
 
 # POS tags representing grammatical function words / non-concept fillers in jieba.posseg.
-_POS_DROP_FLAGS = frozenset({"r", "d", "c", "p", "u", "y", "e", "o", "f", "m", "q"})
+_POS_DROP_FLAGS = frozenset({"r", "d", "c", "p", "u", "y", "e", "o", "f", "m", "q", "t", "b"})
 _POS_CONTENT_FLAGS = frozenset({"n", "nr", "ns", "nt", "nz", "ng", "vn", "eng"})
 _POS_WEAK_FLAGS = frozenset({"v", "a", "ad", "an"})
 
@@ -111,8 +133,12 @@ def _is_low_signal_display_term(
     if _is_cjk_only(term):
         if pos_flag in _POS_DROP_FLAGS:
             return True
-        # HMM-glued unknown CJK fragments (e.g. 升级成 / 依旧会) often receive flag "l"
-        if pos_flag == "l" and not in_vault:
+        # HMM-glued unknown/colloquial CJK fragments (e.g. 升级成 / 依旧会 / 很久没 / 无所谓) receive flag "l"
+        if pos_flag == "l":
+            return True
+        if term.endswith(_CJK_LOW_VALUE_LONG_SUFFIXES):
+            return True
+        if len(term) >= 2 and term.endswith("们"):
             return True
         if len(term) <= 3:
             if term.endswith(_CJK_LOW_VALUE_SUFFIXES) and not in_vault:
@@ -125,6 +151,8 @@ def _is_low_signal_display_term(
                 return True
             if len(term) == 3 and term.endswith("成"):
                 return True
+    elif term.isascii() and len(term) == 2 and term not in _TECH_SHORT_ASCII_ALLOWLIST:
+        return True
     return False
 
 
@@ -376,12 +404,25 @@ def select_weighted_query_terms(
             )
         )
     ]
-    # In focus mode when vault stats exist, prefer terms that actually exist in the vault or are
-    # high-signal structural/technical/emphasized identifiers so clicking a chip yields real matches.
+    # In focus mode when vault stats exist, prefer cross-note linkable terms (df >= 2) or
+    # explicit structural/emphasized concepts over df == 1 singletons that only exist in the current note.
     if is_focus_mode and (idf_map or vault_struct):
+        has_large_vault_idf = len(idf_map) >= 50 and max_idf >= 4.0
+
+        def _display_tier(t: str) -> int:
+            if t in vault_struct or t in inline_emphasis:
+                return 0
+            if t in idf_map:
+                if has_large_vault_idf and float(idf_map[t]) >= max_idf - 1e-4:
+                    return 1
+                return 0
+            if not _is_cjk_only(t):
+                return 1
+            return 2
+
         display_candidates.sort(
             key=lambda t: (
-                0 if (t in idf_map or t in vault_struct or t in inline_emphasis or not _is_cjk_only(t)) else 1,
+                _display_tier(t),
                 -term_weight(t),
                 term_pos[t],
             )

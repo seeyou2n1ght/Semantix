@@ -409,3 +409,48 @@ def test_api_forwards_suppressed_display_terms_for_radar_and_note_scan(monkeypat
     })
     assert r2.status_code == 200
     assert pipeline.execute_note_scan.call_args.kwargs["suppressed_display_terms"] == ["汇报"]
+
+
+def test_focus_chips_filter_in_vault_colloquial_noise_and_deprioritize_singletons():
+    # Build a realistic >50-term vault IDF map where max_idf=6.85 represents df==1 singletons
+    idf_map = {f"filler{i}": 4.5 for i in range(60)}
+    idf_map.update({
+        "很久没": 6.85,
+        "无所谓": 6.85,
+        "很难说": 6.85,
+        "骑回来": 6.85,
+        "读出来": 6.85,
+        "党们": 6.85,
+        "早期": 5.0,
+        "大型": 5.0,
+        "all": 5.0,
+        "class": 5.5,
+        "header": 5.5,
+        "es": 6.85,
+        "ai": 4.2,
+        "db": 4.8,
+        "孤立词": 6.85,
+        "流程": 4.6,
+        "指标": 4.1,
+        "图谱": 5.1,
+    })
+
+    # 1. Colloquial 'l', directional complements, '们' suffixes, 't'/'b' POS, and generic ASCII/2-char noise are dropped
+    _, chips1 = select_weighted_query_terms(
+        "很久没看书了，无所谓也很难说，骑回来读出来给党们看，早期的大型 class header all es 影响了流程与指标以及 AI 和 DB。",
+        vault_idf=idf_map,
+        query_mode="focus",
+    )
+    for banned in ("很久没", "无所谓", "很难说", "骑回来", "读出来", "党们", "早期", "大型", "all", "class", "header", "es"):
+        assert banned not in chips1, f"Low-signal term leaked into focus chips: {banned}"
+    assert any(t in chips1 for t in ("流程", "指标", "ai", "db"))
+
+    # 2. Cross-note linkable terms (df>=2) outrank unemphasized df==1 singletons even when singleton has max_idf
+    _, chips2 = select_weighted_query_terms(
+        "本文结合知识图谱、流程设计、指标体系与 AI 应用，顺带提及一个孤立词。",
+        vault_idf=idf_map,
+        query_mode="focus",
+    )
+    assert "孤立词" not in chips2[:4]
+    assert "图谱" in chips2 and "流程" in chips2
+

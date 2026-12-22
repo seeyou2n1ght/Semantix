@@ -308,6 +308,54 @@ class MockEl {
         assert.equal(view.statusTextEl.text, en.STATUS_REBUILD_NEEDED);
         assert.ok(addedClasses.has('status-warning'));
         assert.ok(view.stateBannerEl.find('mod-cta'), 'must render Open Settings CTA in banner');
+
+        // showInsufficientContext must hide stale cards & chips instead of showing contradictory results.
+        view.clearLoading = () => {};
+        view.updateContextBreadcrumb = () => {};
+        view.searchErrorEl = new MockEl();
+        view.chipsContainerEl = new MockEl();
+        view.contentAreaEl = new MockEl();
+        view.relatedContainerEl = new MockEl();
+        view.discoverContainerEl = new MockEl();
+        view.searchInfoEl = new MockEl({ cls: 'is-hidden' });
+        view.showInsufficientContext('2026-12-22.md', undefined, '', 'line');
+        assert.ok(view.contentAreaEl.hasClass('is-hidden'), 'stale cards container must hide on insufficient context');
+        assert.ok(view.chipsContainerEl.hasClass('is-hidden'), 'stale chips must hide on insufficient context');
+        assert.equal(view.searchInfoEl.text, en.CONTEXT_TOO_SHORT);
+        assert.ok(!view.searchInfoEl.hasClass('is-hidden'));
+    }
+
+    // 5. cleanMarkdown must never truncate on unclosed `<`, must strip %% comments, and preserve code blocks.
+    {
+        const { cleanMarkdown } = loadTs('src/utils/markdown.ts');
+        const noteWithLessThan = [
+            '---',
+            'noteType: daily',
+            '---',
+            '腰高比指标比 BMI 指标更准确，理想应该 < 0.5',
+            '',
+            '回去看到楼下菜地的舅舅，上前聊了几句。',
+            '',
+            '<div>可见HTML文字</div> <br/> 普通文本 a <= b 且 c <> d',
+            '',
+            '%% 单行注释不应该入库 %%',
+            '%%',
+            '多行注释也不应该入库',
+            '%%',
+            '```sql',
+            'SELECT * FROM orders WHERE price < 100 AND note != "%% keep %%";',
+            '```',
+            '末尾段落必须保留。'
+        ].join('\n');
+
+        const cleaned = cleanMarkdown(noteWithLessThan);
+        assert.ok(cleaned.includes('理想应该 < 0.5'), 'comparison operator `< 0.5` must be preserved');
+        assert.ok(cleaned.includes('楼下菜地的舅舅'), 'paragraphs after unclosed `<` must not be truncated');
+        assert.ok(cleaned.includes('可见HTML文字') && !cleaned.includes('<div>') && !cleaned.includes('<br/>'), 'well-formed HTML tags must be stripped');
+        assert.ok(cleaned.includes('a <= b 且 c <> d'), 'math/SQL comparison operators must survive');
+        assert.ok(!cleaned.includes('单行注释') && !cleaned.includes('多行注释'), 'Obsidian %% comments outside code blocks must be stripped');
+        assert.ok(cleaned.includes('WHERE price < 100 AND note != "%% keep %%"'), 'fenced code block content must stay intact');
+        assert.ok(cleaned.includes('末尾段落必须保留。'), 'tail paragraph must survive');
     }
 
     console.log('engineering regressions passed');

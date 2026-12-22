@@ -18,13 +18,20 @@ def select_by_mmr(
         return []
 
     if len(candidates) <= top_k:
-        return candidates
+        return sorted(candidates, key=get_score, reverse=True)
 
-    # 1. 预先提取所有向量与基础分，一次性转为连续内存 2D 归一化矩阵
-    vectors = [get_vector(c) for c in candidates]
+    # 1. 预先提取所有向量与基础分，一次性转为连续内存 2D 归一化矩阵（防御缺失或维度不一致向量）
+    raw_vectors = [get_vector(c) for c in candidates]
     scores = np.array([get_score(c) for c in candidates], dtype=np.float32)
 
-    vec_matrix = np.array(vectors, dtype=np.float32)
+    dim = next((len(v) for v in raw_vectors if v is not None and len(v) > 0), 0)
+    if dim == 0:
+        return sorted(candidates, key=get_score, reverse=True)[:top_k]
+
+    vec_matrix = np.zeros((len(candidates), dim), dtype=np.float32)
+    for i, v in enumerate(raw_vectors):
+        if v is not None and len(v) == dim:
+            vec_matrix[i] = np.asarray(v, dtype=np.float32)
     norms = np.linalg.norm(vec_matrix, axis=1, keepdims=True)
     norms[norms == 0.0] = 1.0
     norm_matrix = vec_matrix / norms
