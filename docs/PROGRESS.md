@@ -2,11 +2,19 @@
 
 Tracks the current release state and open unverified gaps. Full release history lives in GitHub Releases and `git log`; design trade-offs live in [DECISION.md](DECISION.md).
 
-## Current Release: `v0.16.0` (2026-12-22)
+## Current Release: `v0.17.0` (2026-12-22)
+
+Directory-agnostic dual-stream refinement, index/display granularity decoupling, backend-local model storage, and legacy cleanup on top of `v0.16.0` (`API_VERSION="1"`, `INDEX_VERSION="1"`, zero index rebuild):
+- **Directory-agnostic dual-stream (`ADR-0017`)**: `RelatedRanker` adds high-threshold near-duplicate deferral (`cos >= 0.90`, backfilling when `< top_k`), removes `RELATED_SAME_FOLDER_BOOST`, and tightens `RELATED_DIRECT_LINK_THRESHOLD` (`0.22→0.25`, fast `0.40→0.45`). `DiscoverRanker` hard-excludes direct links, filters ubiquitous 2-hop hub targets (`>20%` doc frequency) via precomputed O(1) `VaultGraphService` stats, replaces folder heuristics with rare shared tags and semantic distance (`ISLAND_WAKE` requires `max_sim_to_related < 0.75`), and uses asymmetric Focus quotas (`Related=topN`, `Discover=2..3`) with a remembered collapse toggle.
+- **Index/display granularity decoupling**: Preserves `chunker.py` merging (`min_child_length=120`) and full `source_text` for reranking and unique jump anchoring; adds `<1ms` zero-model `snippet_focus.py` (`focus_text` + focused `snippet`); upgrades `PopoverPreview` and jump-to-note to two-stage locating, bounded expansion (headings/list items/3 lines), keyword highlighting, and an on-demand surrounding context toggle.
+- **Backend-local model storage (`engine/models/`)**: Migrated HuggingFace (`engine/models/hub/`) and ONNX (`engine/models/onnx/`) caches under `engine/models/` (overridable via `SEMANTIX_MODELS_DIR`, excluded from git via `.gitignore`); updated bilingual README with Obsidian Community Plugins installation guidance.
+- **Cleanup**: Removed the Settings `MMR λ` slider (keeping backward-compatible defaults), pruned 24 unused legacy i18n keys/label branches, deduplicated snippet truncation, card serialization, and graph stats, and removed `engine/test_db/`.
+
+### Baseline from `v0.16.0` (2026-12-22)
 
 End-to-end CPU/GPU retrieval acceleration, zero-wait UX, ONNX Runtime hybrid backend, and 3-channel graph recall on top of `v0.15.2` (zero API/Index version break):
 - **Phase 1 (Zero-Wait UX)**: Plugin L1 session LRU cache (`src/core/result-cache.ts`, 0ms instant restore on file switch / Esc), non-blocking preemption (`SearchPreemptedError` across reranker micro-batches), pure-CPU progressive two-stage rendering (`Stage 1` fast recall ~13ms -> `Stage 2` reranked update), `SEARCH_REFINING` copy, transparent hardware/acceleration badge in Settings, and `POST /search/radar/stream` NDJSON endpoint (`capabilities: [..., "radar_stream"]`).
-- **Phase 2 (ONNX Runtime + Hardware-Optimal Inference)**: Added `onnxruntime` + `onnx` (`SEMANTIX_INFERENCE_BACKEND=auto|onnx|torch`) with persistent fused ONNX cache (`~/.cache/semantix/onnx`). Auto-routes CPU embedding to fused FP32 ONNX (`3.39ms` single query, `cos=1.000000`), Apple Silicon to CoreML EP when available, x86 CPU reranking to selective FFN-only dynamic INT8 (`SEMANTIX_CPU_INT8`, `int8_ffn`), and CUDA to direct FP16 + TF32 (`bs=32`, `pad_to_multiple_of=8`), plus reranker `(model, precision, query, passage)` LRU cache.
+- **Phase 2 (ONNX Runtime + Hardware-Optimal Inference)**: Added `onnxruntime` + `onnx` (`SEMANTIX_INFERENCE_BACKEND=auto|onnx|torch`) with backend-local caches under `engine/models/` (`hub/` + `onnx/`, overridable via `SEMANTIX_MODELS_DIR`, git-ignored). Auto-routes CPU embedding to fused FP32 ONNX (`3.39ms` single query, `cos=1.000000`), Apple Silicon to CoreML EP when available, x86 CPU reranking to selective FFN-only dynamic INT8 (`SEMANTIX_CPU_INT8`, `int8_ffn`), and CUDA to direct FP16 + TF32 (`bs=32`, `pad_to_multiple_of=8`), plus reranker `(model, precision, query, passage)` LRU cache.
 - **Phase 3 & 4 (3-Channel Recall & Scaling)**: Zero-copy Vault lexical snapshot + precomputed O(1) `lexical_idf_coverage`, `Embedding || (Lexical + FTS)` overlap, parallel `note_scan`, in-memory `VaultGraphService` 3rd-channel recall (2-hop co-citation & rare cross-folder tag bridges for Focus Discover), Contextual Chunking (document lead prefix on multi-chunk body notes without schema changes), and automatic `IVF_HNSW_SQ` vector indexing for large vaults (`>= 15,000` chunks).
 - **Verified benchmarks (`eval_corpus_v2.json` + 10k-chunk/30k-IDF vault, zero accuracy regression)**:
   - CPU `fast` / Stage-1 first-paint: `33.3ms → 13.8ms` (`P50 30.9ms → 13.1ms`, `2.41×`, Discover `4/21 → 5/21`)
@@ -34,5 +42,5 @@ Obsidian review compliance & on-demand model download patch on top of `v0.15.0`:
 
 ## Open / Unverified Gaps
 
-- **Live Obsidian desktop visual pass** of the `v0.15.0` chip feedback loop (`Shift+Click ×` / 2-click promotion) and Settings textarea across default/custom themes after engine restart and lexical stats refresh.
-- **Real-Vault human relevance labeling** (`benchmarks/eval_retrieval.py --export-template`) beyond the synthetic `eval_corpus_v2.json` benchmark.
+- **Live Obsidian desktop visual pass** of the focused `PopoverPreview` (single-paragraph focus, keyword highlight, on-demand surrounding context toggle), remembered Discover collapse toggle, and `v0.15.0` chip feedback loop across default/custom themes.
+- **Real-Vault human relevance labeling** (`benchmarks/eval_retrieval.py --export-template`) beyond the synthetic `eval_corpus_v2.json` benchmark (needed before tuning `DISCOVER_MIN_RERANK_NORM` or deciding further dual-stream changes).

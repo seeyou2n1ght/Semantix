@@ -22,6 +22,7 @@ This file records durable decisions and their trade-offs. Current implementation
 | ADR-0014 | Dual-M3 model profiles, continuous IDF, adaptive dual-stream and active search | Accepted on feature branch | 2026-12-16 |
 | ADR-0015 | Split device-local settings and IndexedDB index signatures from synced `data.json` | Accepted | 2026-12-16 |
 | ADR-0016 | CPU/GPU retrieval & reranking acceleration without recall-budget cuts | Accepted | 2026-12-22 |
+| ADR-0017 | Directory-agnostic dual-stream refinement and index/display granularity decoupling | Accepted | 2026-12-22 |
 
 ## ADR-0001: Local sidecar with explicit private-remote option
 
@@ -324,13 +325,41 @@ Profiling on pure CPU (`cpu_light`: `BAAI/bge-small-zh-v1.5` + `BAAI/bge-reranke
 1. **Shrink `RERANK_LIMIT_BALANCED` / `DISCOVER_EXTRA_RERANK_BUDGET` or drop `c.lexical_score > 0` from Discover overflow**: Controlled ablation on `eval_corpus_v2.json` showed shrinking budgets reduced Discover hits (4→2 on CPU) or Recall@4 (1.0000→0.9881 on CUDA), and dropping `c.lexical_score > 0` reduced CPU NDCG@4 (`0.9678→0.9546`). Rejected.
 2. **Dynamic INT8 quantization on Embedding or full CrossEncoder**: Controlled probes showed Embedding INT8 degraded cosine parity vs FP32 (`min_cos=0.944`), risking incompatibility with stored FP32 vectors, and full CrossEncoder INT8 drifted logits (`MAE≈2.90`) and hurt Recall@4 at high thread counts. Rejected.
 3. **Unconditionally replace all PyTorch inference with ONNX Runtime CPU MLAS**: Benchmarking on Intel 16-thread CPU showed ORT transformer fusion accelerated `bge-small-zh-v1.5` 4.9× (`16.5ms→3.39ms`, `cos=1.000000`), whereas ORT CPU MLAS INT8 on `bge-reranker-base` (~1050ms, ~919MB on disk) was slower than PyTorch `oneDNN` selective FFN-INT8 (~690ms, zero extra disk copy). Unconditional replacement rejected in favor of hardware-optimal hybrid routing.
-4. **Hybrid ONNX Runtime + PyTorch inference, zero-wait UX (L1 cache, preemption, CPU two-stage progressive rendering), 3-channel graph recall, contextual chunking, and large-vault ANN**: Delivers maximal speed and quality gains with zero API/Index version break (`API_VERSION="2"`, `INDEX_VERSION="2"`).
+4. **Hybrid ONNX Runtime + PyTorch inference, zero-wait UX (L1 cache, preemption, CPU two-stage progressive rendering), 3-channel graph recall, contextual chunking, and large-vault ANN**: Delivers maximal speed and quality gains with zero API/Index version break (`API_VERSION="1"`, `INDEX_VERSION="1"`).
 
 ### Decision and consequences
 
 Choose option 4:
 - **Zero-wait plugin UX & cooperative preemption**: Add in-memory L1 session cache (`src/core/result-cache.ts`, 0ms instant restore on file switch / Esc, invalidated on index or setting mutations); remove head-of-line blocking when engine declares `"radar_stream"` capability and preempt stale reranks across micro-batches via per-vault monotonic `search_generation` (`SearchPreemptedError`); auto-enable two-stage progressive rendering on pure-CPU engines (`Stage 1` fast recall ~13ms -> `Stage 2` reranked update) alongside `POST /search/radar/stream`.
-- **Hybrid ONNX Runtime + PyTorch inference (`SEMANTIX_INFERENCE_BACKEND=auto|onnx|torch`)**: Persist fused ONNX graphs under `~/.cache/semantix/onnx`. In `auto` mode, route CPU embedding to fused FP32 ONNX (`onnx_fp32`, `3.39ms`, `cos=1.000000`), x86 CPU reranking to selective FFN-only dynamic INT8 via PyTorch `oneDNN` (`SEMANTIX_CPU_INT8=1`, `int8_ffn`), Apple Silicon to CoreML EP when available, and CUDA to direct FP16 + TF32 (`max_batch_size=32`, `pad_to_multiple_of=8`). Never quantize embedding models.
+- **Hybrid ONNX Runtime + PyTorch inference (`SEMANTIX_INFERENCE_BACKEND=auto|onnx|torch`)**: Persist fused ONNX graphs under `engine/models/onnx/` (overridable via `SEMANTIX_MODELS_DIR`). In `auto` mode, route CPU embedding to fused FP32 ONNX (`onnx_fp32`, `3.39ms`, `cos=1.000000`), x86 CPU reranking to selective FFN-only dynamic INT8 via PyTorch `oneDNN` (`SEMANTIX_CPU_INT8=1`, `int8_ffn`), Apple Silicon to CoreML EP when available, and CUDA to direct FP16 + TF32 (`max_batch_size=32`, `pad_to_multiple_of=8`). Never quantize embedding models.
 - **Runtime thread tuning (`SEMANTIX_CPU_THREADS`, auto up to 16 logical CPUs when `OMP_NUM_THREADS`/`MKL_NUM_THREADS` unset)** and **Reranker `(model, precision, query, passage)` LRU cache (1024 entries)**.
 - **O(1) Vault lexical snapshot, 3rd-channel graph recall, contextual chunking & large-vault ANN**: Cache immutable `(idf, median_idf, max_idf, boilerplate_headings, structural_terms)` per Vault in `LanceDBStorage`; precompute per-query IDF coverage specs once per search; overlap `Embedding` with `Lexical + FTS` recall and parallelize `note_scan`; add vault-isolated in-memory `VaultGraphService` (2-hop co-citation & rare cross-folder tag bridges for Focus Discover); inject concise document lead context into multi-chunk body embeddings without schema changes; automatically create `IVF_HNSW_SQ` vector indices during maintenance for vaults with `>= 15,000` chunks.
 - **Verification**: On `eval_corpus_v2.json`, CPU `fast` / Stage-1 dropped from 33.3ms to 13.8ms (P50 13.1ms, 2.41×, Discover `4/21→5/21`); CPU `balanced` cold dropped from 1386.8ms to 690.8ms (P95 2203.7ms→976.9ms, 2.01×) with equal Related metrics (`NDCG@4=0.9628, R@4=1.0000`) and improved Discover (`4/21→5/21`); CUDA `balanced` dropped 108.2ms→100.1ms and CUDA `note_scan` 284.2ms→209.9ms with identical quality (`NDCG@4=0.9696, R@4=1.0000`); warm cache hits run in ~7–8ms (and 0ms on L1 plugin cache); 10k-chunk / 30k-IDF `lexical_idf_coverage` dropped 18.9ms→0.28ms (67×). Real-Vault human relevance labeling and macOS CoreML host testing remain open verification items.
+
+## ADR-0017: Directory-agnostic dual-stream refinement and index/display granularity decoupling
+
+**Status:** Accepted  
+**Date:** 2026-12-22  
+**Nature:** Dual-stream ranking refinement, focused preview UX, backend-local `engine/models/` cache, and legacy UI/config cleanup; keeping `API_VERSION="1"`, `INDEX_VERSION="1"`.
+
+### Context
+
+1. **Directory assumptions hurt flat & PARA vaults**: Treating top-level folder differences (`is_cross_domain`) as domain boundaries failed in flat Zettelkasten vaults (always `False`) and misfired in PARA vaults (treating `1-Projects/` vs `3-Resources/` of the same topic as cross-domain while hiding distinct domains under `3-Resources/`). Single-folder vaults also triggered `RELATED_SAME_FOLDER_BOOST` (+0.02) on every candidate, silently lowering the rejection gate.
+2. **Unfiltered 2-hop hubs & direct links in Discover**: Common hub targets (e.g. `[[Home]]`) could claim `DISCOVER_EXTRA_RERANK_BUDGET` and emit false `CONCEPT_BRIDGE` badges, while directly linked notes could still leak into Discover.
+3. **Chunk merging vs preview readability**: `chunker.py` merges short adjacent paragraphs (`min_child_length=120`) to preserve embedding quality, but `PopoverPreview` expanded unboundedly across non-blank lines, flooding hover previews with unrelated neighboring paragraphs or entire compact lists.
+
+### Alternatives considered
+
+1. **Collapse Related + Discover into a single stream immediately**: Simplifies UI, but deferred until a real-Vault golden evaluation set quantifies how often unlinked distant notes are crowded out of Top-K.
+2. **Disable `min_child_length=120` chunk merging or run extra CrossEncoder passes per sub-paragraph**: Disabling merging hurts embedding recall on short bullets; running extra CrossEncoder passes on CPU would add ~300–500ms latency, regressing ADR-0016. Rejected.
+3. **Overwrite `source_text` with the narrowed sub-paragraph**: Short sub-paragraphs frequently repeat inside a note, breaking `findSourceLines` unique-match guarantees. Rejected.
+
+### Decision and consequences
+
+- **Directory-agnostic dual-stream**:
+  - `RelatedRanker`: remove `RELATED_SAME_FOLDER_BOOST`, tighten `RELATED_DIRECT_LINK_THRESHOLD` (`0.22→0.25`, fast `0.40→0.45`), and add high-threshold near-duplicate deferral (`cos >= 0.90`, backfilling if `< top_k`).
+  - `DiscoverRanker` & `VaultGraphService`: hard-exclude `is_direct_link`, inject Vault-scoped `(hub_targets, rare_tags, has_multi_tld)` to filter ubiquitous 2-hop hubs (`>20%` doc frequency, min 20), replace cross-folder tag/domain heuristics with rare shared tags and semantic distance (`ISLAND_WAKE` requires `max_sim_to_related < 0.75`), keep `DISCOVER_MIN_RERANK_NORM=0.05` / `DISCOVER_MIN_RELEVANCE=0.26` until calibrated by real-Vault golden eval, and use asymmetric Focus quotas (`Related=topN`, `Discover=2..3`) with a remembered collapse toggle.
+  - Remove the `MMR λ` slider from Settings UI (keeping `mmrLambda` default compatibility) and prune 12 unused legacy `LABEL_*` mappings/keys.
+- **Index/display granularity decoupling**:
+  - Keep `chunker.py` merging intact. Add `<1ms` zero-model `snippet_focus.py` to select the most relevant sub-paragraph as additive `focus_text` + focused `snippet`, while preserving full `source_text` as the unique anchor.
+  - Upgrade `PopoverPreview` and jump-to-note to two-stage locating (`source_text` chunk anchor -> `focus_text` sub-paragraph), bounded expansion (stopping at headings, list boundaries, or 3 lines/side), keyword highlighting, and an on-demand "Show surrounding context" toggle.

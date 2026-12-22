@@ -636,6 +636,7 @@ export class RadarEngine {
         const suppressedDisplayTerms = this.getSuppressedDisplayTerms();
         const rankingMode = this.plugin.settings.rankingMode || 'balanced';
         const topN = this.plugin.settings.topNResults || 4;
+        const topKDiscover = Math.min(3, Math.max(2, Math.floor(topN / 2)));
         const mmrLambda = this.plugin.settings.mmrLambda ?? 0.65;
 
         const focusCacheKey = snapshot.context.scope === 'focus'
@@ -702,7 +703,7 @@ export class RadarEngine {
                     tags: snapshot.context.tags,
                     links: snapshot.context.links,
                     top_k_related: topN,
-                    top_k_discover: topN,
+                    top_k_discover: topKDiscover,
                     ranking_mode: rankingMode,
                     exclude_paths: excludes,
                     custom_stopwords: configuredStopwords,
@@ -726,7 +727,7 @@ export class RadarEngine {
                         query_mode: 'focus',
                         context: { ...snapshot.context, text: query },
                         top_k_related: topN,
-                        top_k_discover: topN,
+                        top_k_discover: topKDiscover,
                         ranking_mode: rankingMode,
                         exclude_paths: excludes,
                         custom_stopwords: configuredStopwords,

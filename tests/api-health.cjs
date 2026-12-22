@@ -48,7 +48,7 @@ vm.runInNewContext(code, {
     const oldFailure = client.checkFullHealth();
     client.updateSettings({ backendUrl: 'http://127.0.0.1:8002', apiToken: '' }, 'vault');
     delayedRequest = null;
-    body = { status: 'ok', engine_version: 'newer', api_version: '2', model_profile: 'gpu_m3', requires_rebuild: true, capabilities: ['note_scan_batch'] };
+    body = { status: 'ok', engine_version: 'newer', api_version: '1', model_profile: 'gpu_m3', requires_rebuild: true, capabilities: ['note_scan_batch'] };
     assert.equal(await client.checkFullHealth(), apiExports.HealthStatus.READY);
     rejectOld(new Error('old endpoint failed late'));
     assert.equal(await oldFailure, apiExports.HealthStatus.NONE);
@@ -60,7 +60,7 @@ vm.runInNewContext(code, {
     delayedRequest = new Promise(resolve => { resolveSameEndpoint = resolve; });
     const olderHealth = client.checkFullHealth();
     delayedRequest = null;
-    body = { status: 'ok', engine_version: 'current', api_version: '2', capabilities: ['note_scan_batch'] };
+    body = { status: 'ok', engine_version: 'current', api_version: '1', capabilities: ['note_scan_batch'] };
     assert.equal(await client.checkFullHealth(), apiExports.HealthStatus.READY);
     resolveSameEndpoint({ status: 200, json: { status: 'loading', engine_version: 'stale', api_version: '1' } });
     assert.equal(await olderHealth, apiExports.HealthStatus.NONE);

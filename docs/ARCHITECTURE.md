@@ -19,7 +19,7 @@ FastAPI sidecar (Python, engine/)
 - **Ownership**: The plugin owns editor context, exclusions, UI state, and response freshness (`context_id` + monotonic search ID). The engine owns chunking, indexing, retrieval, ranking, model lifecycle, and physical storage.
 - **Release boundary**: `esbuild` outputs ignored `main.js` and `styles.css` at the repo root. GitHub Releases publish `main.js`, `manifest.json`, and `styles.css` on numeric tags matching `manifest.json` (e.g. `0.14.0`).
 
-## 2. HTTP Contracts (`API_VERSION = "2"`, `INDEX_VERSION = "2"`)
+## 2. HTTP Contracts (`API_VERSION = "1"`, `INDEX_VERSION = "1"`)
 
 `engine/models.py`, `engine/main.py`, and `src/api/types.ts` are authoritative. When `SEMANTIX_API_TOKEN` is configured, every route requires `X-Semantix-Token`.
 
@@ -39,8 +39,8 @@ FastAPI sidecar (Python, engine/)
 ## 3. Core Data Flows & Isolation
 
 - **Indexing & reconciliation**: Startup, reconnect, and exclusion changes reconcile local files against `GET /index/paths` using per-Vault/endpoint `(mtime, size)` signatures. Full rebuild replaces valid notes before deleting obsolete paths. Reconciliation, full rebuild, and clear are mutually exclusive within a plugin instance.
-- **Retrieval & ranking**: Hybrid Vector + FTS recall runs in parallel with bounded seen-document refill, RRF fusion, continuous Vault IDF weighting, and protected technical symbol tokens. Unavailable reranking degrades explicitly via response `warnings`; loss of all eligible recall channels fails the request.
-- **Storage**: Default DB path is `engine/semantix_lance` (overridden by `SEMANTIX_DB_PATH`). Every row, query, and deletion filters by `vault_id`. JSON lexical/stopword files write atomically via temp file + `os.replace`.
+- **Retrieval & ranking**: Hybrid Vector + FTS recall runs in parallel with bounded seen-document refill, RRF fusion, continuous Vault IDF weighting, and protected technical symbol tokens. In Focus mode, `RelatedRanker` applies high-threshold near-duplicate deferral (`cos >= 0.90`), while `DiscoverRanker` hard-excludes direct links, filters ubiquitous 2-hop hub targets via `VaultGraphService`, and ranks directory-agnostically by semantic distance + bridge signals. Final cards run lightweight `<1ms` sub-paragraph focus selection (`focus_text`) while preserving full `source_text` as the unique jump/preview anchor. Unavailable reranking degrades explicitly via response `warnings`; loss of all eligible recall channels fails the request.
+- **Storage**: Default DB path is `engine/semantix_lance` (overridden by `SEMANTIX_DB_PATH`), and local model/ONNX caches live under `engine/models/` (`hub/` + `onnx/`, overridden by `SEMANTIX_MODELS_DIR`, git-ignored). Every row, query, and deletion filters by `vault_id`. JSON lexical/stopword files write atomically via temp file + `os.replace`.
 
 ## 4. Open Product Decisions
 

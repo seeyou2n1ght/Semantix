@@ -114,6 +114,7 @@ export interface RadarCardItem {
     title: string;
     snippet: string;
     source_text?: string;
+    focus_text?: string;
     score: number;
     labels: string[];
     matched_chunk_index?: number;

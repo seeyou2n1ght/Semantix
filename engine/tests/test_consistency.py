@@ -239,11 +239,11 @@ def test_bridge_strength_features_and_labels():
         current_links=current_links,
     )
 
-    # 验证 2-hop 共同引用被准确识别
+    # 验证 2-hop 共同引用与稀有共享标签被准确识别
     feat2 = features[1]
     assert feat2.shared_links_count == 1
     assert feat2.is_direct_link is False
-    assert feat2.is_cross_folder_shared_tag is True
+    assert feat2.rare_shared_tags_count == 1
 
     # 运行 DiscoverRanker
     selected_discover = DiscoverRanker.rank(

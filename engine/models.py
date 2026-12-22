@@ -81,8 +81,9 @@ class RadarCardItem(BaseModel):
     title: str = Field(..., description="Note title")
     snippet: str = Field(..., description="Relevant context snippet")
     source_text: Optional[str] = Field(None, description="Exact indexed child text for locating the source")
+    focus_text: Optional[str] = Field(None, description="Focused sub-paragraph within source_text for display and preview")
     score: float = Field(..., description="Normalized score [0, 1]")
-    labels: List[str] = Field(default_factory=list, description="Machine label codes (e.g. MISSING_LINK, CROSS_DOMAIN)")
+    labels: List[str] = Field(default_factory=list, description="Machine label codes (e.g. MISSING_LINK, CONCEPT_BRIDGE)")
     matched_chunk_index: Optional[int] = None
     matched_terms: List[str] = Field(default_factory=list, description="Filtered query terms present in this snippet")
 

@@ -135,9 +135,9 @@ def verify_token(x_semantix_token: str | None = Header(default=None)):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-ENGINE_VERSION = "0.16.0"
-API_VERSION = "2"
-INDEX_VERSION = "2"
+ENGINE_VERSION = "0.17.0"
+API_VERSION = "1"
+INDEX_VERSION = "1"
 
 def maintenance_worker() -> None:
     """Periodic 24h storage optimization worker; defers first run so startup avoids I/O contention."""

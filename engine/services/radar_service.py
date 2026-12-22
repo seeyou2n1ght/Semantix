@@ -3,13 +3,15 @@ import logging
 import os
 import time
 from collections import Counter
-from typing import Callable, Iterator, List, Dict, Any, Optional, Tuple
+from typing import Callable, Iterator, List, Dict, Any, Optional, Set, Tuple
 from services.embedding_service import embedding_service
 from services.reranker_service import reranker_service, SearchPreemptedError
 from services.retrieval_service import RetrievalService, RetrievalCandidate
+from services.graph_service import vault_graph_service
 from services.ranking.features import FeatureBuilder, CandidateFeatures
 from services.ranking.related import RelatedRanker
 from services.ranking.discover import DiscoverRanker
+from services.ranking.snippet_focus import select_focused_segment
 from config import ranking_config
 
 logger = logging.getLogger("semantix")
@@ -24,6 +26,59 @@ class RadarPipeline:
 
     def __init__(self, retrieval_svc: RetrievalService):
         self.retrieval_svc = retrieval_svc
+
+    @staticmethod
+    def _build_card_dict(
+        f: CandidateFeatures,
+        channel: str,
+        *,
+        query_text: str,
+        display_query_terms: List[str],
+        idf_map: Optional[Dict[str, float]],
+        matched_terms: List[str],
+        include_labels: bool = True,
+    ) -> Dict[str, Any]:
+        score = f.relevance_score if channel == "related" else f.discover_score
+        raw_source = f.candidate.source_text or f.candidate.snippet
+        focus_text, focused_snippet = select_focused_segment(
+            raw_source,
+            query_text=query_text,
+            matched_terms=matched_terms,
+            query_terms=display_query_terms,
+            idf_map=idf_map,
+        )
+        return {
+            "id": f.candidate.path,
+            "path": f.candidate.path,
+            "title": f.candidate.title,
+            "snippet": focused_snippet or f.candidate.snippet,
+            "source_text": f.candidate.source_text,
+            "focus_text": focus_text or None,
+            "score": round(float(score), 4),
+            "labels": f.labels if include_labels else [],
+            "matched_chunk_index": f.candidate.matched_chunk_index,
+            "matched_terms": matched_terms,
+        }
+
+    def _get_vault_graph_signals(self, vault_id: str) -> Tuple[Set[str], Optional[Set[str]], bool]:
+        storage = getattr(self.retrieval_svc, "storage", None)
+        if storage is None or not isinstance(self.retrieval_svc, RetrievalService):
+            return set(), None, False
+        try:
+            hub_targets, rare_tags, has_multi_tld = vault_graph_service.get_vault_signal_stats(storage, vault_id)
+            return hub_targets, rare_tags, has_multi_tld
+        except Exception:
+            return set(), None, False
+
+    def _get_vault_idf_map(self, vault_id: str) -> Optional[Dict[str, float]]:
+        storage = getattr(self.retrieval_svc, "storage", None)
+        if storage is None or not hasattr(storage, "get_vault_lexical_snapshot"):
+            return None
+        try:
+            snapshot = storage.get_vault_lexical_snapshot(vault_id)
+            return getattr(snapshot, "idf", None)
+        except Exception:
+            return None
 
     @staticmethod
     def _build_structured_query(
@@ -58,12 +113,16 @@ class RadarPipeline:
         query_mode: str,
         current_path: Optional[str] = None,
         current_links: Optional[List[str]] = None,
+        current_tags: Optional[List[str]] = None,
+        hub_targets: Optional[Set[str]] = None,
+        rare_tags: Optional[Set[str]] = None,
+        has_multi_tld: bool = False,
     ) -> List[RetrievalCandidate]:
         """
         构造精排候选池：
         1. 取 RRF 头部 rerank_limit 篇；
         2. 阈值触发式尾部替补：保护未入选但纯向量 Top-3 且余弦 >= 0.65 的高语义候选；
-        3. Focus 模式下从池外额外补录最多 DISCOVER_EXTRA_RERANK_BUDGET 篇跨目录/2-hop 候选。
+        3. Focus 模式下从池外额外补录最多 DISCOVER_EXTRA_RERANK_BUDGET 篇非 Hub 2-hop / 稀有标签候选。
         """
         if len(candidates) <= rerank_limit:
             return list(candidates)
@@ -92,26 +151,38 @@ class RadarPipeline:
                 shortlist_paths.add(gc.path)
                 replace_cursor -= 1
 
-        # Focus 模式：为 Discover 独立补录跨目录 / 2-hop 共同引用候选
+        # Focus 模式：为 Discover 独立补录非 Hub 2-hop / 稀有标签候选（与目录层级解耦）
         if query_mode == "focus" and ranking_config.DISCOVER_EXTRA_RERANK_BUDGET > 0:
             curr_dir = os.path.dirname(current_path).replace("\\", "/").strip("/") if current_path else ""
             curr_tld = curr_dir.split("/")[0] if curr_dir else ""
+            hub_set = hub_targets or set()
             curr_links_norm = {
                 os.path.splitext(p)[0].replace("\\", "/").strip("/").lower()
                 for p in (current_links or []) if p
             }
+            curr_links_filtered = {
+                t for t in curr_links_norm
+                if t not in hub_set and os.path.basename(t) not in hub_set
+            }
+            curr_tags_norm = {t.lstrip("#").lower() for t in (current_tags or []) if t}
+            curr_rare_tags = (curr_tags_norm & rare_tags) if rare_tags is not None else curr_tags_norm
 
             def _discover_priority(c: RetrievalCandidate) -> Tuple[int, float]:
-                c_dir = os.path.dirname(c.path).replace("\\", "/").strip("/")
-                c_tld = c_dir.split("/")[0] if c_dir else ""
                 c_links_norm = {
                     os.path.splitext(p)[0].replace("\\", "/").strip("/").lower()
                     for p in (c.links or []) if p
                 }
-                has_bridge = bool(curr_links_norm and (curr_links_norm & c_links_norm))
-                is_cross = bool(curr_tld and c_tld and curr_tld != c_tld)
-                priority = (2 if has_bridge else 0) + (1 if is_cross else 0)
-                return (priority, c.semantic_score)
+                has_bridge = bool(curr_links_filtered and (curr_links_filtered & c_links_norm))
+                c_tags_norm = {t.lstrip("#").lower() for t in (c.tags or []) if t}
+                has_rare_tag = bool(curr_rare_tags and (curr_rare_tags & c_tags_norm))
+                priority = (2 if has_bridge else 0) + (1 if has_rare_tag else 0)
+                tie = 0.0
+                if has_multi_tld and curr_tld:
+                    c_dir = os.path.dirname(c.path).replace("\\", "/").strip("/")
+                    c_tld = c_dir.split("/")[0] if c_dir else ""
+                    if c_tld and c_tld != curr_tld:
+                        tie = 0.03
+                return (priority, c.semantic_score + tie)
 
             remaining = [c for c in candidates if c.path not in shortlist_paths]
             remaining.sort(key=_discover_priority, reverse=True)
@@ -124,8 +195,9 @@ class RadarPipeline:
         return shortlist
 
     def _format_rerank_passage(self, candidate: RetrievalCandidate) -> str:
+        passage = candidate.source_text or candidate.snippet
         snippet = self._truncate_head_tail(
-            candidate.snippet, ranking_config.RERANK_PASSAGE_MAX_CHARS
+            passage, ranking_config.RERANK_PASSAGE_MAX_CHARS
         )
         return f"[{candidate.full_path or candidate.title}]\n{snippet}"
 
@@ -282,6 +354,11 @@ class RadarPipeline:
             }
 
         # 3. 精排（含阈值触发式保底、按需双块竞争、Focus 模式 Discover 独立补录）
+        hub_targets, rare_tags, has_multi_tld = (
+            self._get_vault_graph_signals(vault_id)
+            if normalized_mode == "focus"
+            else (set(), None, False)
+        )
         rerank_scores: Optional[List[float]] = None
         if ranking_mode != "fast":
             rerank_limit = (
@@ -300,6 +377,10 @@ class RadarPipeline:
                 query_mode=normalized_mode,
                 current_path=None if normalized_mode == "search" else current_path,
                 current_links=None if normalized_mode == "search" else current_links,
+                current_tags=None if normalized_mode == "search" else current_tags,
+                hub_targets=hub_targets,
+                rare_tags=rare_tags,
+                has_multi_tld=has_multi_tld,
             )
             rerank_query = self._truncate_head_tail(
                 structured_query_text, ranking_config.RERANK_QUERY_MAX_CHARS
@@ -332,6 +413,8 @@ class RadarPipeline:
             current_links=None if normalized_mode == "search" else current_links,
             rerank_scores=rerank_scores,
             query_text=query_text,
+            hub_targets=hub_targets,
+            rare_tags=rare_tags,
         )
 
         # 5. 场景自适应分流
@@ -365,19 +448,8 @@ class RadarPipeline:
             (reranked - recalled) * 1000, (time.perf_counter() - reranked) * 1000, warnings,
         )
 
-        def to_card_dict(f: CandidateFeatures, channel: str) -> Dict[str, Any]:
-            score = f.relevance_score if channel == "related" else f.discover_score
-            return {
-                "id": f.candidate.path,
-                "path": f.candidate.path,
-                "title": f.candidate.title,
-                "snippet": f.candidate.snippet,
-                "source_text": f.candidate.source_text,
-                "score": round(float(score), 4),
-                "labels": [] if normalized_mode == "search" else f.labels,
-                "matched_chunk_index": f.candidate.matched_chunk_index,
-                "matched_terms": f.candidate.matched_terms,
-            }
+        idf_map = self._get_vault_idf_map(vault_id)
+        include_labels = normalized_mode != "search"
 
         if vectors_out is not None:
             for f in discover_selected:
@@ -385,8 +457,28 @@ class RadarPipeline:
                     vectors_out[f.candidate.path] = f.candidate.vector
 
         return {
-            "related": [to_card_dict(f, "related") for f in related_selected],
-            "discover": [to_card_dict(f, "discover") for f in discover_selected],
+            "related": [
+                self._build_card_dict(
+                    f, "related",
+                    query_text=query_text,
+                    display_query_terms=display_query_terms,
+                    idf_map=idf_map,
+                    matched_terms=f.candidate.matched_terms,
+                    include_labels=include_labels,
+                )
+                for f in related_selected
+            ],
+            "discover": [
+                self._build_card_dict(
+                    f, "discover",
+                    query_text=query_text,
+                    display_query_terms=display_query_terms,
+                    idf_map=idf_map,
+                    matched_terms=f.candidate.matched_terms,
+                    include_labels=include_labels,
+                )
+                for f in discover_selected
+            ],
             "query_terms": display_query_terms,
             "query_mode": normalized_mode,
             "warnings": warnings,
@@ -650,6 +742,7 @@ class RadarPipeline:
         part_cands_by_path = {entry["candidate"].path: entry["part_candidates"] for entry in merged_entries}
 
         # 3. 单次统一去重 CrossEncoder 精排（每个唯一候选与其最佳匹配分段配对）
+        hub_targets, rare_tags, has_multi_tld = self._get_vault_graph_signals(vault_id)
         rerank_scores: Optional[List[float]] = None
         if ranking_mode != "fast":
             rerank_limit = (
@@ -663,6 +756,10 @@ class RadarPipeline:
                 query_mode="focus",
                 current_path=current_path,
                 current_links=current_links,
+                current_tags=current_tags,
+                hub_targets=hub_targets,
+                rare_tags=rare_tags,
+                has_multi_tld=has_multi_tld,
             )
             pairs = [
                 [
@@ -703,6 +800,8 @@ class RadarPipeline:
             current_links=current_links,
             rerank_scores=rerank_scores,
             query_text=combined_query_preview,
+            hub_targets=hub_targets,
+            rare_tags=rare_tags,
         )
 
         eligible_related = RelatedRanker.rank(
@@ -743,23 +842,29 @@ class RadarPipeline:
                             return merged_terms
             return merged_terms
 
-        def to_card_dict(f: CandidateFeatures, channel: str) -> Dict[str, Any]:
-            score = f.relevance_score if channel == "related" else f.discover_score
-            return {
-                "id": f.candidate.path,
-                "path": f.candidate.path,
-                "title": f.candidate.title,
-                "snippet": f.candidate.snippet,
-                "source_text": f.candidate.source_text,
-                "score": round(float(score), 4),
-                "labels": f.labels,
-                "matched_chunk_index": f.candidate.matched_chunk_index,
-                "matched_terms": _materialize_merged_terms(f.candidate.path),
-            }
+        idf_map = self._get_vault_idf_map(vault_id)
 
         return {
-            "related": [to_card_dict(f, "related") for f in related_selected],
-            "discover": [to_card_dict(f, "discover") for f in discover_selected],
+            "related": [
+                self._build_card_dict(
+                    f, "related",
+                    query_text=best_query_by_path.get(f.candidate.path, combined_query_preview),
+                    display_query_terms=display_query_terms,
+                    idf_map=idf_map,
+                    matched_terms=_materialize_merged_terms(f.candidate.path),
+                )
+                for f in related_selected
+            ],
+            "discover": [
+                self._build_card_dict(
+                    f, "discover",
+                    query_text=best_query_by_path.get(f.candidate.path, combined_query_preview),
+                    display_query_terms=display_query_terms,
+                    idf_map=idf_map,
+                    matched_terms=_materialize_merged_terms(f.candidate.path),
+                )
+                for f in discover_selected
+            ],
             "query_terms": display_query_terms,
             "query_mode": "focus",
             "warnings": all_warnings,

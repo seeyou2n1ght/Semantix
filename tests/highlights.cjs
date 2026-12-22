@@ -15,7 +15,7 @@ function load(file, modules = {}) {
 }
 
 const { RadarView } = load('src/ui/radar-view.ts', {
-    obsidian: { ItemView: class {} }, '../i18n/helpers': { t: key => key }
+    obsidian: { ItemView: class {} }, '../i18n/helpers': { t: key => key }, './highlight': load('src/ui/highlight.ts')
 });
 const view = Object.create(RadarView.prototype);
 const sourceLabel = { text: '', hidden: true, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },

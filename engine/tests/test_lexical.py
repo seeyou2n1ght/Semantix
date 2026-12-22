@@ -255,23 +255,25 @@ def test_related_and_search_do_not_spam_island_wake_labels():
     )
     feat = CandidateFeatures(
         candidate=cand, semantic_norm=0.9, rerank_norm=0.9, lexical_norm=0.8,
-        is_direct_link=False, is_same_folder=True, tag_overlap=0,
-        is_island=True, is_cross_domain=False,
+        is_direct_link=False, tag_overlap=0,
+        is_island=True,
     )
     feat.relevance_score = 0.85
     feat.discover_score = 0.6
+    feat.max_sim_to_related = 0.85
     assert LabelResolver.resolve_related_labels(feat) == []
     assert LabelResolver.resolve_discover_labels(feat) == []
 
-    cross_feat = CandidateFeatures(
+    distant_feat = CandidateFeatures(
         candidate=cand, semantic_norm=0.6, rerank_norm=0.6, lexical_norm=0.2,
-        is_direct_link=False, is_same_folder=False, tag_overlap=0,
-        is_island=True, is_cross_domain=True,
+        is_direct_link=False, tag_overlap=0,
+        is_island=True,
     )
-    cross_feat.relevance_score = 0.45
-    cross_feat.discover_score = 0.6
-    assert LabelResolver.resolve_related_labels(cross_feat) == []
-    assert LabelResolver.resolve_discover_labels(cross_feat) == ["ISLAND_WAKE"]
+    distant_feat.relevance_score = 0.45
+    distant_feat.discover_score = 0.6
+    distant_feat.max_sim_to_related = 0.50
+    assert LabelResolver.resolve_related_labels(distant_feat) == []
+    assert LabelResolver.resolve_discover_labels(distant_feat) == ["ISLAND_WAKE"]
 
 
 def test_golden_focus_chip_quality_pos_structural_and_suppression(tmp_path):

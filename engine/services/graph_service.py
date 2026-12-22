@@ -28,6 +28,11 @@ class _VaultGraph:
         self.base_to_paths: Dict[str, Set[str]] = defaultdict(set)
         self.tag_to_paths: Dict[str, Set[str]] = defaultdict(set)
         self.path_to_tld: Dict[str, str] = {}
+        self.hub_targets: Set[str] = set()
+        self.rare_tags: Set[str] = set()
+        self.has_multi_tld: bool = False
+        self.max_link_df: int = 20
+        self.max_tag_df: int = 4
 
 
 class VaultGraphService:
@@ -90,6 +95,20 @@ class VaultGraphService:
                     if tag:
                         g.tag_to_paths[tag].add(path)
             g.doc_count = len(seen_paths)
+            g.max_link_df = max(20, int(g.doc_count * 0.20))
+            g.max_tag_df = max(4, int(g.doc_count * 0.20))
+            if g.doc_count >= 5:
+                for norm, peers in g.link_to_paths.items():
+                    if len(peers) > g.max_link_df:
+                        g.hub_targets.add(norm)
+                for base, peers in g.base_to_paths.items():
+                    if len(peers) > g.max_link_df:
+                        g.hub_targets.add(base)
+            g.rare_tags = {
+                tag for tag, peers in g.tag_to_paths.items() if 0 < len(peers) <= g.max_tag_df
+            }
+            tlds = {tld for tld in g.path_to_tld.values() if tld}
+            g.has_multi_tld = len(tlds) >= 2
         except Exception as e:
             logger.debug("Graph build skipped for vault %s: %s", vault_id, e)
         return g
@@ -104,6 +123,13 @@ class VaultGraphService:
             self._graphs[vault_id] = built
         return built
 
+    def get_vault_signal_stats(self, storage, vault_id: str) -> Tuple[Set[str], Set[str], bool]:
+        """Return precomputed Vault-scoped O(1) graph signal stats: (hub_targets, rare_tags, has_multi_tld)."""
+        g = self._get_graph(storage, vault_id)
+        if g.doc_count < 2:
+            return set(), set(), False
+        return g.hub_targets, g.rare_tags, g.has_multi_tld
+
     def find_bridge_paths(
         self,
         storage,
@@ -117,7 +143,7 @@ class VaultGraphService:
         limit: int = 6,
     ) -> List[Tuple[str, float]]:
         """
-        Return up to `limit` bridge note paths scored by 2-hop co-citation and rare cross-folder tags.
+        Return up to `limit` bridge note paths scored by non-hub 2-hop co-citation and rare tags.
         Strictly scoped to `vault_id` and respects exclusions.
         """
         if limit <= 0 or (not current_links and not current_tags):
@@ -135,7 +161,7 @@ class VaultGraphService:
         curr_tld = _top_level_dir(current_path) if current_path else ""
         scores: Counter = Counter()
 
-        # 1. 2-hop co-citation bridges (highest signal)
+        # 1. 2-hop co-citation bridges (highest signal; filter ubiquitous hub targets)
         direct_norm_targets: Set[str] = set()
         for raw_link in current_links or ():
             if not raw_link:
@@ -144,33 +170,32 @@ class VaultGraphService:
             if norm:
                 direct_norm_targets.add(norm)
                 peers = g.link_to_paths.get(norm)
-                if peers and len(peers) <= max(25, int(g.doc_count * 0.25)):
+                if peers and len(peers) <= g.max_link_df:
                     for peer in peers:
                         if peer not in excluded and _norm_path(peer) not in direct_norm_targets:
-                            bonus = 2.0 + (0.6 if curr_tld and g.path_to_tld.get(peer, "") != curr_tld else 0.0)
-                            scores[peer] += bonus
+                            tie = 0.2 if (g.has_multi_tld and curr_tld and g.path_to_tld.get(peer, "") != curr_tld) else 0.0
+                            scores[peer] += 2.0 + tie
             if "/" not in str(raw_link).replace("\\", "/"):
                 base = _base_name(str(raw_link))
                 peers = g.base_to_paths.get(base)
-                if peers and len(peers) <= max(20, int(g.doc_count * 0.2)):
+                if peers and len(peers) <= g.max_link_df:
                     for peer in peers:
                         if peer not in excluded and _base_name(peer) != base:
                             scores[peer] += 1.5
 
-        # 2. Rare cross-folder tag bridges (ignore ubiquitous tags appearing in >20% of vault)
-        max_tag_df = max(4, int(g.doc_count * 0.20))
+        # 2. Rare shared tag bridges (directory-agnostic; ignore ubiquitous tags appearing in >20% of vault)
         for raw_tag in current_tags or ():
             tag = str(raw_tag).lstrip("#").strip().lower()
-            if not tag:
+            if not tag or tag not in g.rare_tags:
                 continue
             peers = g.tag_to_paths.get(tag)
-            if not peers or len(peers) > max_tag_df:
+            if not peers:
                 continue
             for peer in peers:
                 if peer in excluded:
                     continue
-                is_cross = bool(curr_tld and g.path_to_tld.get(peer, "") and g.path_to_tld.get(peer, "") != curr_tld)
-                scores[peer] += 1.2 if is_cross else 0.5
+                tie = 0.2 if (g.has_multi_tld and curr_tld and g.path_to_tld.get(peer, "") and g.path_to_tld.get(peer, "") != curr_tld) else 0.0
+                scores[peer] += 1.0 + tie
 
         if not scores:
             return []

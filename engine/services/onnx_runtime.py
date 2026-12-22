@@ -31,10 +31,11 @@ def get_available_ort_providers() -> List[str]:
         return []
 
 
+from config.model_config import get_onnx_cache_dir as _get_model_onnx_cache_dir
+
+
 def get_onnx_cache_dir() -> Path:
-    base = Path(os.path.expanduser("~")) / ".cache" / "semantix" / "onnx"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+    return _get_model_onnx_cache_dir()
 
 
 def _cache_file_path(model_name: str, variant: str, revision: Optional[str] = None) -> Path:

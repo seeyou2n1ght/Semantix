@@ -6,6 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config.model_config import (
     CPU_LIGHT_PROFILE,
     GPU_M3_PROFILE,
+    get_hf_cache_dir,
     resolve_model_profile,
     reranker_load_options,
     embedding_load_options,
@@ -48,6 +49,7 @@ def download_models(token=None, use_mirror=True, profile=None, include_reranker=
 
     print(
         f">>> 目标设备: {preferred_device} | 模型档位: {resolved_profile.name} "
+        f"| 缓存目录: {get_hf_cache_dir()} "
         f"| 向量模型: {embed_model} | 精排模型: {rerank_model if include_reranker else '跳过 (--skip-reranker)'}"
     )
 

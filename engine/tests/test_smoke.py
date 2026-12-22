@@ -18,9 +18,9 @@ def test_health_endpoint():
     assert response.status_code == 200
     data = response.json()
     assert data["status"] in ["ok", "loading"]
-    assert data["api_version"] == "2"
-    assert data["index_version"] == "2"
-    assert data["engine_version"] == "0.16.0"
+    assert data["api_version"] == "1"
+    assert data["index_version"] == "1"
+    assert data["engine_version"] == "0.17.0"
     assert "continuous_idf" in data["capabilities"]
     assert "query_mode" in data["capabilities"]
     assert "note_scan_batch" in data["capabilities"]

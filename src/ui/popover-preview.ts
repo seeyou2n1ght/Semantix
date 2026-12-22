@@ -1,7 +1,8 @@
-import { findSourceLines } from '../utils/source-location';
+import { resolveFocusedPreview } from '../utils/source-location';
 import { App, TFile, Keymap, HoverParent, setIcon } from 'obsidian';
 import { RadarCardItem } from '../api/types';
 import { t } from '../i18n/helpers';
+import { renderHighlightedText } from './highlight';
 
 export class PopoverPreview {
     private popoverEl: HTMLElement | null = null;
@@ -146,9 +147,17 @@ export class PopoverPreview {
             });
         }
 
-        // 2. 来源片段；唯一匹配当前文件时再扩展为所在段落
+        // 2. 来源片段：默认仅聚焦核心命中段落并高亮关键词，支持按需展开前后上下文
         const body = this.popoverEl.createDiv({ cls: "semantix-popover-body" });
-        const textEl = body.createEl("p", { text: item.snippet, cls: "semantix-popover-text" });
+        const beforeContextEl = body.createEl("p", { cls: "semantix-popover-context is-hidden" });
+        const textEl = body.createEl("p", { cls: "semantix-popover-text" });
+        renderHighlightedText(textEl, item.focus_text || item.snippet, item.matched_terms || []);
+        const afterContextEl = body.createEl("p", { cls: "semantix-popover-context is-hidden" });
+        const contextToggleBtn = body.createEl("button", {
+            cls: "semantix-popover-context-toggle is-hidden",
+            text: t('POPOVER_EXPAND_CONTEXT'),
+            attr: { type: "button" }
+        });
 
         const rect = targetEl.getBoundingClientRect();
 
@@ -158,20 +167,27 @@ export class PopoverPreview {
                 app.vault.cachedRead(file).then((rawText) => {
                     if (!this.popoverEl || !this.popoverEl.contains(textEl)) return;
                     const source = item.source_text || item.snippet.replace(/^\.\.\.|\.\.\.$/g, '').trim();
-                    const location = findSourceLines(rawText, source);
-                    if (!location) return;
-                    const lines = rawText.split(/\r?\n/);
-                    let heading = '';
-                    for (let i = 0; i <= location.start; i++) {
-                        const match = lines[i]?.match(/^#{1,6}\s+(.+)$/);
-                        if (match?.[1]) heading = match[1].trim();
+                    const preview = resolveFocusedPreview(rawText, source, item.focus_text);
+                    if (!preview) return;
+                    if (preview.heading && headingEl) headingEl.setText(` › ${preview.heading}`);
+                    renderHighlightedText(textEl, preview.focusText, item.matched_terms || []);
+
+                    const hasBefore = Boolean(preview.beforeContext);
+                    const hasAfter = Boolean(preview.afterContext);
+                    if (hasBefore || hasAfter) {
+                        if (hasBefore) beforeContextEl.setText(preview.beforeContext);
+                        if (hasAfter) afterContextEl.setText(preview.afterContext);
+                        let expanded = false;
+                        contextToggleBtn.removeClass('is-hidden');
+                        contextToggleBtn.addEventListener("click", (e: MouseEvent) => {
+                            e.stopPropagation();
+                            expanded = !expanded;
+                            if (hasBefore) beforeContextEl.toggleClass('is-hidden', !expanded);
+                            if (hasAfter) afterContextEl.toggleClass('is-hidden', !expanded);
+                            contextToggleBtn.setText(expanded ? t('POPOVER_COLLAPSE_CONTEXT') : t('POPOVER_EXPAND_CONTEXT'));
+                            this.positionNear(rect);
+                        });
                     }
-                    if (heading && headingEl) headingEl.setText(` › ${heading}`);
-                    let start = location.start;
-                    let end = location.end;
-                    while (start > 0 && lines[start - 1]?.trim()) start--;
-                    while (end + 1 < lines.length && lines[end + 1]?.trim()) end++;
-                    textEl.setText(lines.slice(start, end + 1).join('\n').trim());
                     this.positionNear(rect);
                 }).catch(() => {
                     // ignore

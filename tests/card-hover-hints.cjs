@@ -29,7 +29,9 @@ class Element {
     add(child) { this.children.push(child); return child; }
     setAttribute(name, value) { this.attributes[name] = value; }
     addEventListener(name, callback) { this.listeners[name] = callback; }
-    empty() { this.children = []; }
+    empty() { this.children = []; this.text = ''; }
+    setText(value) { this.text = value; }
+    appendText(value) { this.text += value; }
     removeClass() {}
     addClass() {}
     getBoundingClientRect() { return { left: 500, right: 700, top: 20 }; }
@@ -52,9 +54,11 @@ for (const locale of [en, zh]) {
 
 const document = { body: new Element() };
 const window = { innerHeight: 800 };
+const highlightMod = load('src/ui/highlight.ts');
 const modules = {
     obsidian: { ItemView: class {}, Keymap: { isModifier: () => false } },
-    '../i18n/helpers': { t: key => en[key] || key }
+    '../i18n/helpers': { t: key => en[key] || key },
+    './highlight': highlightMod
 };
 const { RadarView } = load('src/ui/radar-view.ts', modules);
 const view = Object.create(RadarView.prototype);
@@ -89,7 +93,7 @@ card.listeners.keydown({ key: 'Enter', shiftKey: true, preventDefault() {} });
 assert.equal(opened.shiftKey, true);
 
 const { PopoverPreview } = load('src/ui/popover-preview.ts', {
-    ...modules, '../utils/source-location': { findSourceLines: () => null }
+    ...modules, '../utils/source-location': { resolveFocusedPreview: () => null }
 }, { document, window });
 const preview = new PopoverPreview();
 let previewOpened;

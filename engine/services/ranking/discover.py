@@ -11,9 +11,9 @@ logger = logging.getLogger("semantix")
 
 class DiscoverRanker:
     """
-    Discover 意外关联流精排器 (v1 最小可行闭环)：
-    Relevance Gate + Related 互斥 + 相似度惩罚 + MMR 多样性打散。
-    确保“足够相关、不重复、且发现结果内部保持多样性”。
+    Discover 意外关联流精排器：
+    硬排除已直接建链与 Related 已选笔记，结合相关性底线、与 Related 的语义距离惩罚、
+    非 Hub 2-hop 共同引用与稀有标签桥梁奖励，以及 MMR 多样性打散（完全不依赖目录层级假设）。
     """
 
     @staticmethod
@@ -25,7 +25,6 @@ class DiscoverRanker:
         min_relevance: Optional[float] = None,
         hard_duplicate_threshold: float = ranking_config.DISCOVER_HARD_DUPLICATE_THRESHOLD,
         alpha_related_penalty: float = ranking_config.DISCOVER_ALPHA_RELATED_PENALTY,
-        beta_known_relation_penalty: float = ranking_config.DISCOVER_BETA_KNOWN_RELATION_PENALTY,
         mmr_lambda: float = ranking_config.DISCOVER_DEFAULT_MMR_LAMBDA,
         is_reranked: bool = True,
     ) -> List[CandidateFeatures]:
@@ -62,9 +61,11 @@ class DiscoverRanker:
         for feat in all_features:
             if feat.candidate.path in excluded_paths:
                 continue
+            # 已直接双链的笔记属于 Related / 原生反链范畴，硬排除出 Discover
+            if feat.is_direct_link:
+                continue
 
             # 2. Relevance Gate：相关性硬门槛 (新颖度绝不能补偿不相关)
-            # 使用已计算好的综合相关度或语义分
             relevance = feat.relevance_score if feat.relevance_score > 0 else (
                 0.5 * feat.rerank_norm + 0.5 * feat.semantic_norm
             )
@@ -92,26 +93,18 @@ class DiscoverRanker:
             if max_sim >= hard_duplicate_threshold:
                 continue
 
-            # 5. 计算 Discover 分数：Relevance - 惩罚 (Related重复度/已知关系) + 奖励 (概念与跨域桥梁)
-            known_relation = 0.0
-            if feat.is_direct_link:
-                known_relation += 1.0
-            if feat.is_same_folder:
-                known_relation += 0.5
-
+            # 5. 计算 Discover 分数：Relevance - Related 重复度惩罚 + 拓扑/稀有标签桥梁奖励
             bridge_bonus = 0.0
-            # 2-hop 共同引用桥梁：非直接双链，但双方共同引用核心概念节点
-            if feat.shared_links_count > 0 and not feat.is_direct_link:
+            if feat.shared_links_count > 0:
                 bridge_bonus += min(
                     ranking_config.DISCOVER_BRIDGE_SHARED_LINKS_MAX,
                     ranking_config.DISCOVER_BRIDGE_SHARED_LINKS_UNIT * feat.shared_links_count,
                 )
 
-            # 跨目录共享专有标签桥梁
-            if feat.is_cross_folder_shared_tag:
+            if feat.rare_shared_tags_count > 0:
                 bridge_bonus += min(
-                    ranking_config.DISCOVER_BRIDGE_CROSS_TAG_MAX,
-                    ranking_config.DISCOVER_BRIDGE_CROSS_TAG_UNIT * feat.tag_overlap,
+                    ranking_config.DISCOVER_BRIDGE_RARE_TAG_MAX,
+                    ranking_config.DISCOVER_BRIDGE_RARE_TAG_UNIT * feat.rare_shared_tags_count,
                 )
 
             feat.bridge_score = bridge_bonus
@@ -119,7 +112,6 @@ class DiscoverRanker:
             base_discover_score = (
                 relevance
                 - alpha_related_penalty * max_sim
-                - beta_known_relation_penalty * known_relation
                 + bridge_bonus
             )
             feat.discover_score = min(1.0, max(0.01, base_discover_score))

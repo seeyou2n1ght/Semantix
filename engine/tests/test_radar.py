@@ -69,7 +69,6 @@ def test_related_and_discover_mutual_exclusivity():
             rerank_norm=rc.semantic_score,
             lexical_norm=0.5,
             is_direct_link=False,
-            is_same_folder=False,
             tag_overlap=0,
         )
         candidates.append(feat)
@@ -174,19 +173,19 @@ def test_related_relevance_rejection_gate():
 
     feat_low = CandidateFeatures(
         candidate=c_low, semantic_norm=0.2, rerank_norm=0.2, lexical_norm=0.0,
-        is_direct_link=False, is_same_folder=False, tag_overlap=0
+        is_direct_link=False, tag_overlap=0
     )
-    # relevance = 0.50 * 0.30 + 0.35 * 0.30 = 0.255 (满足 >= 0.22 豁免，但不满足 >= 0.35)
+    # relevance = 0.50 * 0.36 + 0.35 * 0.36 = 0.306 (满足 >= 0.30 豁免，但不满足 >= 0.35)
     feat_direct = CandidateFeatures(
         candidate=c_direct, semantic_norm=0.36, rerank_norm=0.36, lexical_norm=0.0,
-        is_direct_link=True, is_same_folder=False, tag_overlap=0
+        is_direct_link=True, tag_overlap=0
     )
 
     # 仅低分候选时被全部拒答，返回空列表
     res1 = RelatedRanker.rank([feat_low], top_k=2)
     assert len(res1) == 0
 
-    # 直接链接候选超过豁免门槛 (0.22) 时被成功保留
+    # 直接链接候选超过豁免门槛 (0.30) 时被成功保留
     res2 = RelatedRanker.rank([feat_low, feat_direct], top_k=2)
     assert len(res2) == 1
     assert res2[0].candidate.path == "direct.md"
@@ -218,13 +217,13 @@ def test_new_label_resolver_single_badge():
     )
     feat = CandidateFeatures(
         candidate=c, semantic_norm=0.8, rerank_norm=0.8, lexical_norm=0.0,
-        is_direct_link=False, is_same_folder=False, tag_overlap=0,
-        is_title_mentioned=True, is_cross_domain=True
+        is_direct_link=False, tag_overlap=1,
+        is_title_mentioned=True,
     )
     feat.relevance_score = 0.85
 
     labels = LabelResolver.resolve_related_labels(feat)
-    # 仲裁优先级：MISSING_LINK 优于 CROSS_DOMAIN，且严格只返回 1 个徽章
+    # 仲裁优先级：MISSING_LINK 优于 TOPIC_TAG，且严格只返回 1 个徽章
     assert len(labels) == 1
     assert labels[0] == "MISSING_LINK"
 
@@ -236,7 +235,7 @@ def test_relative_scores_do_not_emit_deep_echo_label():
         semantic_score=0.8, lexical_score=0.0, matched_chunk_index=0,
         tags=[], links=["somewhere.md"], full_path="Notes > Paraphrase"
     )
-    feat = CandidateFeatures(c, 0.8, 0.8, 0.0, False, False, 0)
+    feat = CandidateFeatures(c, 0.8, 0.8, 0.0, False, 0)
     feat.relevance_score = 0.8
     feat.discover_score = 0.8
     assert "DEEP_ECHO" not in LabelResolver.resolve_related_labels(feat)

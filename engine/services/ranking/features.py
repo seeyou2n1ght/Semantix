@@ -1,6 +1,6 @@
 import os
 import re
-from typing import List, Optional
+from typing import List, Optional, Set
 from services.retrieval_service import RetrievalCandidate
 from services.ranking.normalizer import ScoreNormalizer
 
@@ -16,12 +16,10 @@ class CandidateFeatures:
         rerank_norm: float,
         lexical_norm: float,
         is_direct_link: bool,
-        is_same_folder: bool,
         tag_overlap: int,
         shared_links_count: int = 0,
-        is_cross_folder_shared_tag: bool = False,
+        rare_shared_tags_count: int = 0,
         is_title_mentioned: bool = False,
-        is_cross_domain: bool = False,
         is_island: bool = False,
         concept_bridge_target: Optional[str] = None,
     ):
@@ -30,12 +28,10 @@ class CandidateFeatures:
         self.rerank_norm = rerank_norm
         self.lexical_norm = lexical_norm
         self.is_direct_link = is_direct_link
-        self.is_same_folder = is_same_folder
         self.tag_overlap = tag_overlap
         self.shared_links_count = shared_links_count
-        self.is_cross_folder_shared_tag = is_cross_folder_shared_tag
+        self.rare_shared_tags_count = rare_shared_tags_count
         self.is_title_mentioned = is_title_mentioned
-        self.is_cross_domain = is_cross_domain
         self.is_island = is_island
         self.concept_bridge_target = concept_bridge_target
 
@@ -58,6 +54,8 @@ class FeatureBuilder:
         current_links: Optional[List[str]] = None,
         rerank_scores: Optional[List[float]] = None,
         query_text: Optional[str] = None,
+        hub_targets: Optional[Set[str]] = None,
+        rare_tags: Optional[Set[str]] = None,
     ) -> List[CandidateFeatures]:
         """Build features from aligned scores; RadarPipeline validates reranker output."""
         if not candidates:
@@ -69,8 +67,8 @@ class FeatureBuilder:
             raw_lexicals, [c.lexical_evidence_strength for c in candidates],
         )
 
-        current_dir = os.path.dirname(current_path).replace("\\", "/").strip("/") if current_path else None
         current_tags_set = {t.lstrip("#").lower() for t in (current_tags or []) if t}
+        hub_set = hub_targets or set()
 
         # 构造规范化路径集合与未解析别名集合，仅对不含路径的别名回退至 basename
         def _norm_path(p: str) -> str:
@@ -92,7 +90,7 @@ class FeatureBuilder:
 
         for i, c in enumerate(candidates):
             sem_norm = ScoreNormalizer.normalize_cosine(c.semantic_score)
-            
+
             # 如果有精排得分，使用精排归一化；否则回退为语义分
             if rerank_scores is not None:
                 rr_norm = ScoreNormalizer.normalize_rerank_logit(rerank_scores[i])
@@ -125,12 +123,18 @@ class FeatureBuilder:
                 )
                 is_linked = linked_forward or linked_backward
 
-            # 2-hop 共同引用桥梁检测：无直接链接，但双方共同链接了同一篇核心概念笔记
+            # 2-hop 共同引用桥梁检测：无直接链接，且剔除高频通用 Hub 节点
             shared_links = 0
             concept_bridge_target: Optional[str] = None
             if not is_linked and (curr_links_norm or curr_links_unresolved):
-                norm_shared = curr_links_norm & cand_links_norm
-                unresolved_shared = curr_links_unresolved & cand_links_unresolved
+                norm_shared = {
+                    t for t in (curr_links_norm & cand_links_norm)
+                    if t not in hub_set and _base_name(t) not in hub_set
+                }
+                unresolved_shared = {
+                    t for t in (curr_links_unresolved & cand_links_unresolved)
+                    if t not in hub_set
+                }
                 shared_links = max(len(norm_shared), len(unresolved_shared))
                 if norm_shared:
                     first_shared = sorted(list(norm_shared))[0]
@@ -138,20 +142,14 @@ class FeatureBuilder:
                 elif unresolved_shared:
                     concept_bridge_target = sorted(list(unresolved_shared))[0]
 
-            # 同目录与跨顶层目录（跨域）判断
-            item_dir = os.path.dirname(c.path).replace("\\", "/").strip("/")
-            is_same_dir = bool(current_dir and item_dir and current_dir == item_dir)
-            is_cross_domain = False
-            if current_dir and item_dir and not is_same_dir:
-                curr_tld = current_dir.split("/")[0]
-                cand_tld = item_dir.split("/")[0]
-                if curr_tld and cand_tld and curr_tld != cand_tld:
-                    is_cross_domain = True
-
-            # 标签重叠与跨目录稀有标签检测（统一去除 # 前缀并忽略大小写）
+            # 标签重叠与稀有标签检测（与目录结构解耦，统一去除 # 前缀并忽略大小写）
             cand_tags_set = {t.lstrip("#").lower() for t in (c.tags or []) if t}
-            shared_tags = len(current_tags_set & cand_tags_set)
-            is_cross_dir_tag = bool(not is_same_dir and shared_tags > 0)
+            shared_tag_set = current_tags_set & cand_tags_set
+            shared_tags = len(shared_tag_set)
+            if rare_tags is not None:
+                rare_shared_tags = len(shared_tag_set & rare_tags)
+            else:
+                rare_shared_tags = shared_tags
 
             # 潜在双链检测 (正文出现标题，但未用 [[]] 包裹且未直接建链；ASCII 标题强制词边界防子串误报)
             is_title_mentioned = False
@@ -176,12 +174,10 @@ class FeatureBuilder:
                 rerank_norm=rr_norm,
                 lexical_norm=lex_norm,
                 is_direct_link=is_linked,
-                is_same_folder=is_same_dir,
                 tag_overlap=shared_tags,
                 shared_links_count=shared_links,
-                is_cross_folder_shared_tag=is_cross_dir_tag,
+                rare_shared_tags_count=rare_shared_tags,
                 is_title_mentioned=is_title_mentioned,
-                is_cross_domain=is_cross_domain,
                 is_island=is_island,
                 concept_bridge_target=concept_bridge_target,
             )

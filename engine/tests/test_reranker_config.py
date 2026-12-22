@@ -173,14 +173,14 @@ def test_is_model_cached_requires_config_and_weights(monkeypatch, tmp_path):
     monkeypatch.setattr(
         huggingface_hub,
         "try_to_load_from_cache",
-        lambda repo_id, filename, revision=None: str(cfg_file) if filename == "config.json" else None,
+        lambda repo_id, filename, revision=None, cache_dir=None: str(cfg_file) if filename == "config.json" else None,
     )
     assert is_model_cached("BAAI/bge-reranker-base") is False
 
     monkeypatch.setattr(
         huggingface_hub,
         "try_to_load_from_cache",
-        lambda repo_id, filename, revision=None: (
+        lambda repo_id, filename, revision=None, cache_dir=None: (
             str(cfg_file) if filename == "config.json"
             else (str(weight_file) if filename == "model.safetensors" else None)
         ),

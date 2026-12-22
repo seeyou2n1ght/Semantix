@@ -38,7 +38,8 @@ pnpm-debug.log*
 .vscode/
 *.iml
 
-# Vector Database & Storage
+# Vector Database, Models & Storage
+engine/models/
 semantix.db/
 semantix_lance/
 engine/semantix_lance/

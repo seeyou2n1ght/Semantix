@@ -13,6 +13,7 @@ from storage.lancedb_storage import LanceDBStorage
 from storage.arrow_rows import recall_rows
 from services.graph_service import vault_graph_service
 from config import ranking_config
+from services.ranking.snippet_focus import truncate_snippet
 
 logger = logging.getLogger("semantix")
 _RECALL_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="semantix-recall")
@@ -86,28 +87,9 @@ class RetrievalService:
     def __init__(self, storage: LanceDBStorage):
         self.storage = storage
 
-    def _truncate_snippet(self, text: str, max_length: int = 200) -> str:
-        if not text:
-            return ""
-        if len(text) <= max_length:
-            return text
-        last_space = text.rfind(" ", max_length - 50, max_length)
-        if last_space > 0:
-            return text[:last_space].strip()
-        return text[:max_length].strip()
-
     def _create_snippet(self, parent_text: str, child_text: str) -> str:
-        if child_text and child_text in parent_text:
-            start_idx = parent_text.find(child_text)
-            snip_start = max(0, start_idx - 30)
-            snip_end = min(len(parent_text), start_idx + len(child_text) + 50)
-            snippet = parent_text[snip_start:snip_end].strip()
-            if snip_start > 0:
-                snippet = "..." + snippet
-            if snip_end < len(parent_text):
-                snippet = snippet + "..."
-            return snippet
-        return self._truncate_snippet(parent_text)
+        target = child_text.strip() if child_text and child_text.strip() else parent_text
+        return truncate_snippet(target)
 
     @staticmethod
     def _apply_doc_diversity_guard(

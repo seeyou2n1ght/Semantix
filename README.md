@@ -5,9 +5,9 @@
 Semantix runs beside your editor and surfaces two streams from your own vault—powered entirely by local models on your machine:
 
 - **Related**: Notes most directly relevant to what you are writing or searching right now.
-- **Discover**: Relevant yet diverse notes from other topics or folders to spark unexpected connections.
+- **Discover**: Unlinked, semantically distinct notes and 2-hop concept bridges (directory-structure agnostic) to spark unexpected connections.
 
-> Version: `v0.16.0` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
+> Version: `v0.17.0` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
 
 ---
 
@@ -53,6 +53,8 @@ uv run python main.py
 
 ### 2. Install the Obsidian Plugin
 
+- **From Obsidian Community Plugins (Recommended)**: Open Obsidian **Settings → Community plugins → Browse**, search for **Semantix**, then click **Install** and **Enable**.
+  > Note: Obsidian Community Plugins only installs the plugin assets (`main.js`, `manifest.json`, `styles.css`). You still need the local `engine/` folder (via `git clone` or downloading the repository archive) or a private remote engine URL.
 - **From Releases**: Download `main.js`, `manifest.json`, and `styles.css` from [GitHub Releases](https://github.com/seeyou2n1ght/Semantix/releases) into `<YourVault>/.obsidian/plugins/semantix/`, then enable **Semantix** in Obsidian Community Plugins.
 - **From Source**: Run `npm ci && npm run build`, then copy `main.js`, `manifest.json`, and `styles.css` into your vault's plugin folder.
 
@@ -80,6 +82,7 @@ Daily options live in Obsidian Settings. For custom deployments or remote engine
 | `SEMANTIX_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` only on a trusted LAN with a token). |
 | `SEMANTIX_PORT` | `8000` | HTTP server port. |
 | `SEMANTIX_DB_PATH` | `engine/semantix_lance` | Directory for the LanceDB index and lexical stats. |
+| `SEMANTIX_MODELS_DIR` | `engine/models` | Directory for local HuggingFace model weights (`hub/`) and fused ONNX graphs (`onnx/`). |
 | `SEMANTIX_API_TOKEN` | *(empty)* | Shared secret required in `X-Semantix-Token` on all requests (recommended for remote engines). |
 | `SEMANTIX_ALLOWED_ORIGINS` | `app://obsidian.md,capacitor://localhost,http://localhost` | Comma-separated CORS origins. |
 | `SEMANTIX_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
@@ -99,7 +102,7 @@ Daily options live in Obsidian Settings. For custom deployments or remote engine
 
 ## Troubleshooting
 
-- **First run seems slow**: Model weights are downloading to your local Hugging Face cache. Run `cd engine && uv run python scripts/download_models.py` once to see progress directly.
+- **First run seems slow**: Model weights are downloading to `engine/models/hub/` (overridable via `SEMANTIX_MODELS_DIR`). Run `cd engine && uv run python scripts/download_models.py` once to see progress directly.
 - **"Index rebuild required" banner**: Appears when upgrading from `0.13.x` to `0.14.0` on a GPU or switching model profiles. Follow the two-step rebuild prompt in **Settings → Semantix**.
 - **Disk usage grew after rebuilds or bulk edits**: Open **Settings → Semantix → Advanced & Maintenance → Storage Maintenance** and click **Optimize storage** to safely prune old snapshots and report the reclaimed space.
 

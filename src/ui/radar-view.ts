@@ -3,7 +3,10 @@ import SemantixPlugin, { IndexingState } from '../main';
 import { RadarCardItem } from '../api/types';
 import { t } from '../i18n/helpers';
 import { PopoverPreview } from './popover-preview';
-import { findSourceLines } from '../utils/source-location';
+import { findFocusedSourceLines } from '../utils/source-location';
+import { renderHighlightedText } from './highlight';
+
+const DISCOVER_COLLAPSED_STORAGE_KEY = 'semantix-discover-collapsed';
 
 export const WHISPERER_VIEW_TYPE = "semantix-whisperer-view";
 export const RADAR_VIEW_TYPE = WHISPERER_VIEW_TYPE;
@@ -34,7 +37,9 @@ export class RadarView extends ItemView implements HoverParent {
     private relatedHeaderEl!: HTMLElement;
     private relatedContainerEl!: HTMLElement;
     private discoverSectionEl!: HTMLElement;
+    private discoverToggleBtnEl!: HTMLButtonElement;
     private discoverContainerEl!: HTMLElement;
+    private isDiscoverCollapsed = false;
     private popoverPreview: PopoverPreview;
 
     constructor(leaf: WorkspaceLeaf, plugin: SemantixPlugin) {
@@ -178,18 +183,35 @@ export class RadarView extends ItemView implements HoverParent {
             cls: "semantix-empty-text"
         });
 
-        // 2. Discover 区域 (默认折叠，仅在有跨界发现结果时展开)
+        // 2. Discover 区域 (默认折叠，仅在有跨界发现结果时展开；支持用户记忆折叠状态)
+        this.isDiscoverCollapsed = this.loadDiscoverCollapsedState();
         this.discoverSectionEl = this.contentAreaEl.createDiv({ cls: "semantix-section is-hidden" });
-        this.discoverSectionEl.createDiv({
+        const discoverHeaderRow = this.discoverSectionEl.createDiv({ cls: "semantix-section-header-row" });
+        discoverHeaderRow.createDiv({
             cls: "semantix-section-header",
             text: t('STREAM_DISCOVER_TITLE'),
             attr: { "aria-label": t('STREAM_DISCOVER_TOOLTIP') }
+        });
+        this.discoverToggleBtnEl = discoverHeaderRow.createEl("button", {
+            cls: "semantix-section-toggle",
+            text: this.isDiscoverCollapsed ? "▸" : "▾",
+            attr: {
+                type: "button",
+                "aria-label": t('DISCOVER_TOGGLE_COLLAPSE'),
+                "aria-expanded": String(!this.isDiscoverCollapsed),
+            }
+        });
+        this.discoverToggleBtnEl.addEventListener("click", () => {
+            this.isDiscoverCollapsed = !this.isDiscoverCollapsed;
+            this.saveDiscoverCollapsedState(this.isDiscoverCollapsed);
+            this.applyDiscoverCollapseState();
         });
         this.discoverContainerEl = this.discoverSectionEl.createDiv({ cls: "semantix-card-list" });
         this.discoverContainerEl.createEl("p", {
             text: t('DISCOVER_INITIAL'),
             cls: "semantix-empty-text"
         });
+        this.applyDiscoverCollapseState();
 
         this.updateStatus(this.plugin.getConnectionStatus());
 
@@ -201,6 +223,31 @@ export class RadarView extends ItemView implements HoverParent {
 
     async onClose() {
         this.popoverPreview.destroy();
+    }
+
+    private loadDiscoverCollapsedState(): boolean {
+        try {
+            const raw: unknown = this.plugin.app?.loadLocalStorage?.(DISCOVER_COLLAPSED_STORAGE_KEY);
+            return raw === true || raw === 'true';
+        } catch {
+            return false;
+        }
+    }
+
+    private saveDiscoverCollapsedState(collapsed: boolean): void {
+        try {
+            this.plugin.app?.saveLocalStorage?.(DISCOVER_COLLAPSED_STORAGE_KEY, collapsed);
+        } catch {
+            // ignore storage errors
+        }
+    }
+
+    private applyDiscoverCollapseState(): void {
+        this.discoverContainerEl?.toggleClass('is-hidden', this.isDiscoverCollapsed);
+        if (this.discoverToggleBtnEl) {
+            this.discoverToggleBtnEl.setText(this.isDiscoverCollapsed ? '▸' : '▾');
+            this.discoverToggleBtnEl.setAttribute('aria-expanded', String(!this.isDiscoverCollapsed));
+        }
     }
 
     public setSearchInputValue(value: string): void {
@@ -420,34 +467,7 @@ export class RadarView extends ItemView implements HoverParent {
     private renderHighlightedSnippet(container: HTMLElement, snippet: string, keywords: string[]) {
         const displayText = this.cleanSnippetForDisplay(snippet);
         const p = container.createEl("p", { cls: "semantix-card-snippet" });
-        if (!keywords || keywords.length === 0) {
-            p.setText(displayText);
-            return;
-        }
-
-        const escaped = [...new Set(keywords)]
-            .filter(k => k.length >= 2)
-            .sort((a, b) => b.length - a.length)
-            .map(k => {
-                const left = /^[a-zA-Z0-9_]/.test(k) ? '(?<![a-zA-Z0-9_])' : '';
-                const right = /[a-zA-Z0-9_]$/.test(k) ? '(?![a-zA-Z0-9_])' : '';
-                return left + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + right;
-            });
-        if (!escaped.length) {
-            p.setText(displayText);
-            return;
-        }
-        const regex = new RegExp(`(${escaped.join('|')})`, 'gi');
-        const parts = displayText.split(regex);
-
-        for (const [index, part] of parts.entries()) {
-            if (!part) continue;
-            if (index % 2 === 1) {
-                p.createEl("mark", { cls: "semantix-highlight", text: part });
-            } else {
-                p.appendText(part);
-            }
-        }
+        renderHighlightedText(p, displayText, keywords);
     }
 
     private renderCardList(container: HTMLElement, items: RadarCardItem[], emptyText: string) {
@@ -459,6 +479,7 @@ export class RadarView extends ItemView implements HoverParent {
                 item.title,
                 item.snippet,
                 item.source_text ?? '',
+                item.focus_text ?? '',
                 item.labels ?? [],
                 item.matched_terms ?? [],
             ]),
@@ -605,19 +626,7 @@ export class RadarView extends ItemView implements HoverParent {
             case 'MISSING_LINK': return t('LABEL_MISSING_LINK');
             case 'ISLAND_WAKE': return t('LABEL_ISLAND_WAKE');
             case 'CONCEPT_BRIDGE': return t('LABEL_CONCEPT_BRIDGE');
-            case 'CROSS_DOMAIN': return t('LABEL_CROSS_DOMAIN');
-            case 'DEEP_ECHO': return t('LABEL_DEEP_ECHO');
             case 'TOPIC_TAG': return t('LABEL_TOPIC_TAG');
-            case 'SAME_FOLDER': return t('LABEL_SAME_FOLDER');
-            case 'SHARED_TAGS': return t('LABEL_SHARED_TAGS');
-            case 'KEYWORD_MATCH': return t('LABEL_KEYWORD_MATCH');
-            case 'DEEP_SEMANTIC': return t('LABEL_DEEP_SEMANTIC');
-            case 'CROSS_TOPIC': return t('LABEL_CROSS_TOPIC');
-            case 'CROSS_FOLDER': return t('LABEL_CROSS_FOLDER');
-            case 'UNLINKED': return t('LABEL_UNLINKED');
-            case 'SERENDIPITY': return t('LABEL_SERENDIPITY');
-            case 'RELEVANT': return t('LABEL_RELEVANT');
-            case 'SHARED_CONCEPT': return t('LABEL_SHARED_CONCEPT');
             default: return code;
         }
     }
@@ -664,7 +673,7 @@ export class RadarView extends ItemView implements HoverParent {
             const editor = leaf.view.editor;
             editor.focus();
             const source = item.source_text || item.snippet.replace(/^\.\.\.|\.\.\.$/g, '').trim();
-            const location = findSourceLines(editor.getValue(), source);
+            const location = findFocusedSourceLines(editor.getValue(), source, item.focus_text);
             if (location) {
                 editor.setCursor({ line: location.start, ch: 0 });
                 editor.scrollIntoView({ from: { line: location.start, ch: 0 },

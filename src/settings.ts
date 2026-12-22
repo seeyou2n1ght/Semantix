@@ -791,18 +791,6 @@ export class SemantixSettingTab extends PluginSettingTab {
         this.debounceSettingEl.toggleClass('is-disabled', !(this.plugin.settings.autoTrigger ?? true));
 
         new Setting(card)
-            .setName(t('MMR_LAMBDA_NAME'))
-            .setDesc(t('MMR_LAMBDA_DESC'))
-            .addSlider(slider => slider
-                .setLimits(0.2, 0.9, 0.05)
-                .setValue(this.plugin.settings.mmrLambda ?? 0.65)
-                .setDynamicTooltip()
-                .onChange(async (val) => {
-                    this.plugin.settings.mmrLambda = val;
-                    await this.plugin.onSearchSettingChanged('mmrLambda');
-                }));
-
-        new Setting(card)
             .setName(t('SYNC_INTERVAL_SEC_NAME'))
             .setDesc(t('SYNC_INTERVAL_SEC_DESC'))
             .addText(text => text

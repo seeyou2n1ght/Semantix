@@ -1,7 +1,32 @@
-"""Shared model profiles, identity, and inference bounds (SSOT)."""
+"""Shared model profiles, cache paths, identity, and inference bounds (SSOT)."""
 from dataclasses import dataclass
 import os
+from pathlib import Path
 from typing import Any, Dict, Optional
+
+_ENGINE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def get_models_root_dir() -> Path:
+    """Return the root directory for local model & ONNX caches (default: engine/models)."""
+    raw = os.getenv("SEMANTIX_MODELS_DIR", "").strip()
+    base = Path(raw).expanduser() if raw else (_ENGINE_ROOT / "models")
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def get_hf_cache_dir() -> Path:
+    """Return the HuggingFace Hub cache directory under engine/models/hub."""
+    hub_dir = get_models_root_dir() / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    return hub_dir
+
+
+def get_onnx_cache_dir() -> Path:
+    """Return the ONNX Runtime fused graph cache directory under engine/models/onnx."""
+    onnx_dir = get_models_root_dir() / "onnx"
+    onnx_dir.mkdir(parents=True, exist_ok=True)
+    return onnx_dir
 
 GPU_M3_EMBEDDING_MODEL = "BAAI/bge-m3"
 CPU_LIGHT_EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
@@ -32,7 +57,7 @@ class ModelProfile:
     @property
     def profile_version(self) -> str:
         short_embed = self.embedding_model.split("/")[-1]
-        return f"{self.name}:{short_embed}:{self.embedding_dim}:v2"
+        return f"{self.name}:{short_embed}:{self.embedding_dim}:v1"
 
 
 GPU_M3_PROFILE = ModelProfile(
@@ -162,10 +187,12 @@ def is_model_cached(model_name: str, revision: Optional[str] = None) -> bool:
     try:
         from huggingface_hub import try_to_load_from_cache
 
+        cache_dir = str(get_hf_cache_dir())
         config_path = try_to_load_from_cache(
             repo_id=model_name,
             filename="config.json",
             revision=revision,
+            cache_dir=cache_dir,
         )
         if not isinstance(config_path, str) or not os.path.isfile(config_path):
             return False
@@ -174,6 +201,7 @@ def is_model_cached(model_name: str, revision: Optional[str] = None) -> bool:
                 repo_id=model_name,
                 filename=weight_file,
                 revision=revision,
+                cache_dir=cache_dir,
             )
             if isinstance(weight_path, str) and os.path.isfile(weight_path):
                 return True
@@ -183,7 +211,10 @@ def is_model_cached(model_name: str, revision: Optional[str] = None) -> bool:
 
 
 def embedding_load_options(model: str, device: str = "cpu", use_fp16: bool = False) -> Dict[str, Any]:
-    options: Dict[str, Any] = {"trust_remote_code": False}
+    options: Dict[str, Any] = {
+        "trust_remote_code": False,
+        "cache_folder": str(get_hf_cache_dir()),
+    }
     model_kwargs: Dict[str, Any] = {}
     if device != "cpu" and use_fp16:
         import torch
@@ -194,7 +225,11 @@ def embedding_load_options(model: str, device: str = "cpu", use_fp16: bool = Fal
 
 
 def reranker_load_options(model: str, device: str = "cpu", use_fp16: bool = False) -> Dict[str, Any]:
-    options: Dict[str, Any] = {"max_length": RERANKER_MAX_LENGTH, "trust_remote_code": False}
+    options: Dict[str, Any] = {
+        "max_length": RERANKER_MAX_LENGTH,
+        "trust_remote_code": False,
+        "cache_folder": str(get_hf_cache_dir()),
+    }
     model_kwargs: Dict[str, Any] = {}
     if model == DEFAULT_RERANKER_MODEL:
         options["revision"] = DEFAULT_RERANKER_REVISION
