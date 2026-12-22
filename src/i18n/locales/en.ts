@@ -209,6 +209,7 @@ export default {
     INDEX_UNVERIFIED: "Index consistency not verified; check or update Engine and rebuild",
     INDEX_SYNC_PENDING: "Pending sync: {{count}}",
     SEARCH_PARTIAL: "Partial results — the rest of the note is still being scanned.",
+    SEARCH_REFINING: "Showing fast recall — refining ranking…",
     MATCH_POSITION_UNAVAILABLE: "Note opened. The matching passage has changed or occurs more than once.",
     SCAN_STOP: "Stop scan",
     SCAN_CANCELLED: "Scan stopped. Shown results are incomplete or from the previous search.",

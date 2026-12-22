@@ -21,6 +21,7 @@ This file records durable decisions and their trade-offs. Current implementation
 | ADR-0013 | Reconcile indexed paths without clearing valid documents first | Accepted for local implementation | 2026-10-30 |
 | ADR-0014 | Dual-M3 model profiles, continuous IDF, adaptive dual-stream and active search | Accepted on feature branch | 2026-12-16 |
 | ADR-0015 | Split device-local settings and IndexedDB index signatures from synced `data.json` | Accepted | 2026-12-16 |
+| ADR-0016 | CPU/GPU retrieval & reranking acceleration without recall-budget cuts | Accepted | 2026-12-22 |
 
 ## ADR-0001: Local sidecar with explicit private-remote option
 
@@ -307,3 +308,29 @@ Choose option 4.
 - **Index signatures (`IndexedDB`, DB `semantix-local-state`, store `index-signatures`, keyed by `vaultId`)**: asynchronous, non-blocking, high-quota, never written to `.obsidian/`, keeping `data.json` quiet during normal writing and indexing.
 - **Migration & foreign-device protection**: On first load with empty local storage, legacy `data.json` entries are migrated when the legacy `backendPath` exists locally (or is empty/remote), migrating only the current `vaultId` signatures and cleaning legacy keys from `data.json`. If a legacy `local` `backendPath` does not exist on the current machine, the plugin treats it as synced from another un-upgraded device, initializes safe local defaults (`modelProfile: "auto"`, `autoStartServer: false`, `backendPath: ""`), and leaves the synced `data.json` untouched until that other machine upgrades.
 - **Trade-offs**: Raises `manifest.json` `minAppVersion` from `1.7.2` to `1.8.7`. Multi-device users upgrading from `<= 0.14.1` should upgrade the plugin on all synced machines together so legacy `data.json` cleanup does not affect an older plugin version.
+
+## ADR-0016: CPU/GPU retrieval & reranking acceleration without recall-budget cuts
+
+**Status:** Accepted  
+**Date:** 2026-12-22  
+**Nature:** Engine inference, lexical recall, and pipeline concurrency optimization; no HTTP wire or LanceDB schema change.
+
+### Context
+
+Profiling on pure CPU (`cpu_light`: `BAAI/bge-small-zh-v1.5` + `BAAI/bge-reranker-base`) showed that CrossEncoder reranking accounted for ~98% of `balanced` query latency (P50 1190ms, P95 2204ms), while on a 10,000-chunk / 30,000-IDF-term Vault, `lexical_idf_coverage` alone consumed ~18.9ms (40% of recall) by recomputing `max(idf_map.values())` per candidate and running regexes over pre-tokenized `fts_tokens`. On CUDA (`gpu_m3` on RTX 3060 Ti), `CrossEncoder.predict(batch_size=8)` issued multiple kernel launches, single-query embedding paid `SentenceTransformer.encode` wrapper overhead, and `Embedding` ran serially before lexical/FTS recall and `note_scan` parts ran serially.
+
+### Alternatives considered
+
+1. **Shrink `RERANK_LIMIT_BALANCED` / `DISCOVER_EXTRA_RERANK_BUDGET` or drop `c.lexical_score > 0` from Discover overflow**: Controlled ablation on `eval_corpus_v2.json` showed shrinking budgets reduced Discover hits (4→2 on CPU) or Recall@4 (1.0000→0.9881 on CUDA), and dropping `c.lexical_score > 0` reduced CPU NDCG@4 (`0.9678→0.9546`). Rejected.
+2. **Dynamic INT8 quantization on Embedding or full CrossEncoder**: Controlled probes showed Embedding INT8 degraded cosine parity vs FP32 (`min_cos=0.944`), risking incompatibility with stored FP32 vectors, and full CrossEncoder INT8 drifted logits (`MAE≈2.90`) and hurt Recall@4 at high thread counts. Rejected.
+3. **Unconditionally replace all PyTorch inference with ONNX Runtime CPU MLAS**: Benchmarking on Intel 16-thread CPU showed ORT transformer fusion accelerated `bge-small-zh-v1.5` 4.9× (`16.5ms→3.39ms`, `cos=1.000000`), whereas ORT CPU MLAS INT8 on `bge-reranker-base` (~1050ms, ~919MB on disk) was slower than PyTorch `oneDNN` selective FFN-INT8 (~690ms, zero extra disk copy). Unconditional replacement rejected in favor of hardware-optimal hybrid routing.
+4. **Hybrid ONNX Runtime + PyTorch inference, zero-wait UX (L1 cache, preemption, CPU two-stage progressive rendering), 3-channel graph recall, contextual chunking, and large-vault ANN**: Delivers maximal speed and quality gains with zero API/Index version break (`API_VERSION="2"`, `INDEX_VERSION="2"`).
+
+### Decision and consequences
+
+Choose option 4:
+- **Zero-wait plugin UX & cooperative preemption**: Add in-memory L1 session cache (`src/core/result-cache.ts`, 0ms instant restore on file switch / Esc, invalidated on index or setting mutations); remove head-of-line blocking when engine declares `"radar_stream"` capability and preempt stale reranks across micro-batches via per-vault monotonic `search_generation` (`SearchPreemptedError`); auto-enable two-stage progressive rendering on pure-CPU engines (`Stage 1` fast recall ~13ms -> `Stage 2` reranked update) alongside `POST /search/radar/stream`.
+- **Hybrid ONNX Runtime + PyTorch inference (`SEMANTIX_INFERENCE_BACKEND=auto|onnx|torch`)**: Persist fused ONNX graphs under `~/.cache/semantix/onnx`. In `auto` mode, route CPU embedding to fused FP32 ONNX (`onnx_fp32`, `3.39ms`, `cos=1.000000`), x86 CPU reranking to selective FFN-only dynamic INT8 via PyTorch `oneDNN` (`SEMANTIX_CPU_INT8=1`, `int8_ffn`), Apple Silicon to CoreML EP when available, and CUDA to direct FP16 + TF32 (`max_batch_size=32`, `pad_to_multiple_of=8`). Never quantize embedding models.
+- **Runtime thread tuning (`SEMANTIX_CPU_THREADS`, auto up to 16 logical CPUs when `OMP_NUM_THREADS`/`MKL_NUM_THREADS` unset)** and **Reranker `(model, precision, query, passage)` LRU cache (1024 entries)**.
+- **O(1) Vault lexical snapshot, 3rd-channel graph recall, contextual chunking & large-vault ANN**: Cache immutable `(idf, median_idf, max_idf, boilerplate_headings, structural_terms)` per Vault in `LanceDBStorage`; precompute per-query IDF coverage specs once per search; overlap `Embedding` with `Lexical + FTS` recall and parallelize `note_scan`; add vault-isolated in-memory `VaultGraphService` (2-hop co-citation & rare cross-folder tag bridges for Focus Discover); inject concise document lead context into multi-chunk body embeddings without schema changes; automatically create `IVF_HNSW_SQ` vector indices during maintenance for vaults with `>= 15,000` chunks.
+- **Verification**: On `eval_corpus_v2.json`, CPU `fast` / Stage-1 dropped from 33.3ms to 13.8ms (P50 13.1ms, 2.41×, Discover `4/21→5/21`); CPU `balanced` cold dropped from 1386.8ms to 690.8ms (P95 2203.7ms→976.9ms, 2.01×) with equal Related metrics (`NDCG@4=0.9628, R@4=1.0000`) and improved Discover (`4/21→5/21`); CUDA `balanced` dropped 108.2ms→100.1ms and CUDA `note_scan` 284.2ms→209.9ms with identical quality (`NDCG@4=0.9696, R@4=1.0000`); warm cache hits run in ~7–8ms (and 0ms on L1 plugin cache); 10k-chunk / 30k-IDF `lexical_idf_coverage` dropped 18.9ms→0.28ms (67×). Real-Vault human relevance labeling and macOS CoreML host testing remain open verification items.

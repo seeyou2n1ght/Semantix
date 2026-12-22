@@ -1,19 +1,21 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import logging
 import os
-from typing import List, Dict, Any, Optional, Callable
+from typing import List, Dict, Any, Optional, Callable, Tuple
 import numpy as np
 from services.lexical import (
     select_weighted_query_terms,
     highlight_terms,
     lexical_idf_coverage,
+    precompute_idf_coverage_spec,
 )
 from storage.lancedb_storage import LanceDBStorage
 from storage.arrow_rows import recall_rows
+from services.graph_service import vault_graph_service
 from config import ranking_config
 
 logger = logging.getLogger("semantix")
-_RECALL_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="semantix-recall")
+_RECALL_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="semantix-recall")
 
 
 class RetrievalCandidate:
@@ -159,6 +161,105 @@ class RetrievalService:
                 break
         return self._apply_doc_diversity_guard(rows, target_limit=candidate_limit)
 
+    def _build_filter_expr(self, vault_id: str, exclude_paths: Optional[List[str]] = None) -> str:
+        where_clauses = [f"vault_id = '{self.storage._escape_sql_string(vault_id)}'"]
+        if exclude_paths:
+            formatted = ", ".join([f"'{self.storage._escape_sql_string(p)}'" for p in exclude_paths])
+            where_clauses.append(f"path NOT IN ({formatted})")
+        return " AND ".join(where_clauses)
+
+    def _get_lexical_context(self, vault_id: str) -> Tuple[Dict[str, float], Optional[Tuple[float, float]], Any, Any]:
+        if hasattr(self.storage, "get_vault_lexical_snapshot"):
+            snap = self.storage.get_vault_lexical_snapshot(vault_id)
+            return (
+                snap["idf"],
+                (snap["median_idf"], snap["max_idf"]),
+                snap["boilerplate_headings"],
+                snap["structural_terms"],
+            )
+        vault_idf = self.storage.get_vault_idf(vault_id) if hasattr(self.storage, "get_vault_idf") else {}
+        boilerplate_headings = (
+            self.storage.get_vault_boilerplate_headings(vault_id)
+            if hasattr(self.storage, "get_vault_boilerplate_headings")
+            else set()
+        )
+        vault_structural_terms = (
+            self.storage.get_vault_structural_terms(vault_id)
+            if hasattr(self.storage, "get_vault_structural_terms")
+            else set()
+        )
+        return vault_idf, None, boilerplate_headings, vault_structural_terms
+
+    def _execute_fts_channel(
+        self,
+        terms: List[str],
+        filter_expr: str,
+        candidate_limit: int,
+    ) -> Tuple[List[Dict[str, Any]], bool, List[str]]:
+        if not terms:
+            return [], False, []
+        local_warnings: List[str] = []
+        try:
+            fts_search_str = " ".join(terms)
+
+            def fetch_fts(scoped_filter: str, limit: int) -> List[Dict[str, Any]]:
+                return recall_rows(
+                    self.storage.table.search(fts_search_str, query_type="fts")
+                    .limit(limit)
+                    .where(scoped_filter)
+                    .to_arrow()
+                )
+
+            rows = self._recall_documents(fetch_fts, filter_expr, candidate_limit, local_warnings, "lexical")
+            return rows, True, local_warnings
+        except Exception as e:
+            logger.debug("FTS search unavailable or failed (%s), proceeding with vector-only.", e)
+            local_warnings.append("lexical_unavailable")
+            return [], False, local_warnings
+
+    def start_fts_recall(
+        self,
+        vault_id: str,
+        query_text: str = "",
+        exclude_paths: Optional[List[str]] = None,
+        candidate_limit: int = 40,
+        custom_stopwords: Optional[List[str]] = None,
+        title: Optional[str] = None,
+        heading: Optional[str] = None,
+        query_mode: str = "focus",
+        suppressed_display_terms: Optional[List[str]] = None,
+    ) -> Optional[Future]:
+        """Asynchronously run lexical term extraction + FTS recall so it overlaps with query embedding."""
+        if (
+            self.storage.table is None
+            or getattr(self.storage, "schema_incompatible_reason", None)
+            or candidate_limit <= 0
+        ):
+            return None
+        filter_expr = self._build_filter_expr(vault_id, exclude_paths)
+        stops = set(custom_stopwords or [])
+
+        def _task():
+            vault_idf, idf_stats, boilerplate_headings, vault_structural_terms = self._get_lexical_context(vault_id)
+            terms, display_terms = select_weighted_query_terms(
+                query_text or "",
+                vault_idf=vault_idf,
+                stopwords=stops,
+                title=title,
+                heading=heading,
+                boilerplate_headings=boilerplate_headings,
+                query_mode=query_mode,
+                vault_structural_terms=vault_structural_terms,
+                suppressed_display_terms=suppressed_display_terms,
+                idf_stats=idf_stats,
+            )
+            fts_rows, fts_succeeded, fts_warnings = self._execute_fts_channel(
+                terms, filter_expr, candidate_limit
+            )
+            return terms, display_terms, fts_rows, fts_succeeded, fts_warnings, vault_idf, idf_stats
+
+        return _RECALL_EXECUTOR.submit(_task)
+
     def retrieve_candidates(
         self,
         vault_id: str,
@@ -175,6 +276,10 @@ class RetrievalService:
         meta_out: Optional[Dict[str, Any]] = None,
         query_mode: str = "focus",
         suppressed_display_terms: Optional[List[str]] = None,
+        prestarted_fts: Optional[Future] = None,
+        current_path: Optional[str] = None,
+        current_links: Optional[List[str]] = None,
+        current_tags: Optional[List[str]] = None,
     ) -> List[RetrievalCandidate]:
         """
         执行 Vector 与 FTS 独立召回并通过标准 Reciprocal Rank Fusion (RRF) 融合。
@@ -189,38 +294,7 @@ class RetrievalService:
         warnings = warnings if warnings is not None else []
 
         try:
-            where_clauses = [f"vault_id = '{self.storage._escape_sql_string(vault_id)}'"]
-            if exclude_paths:
-                formatted = ", ".join([f"'{self.storage._escape_sql_string(p)}'" for p in exclude_paths])
-                where_clauses.append(f"path NOT IN ({formatted})")
-            filter_expr = " AND ".join(where_clauses)
-
-            # 准备 FTS 词项（并行执行 Vector 与 FTS 召回，降低双路串行等待）
-            stops = set(custom_stopwords or [])
-            vault_idf = self.storage.get_vault_idf(vault_id) if hasattr(self.storage, "get_vault_idf") else {}
-            boilerplate_headings = (
-                self.storage.get_vault_boilerplate_headings(vault_id)
-                if hasattr(self.storage, "get_vault_boilerplate_headings")
-                else set()
-            )
-            vault_structural_terms = (
-                self.storage.get_vault_structural_terms(vault_id)
-                if hasattr(self.storage, "get_vault_structural_terms")
-                else set()
-            )
-            terms, display_terms = select_weighted_query_terms(
-                query_text or "",
-                vault_idf=vault_idf,
-                stopwords=stops,
-                title=title,
-                heading=heading,
-                boilerplate_headings=boilerplate_headings,
-                query_mode=query_mode,
-                vault_structural_terms=vault_structural_terms,
-                suppressed_display_terms=suppressed_display_terms,
-            )
-            if meta_out is not None:
-                meta_out["query_terms"] = display_terms
+            filter_expr = self._build_filter_expr(vault_id, exclude_paths)
 
             def _run_vector_channel():
                 local_warnings: List[str] = []
@@ -238,36 +312,43 @@ class RetrievalService:
                     local_warnings.append("vector_unavailable")
                     return [], True, local_warnings
 
-            def _run_fts_channel():
-                if not terms:
-                    return [], False, []
-                local_warnings: List[str] = []
-                try:
-                    fts_search_str = " ".join(terms)
-
-                    def fetch_fts(scoped_filter: str, limit: int) -> List[Dict[str, Any]]:
-                        return recall_rows(
-                            self.storage.table.search(fts_search_str, query_type="fts")
-                            .limit(limit)
-                            .where(scoped_filter)
-                            .to_arrow()
-                        )
-
-                    rows = self._recall_documents(fetch_fts, filter_expr, candidate_limit, local_warnings, "lexical")
-                    return rows, True, local_warnings
-                except Exception as e:
-                    logger.debug("FTS search unavailable or failed (%s), proceeding with vector-only.", e)
-                    local_warnings.append("lexical_unavailable")
-                    return [], False, local_warnings
-
-            if terms:
-                vec_future = _RECALL_EXECUTOR.submit(_run_vector_channel)
-                fts_future = _RECALL_EXECUTOR.submit(_run_fts_channel)
-                vector_rows, vector_failed, vec_warnings = vec_future.result()
-                fts_rows, fts_succeeded, fts_warnings = fts_future.result()
-            else:
+            if prestarted_fts is not None:
+                # FTS + lexical extraction already started while query was embedding;
+                # run vector recall immediately on current thread and join FTS.
                 vector_rows, vector_failed, vec_warnings = _run_vector_channel()
-                fts_rows, fts_succeeded, fts_warnings = [], False, []
+                terms, display_terms, fts_rows, fts_succeeded, fts_warnings, vault_idf, idf_stats = (
+                    prestarted_fts.result()
+                )
+                if meta_out is not None:
+                    meta_out["query_terms"] = display_terms
+            else:
+                stops = set(custom_stopwords or [])
+                vault_idf, idf_stats, boilerplate_headings, vault_structural_terms = self._get_lexical_context(vault_id)
+                terms, display_terms = select_weighted_query_terms(
+                    query_text or "",
+                    vault_idf=vault_idf,
+                    stopwords=stops,
+                    title=title,
+                    heading=heading,
+                    boilerplate_headings=boilerplate_headings,
+                    query_mode=query_mode,
+                    vault_structural_terms=vault_structural_terms,
+                    suppressed_display_terms=suppressed_display_terms,
+                    idf_stats=idf_stats,
+                )
+                if meta_out is not None:
+                    meta_out["query_terms"] = display_terms
+
+                if terms:
+                    vec_future = _RECALL_EXECUTOR.submit(_run_vector_channel)
+                    fts_future = _RECALL_EXECUTOR.submit(
+                        self._execute_fts_channel, terms, filter_expr, candidate_limit
+                    )
+                    vector_rows, vector_failed, vec_warnings = vec_future.result()
+                    fts_rows, fts_succeeded, fts_warnings = fts_future.result()
+                else:
+                    vector_rows, vector_failed, vec_warnings = _run_vector_channel()
+                    fts_rows, fts_succeeded, fts_warnings = [], False, []
 
             warnings.extend(vec_warnings)
             warnings.extend(fts_warnings)
@@ -282,15 +363,68 @@ class RetrievalService:
                 min_similarity=min_similarity,
                 query_vector=query_vector,
             )
+
+            # 3b. 第 3 路召回（Focus 模式内存知识图谱桥接扩散）：将未命中前两路的高价值 2-hop 共引 / 稀有标签跨界笔记补入候选池
+            if query_mode != "search" and (current_links or current_tags):
+                existing_paths = {c.path for c in candidates}
+                bridge_hits = vault_graph_service.find_bridge_paths(
+                    self.storage,
+                    vault_id,
+                    current_path=current_path,
+                    current_links=current_links,
+                    current_tags=current_tags,
+                    exclude_paths=exclude_paths,
+                    already_recalled=existing_paths,
+                    limit=6,
+                )
+                if bridge_hits:
+                    bridge_paths = [p for p, _ in bridge_hits]
+                    bridge_scores = dict(bridge_hits)
+                    try:
+                        escaped_paths = ", ".join(
+                            f"'{self.storage._escape_sql_string(p)}'" for p in bridge_paths
+                        )
+                        bridge_filter = f"{filter_expr} AND path IN ({escaped_paths})"
+                        bridge_rows = recall_rows(
+                            self.storage.table.search()
+                            .where(bridge_filter)
+                            .limit(len(bridge_paths) * 3)
+                            .to_arrow()
+                        )
+                        if bridge_rows:
+                            bridge_cands = self._fuse_and_aggregate(
+                                vector_rows=[],
+                                fts_rows=bridge_rows,
+                                min_similarity=0.0,
+                                query_vector=query_vector,
+                            )
+                            for bc in bridge_cands:
+                                bc.lexical_score = 0.0
+                                # Modest RRF floor so graph bridges never hijack high-relevance Related slots
+                                # while remaining eligible for Discover overflow & reranking.
+                                bc.rrf_score = min(0.010, 0.002 * bridge_scores.get(bc.path, 1.0))
+                                candidates.append(bc)
+                    except Exception as graph_err:
+                        logger.debug("Graph bridge recall fetch skipped: %s", graph_err)
+            max_idf = idf_stats[1] if idf_stats is not None else None
+            coverage_spec = precompute_idf_coverage_spec(terms, vault_idf, max_idf=max_idf)
             for candidate in candidates:
                 candidate.lexical_evidence_strength = lexical_idf_coverage(
-                    candidate.lexical_source, terms, vault_idf
+                    candidate.lexical_source,
+                    terms,
+                    vault_idf,
+                    precomputed=coverage_spec,
+                    is_pretokenized=True,
                 )
                 candidate.defer_matched_terms(query_text or "", terms)
                 if candidate.alt_lexical_passage is not None:
                     alt = candidate.alt_lexical_passage
                     alt.lexical_evidence_strength = lexical_idf_coverage(
-                        alt.lexical_source, terms, vault_idf
+                        alt.lexical_source,
+                        terms,
+                        vault_idf,
+                        precomputed=coverage_spec,
+                        is_pretokenized=True,
                     )
                     alt.defer_matched_terms(query_text or "", terms)
             return candidates
@@ -338,11 +472,32 @@ class RetrievalService:
             if q_norm > 0.0:
                 query_vec_unit = qv / q_norm
 
+        # Batch-compute cosine similarity for FTS-only chunks missing _distance in one matrix multiply.
+        fallback_sims: Dict[str, float] = {}
+        if query_vec_unit is not None:
+            q_dim = query_vec_unit.shape[0]
+            missing_keys: List[str] = []
+            missing_vecs: List[Any] = []
+            for key, row in chunk_dict.items():
+                if "_distance" not in row:
+                    vec = row.get("vector")
+                    if vec is not None and len(vec) == q_dim:
+                        missing_keys.append(key)
+                        missing_vecs.append(vec)
+            if missing_vecs:
+                mat = np.asarray(missing_vecs, dtype=np.float32)
+                norms = np.linalg.norm(mat, axis=1)
+                dots = mat @ query_vec_unit
+                for k, dot_val, n_val in zip(missing_keys, dots.tolist(), norms.tolist()):
+                    fallback_sims[k] = max(0.0, float(dot_val / n_val)) if n_val > 0.0 else 0.0
+
         for key, row in chunk_dict.items():
             path = row["path"]
 
             if "_distance" in row:
                 similarity = max(0.0, 1.0 - float(row["_distance"]))
+            elif key in fallback_sims:
+                similarity = fallback_sims[key]
             elif query_vec_unit is not None and row.get("vector"):
                 rv = np.asarray(row["vector"], dtype=np.float32)
                 r_norm = float(np.linalg.norm(rv))

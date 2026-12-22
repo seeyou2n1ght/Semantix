@@ -66,6 +66,35 @@ def use_fp16_enabled() -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def cpu_int8_enabled() -> bool:
+    """Enable FFN-only dynamic INT8 quantization for CPU rerankers by default."""
+    raw = os.getenv("SEMANTIX_CPU_INT8", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+ALLOWED_INFERENCE_BACKENDS = {"auto", "onnx", "torch"}
+
+
+def get_inference_backend() -> str:
+    """Return requested inference backend: auto, onnx, or torch."""
+    raw = os.getenv("SEMANTIX_INFERENCE_BACKEND", "auto").strip().lower() or "auto"
+    if raw not in ALLOWED_INFERENCE_BACKENDS:
+        raise ValueError("SEMANTIX_INFERENCE_BACKEND must be auto, onnx, or torch")
+    return raw
+
+
+def get_cpu_threads() -> int:
+    """Return requested CPU intra-op thread count (0 = automatic)."""
+    raw = os.getenv("SEMANTIX_CPU_THREADS", "0").strip()
+    if not raw:
+        return 0
+    try:
+        value = int(raw)
+        return max(0, value)
+    except ValueError:
+        return 0
+
+
 def resolve_model_profile(preferred_device: str = "cpu") -> ModelProfile:
     requested = get_requested_profile_name()
     if requested == "gpu_m3":

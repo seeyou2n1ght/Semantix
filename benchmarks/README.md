@@ -13,7 +13,7 @@ Run from the repository root using the `engine` Python environment:
 
 ```powershell
 cd engine
-uv run python ../benchmarks/eval_retrieval.py --modes fast balanced high_quality
+uv run python ../benchmarks/eval_retrieval.py --modes fast,balanced,high_quality
 ```
 
 Useful options:
@@ -33,13 +33,16 @@ Useful options:
 - **Discover Useful**: Share of expected cross-topic bridge notes surfaced in the Discover stream.
 - **P50 / P95 Latency**: Median and 95th-percentile end-to-end search time in milliseconds.
 
-## Verified `v0.14.0` Baseline (`eval_corpus_v2.json`)
+## Verified Baseline (`eval_corpus_v2.json`, 2026-12-22)
 
-Measured locally on `eval_corpus_v2.json` (35 notes, 42 indexed chunks, 45 queries) using RTX 3060 Ti CUDA FP16 (`BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3`, `gpu_m3` profile):
+Measured locally on `eval_corpus_v2.json` (35 notes, 42 indexed chunks, 45 queries, cold query & reranker caches) on Intel 16-thread CPU (`cpu_light`: `bge-small-zh-v1.5` ONNX FP32 + `bge-reranker-base` FFN-INT8) and RTX 3060 Ti CUDA FP16 (`gpu_m3`: `bge-m3` + `bge-reranker-v2-m3`):
 
-| Mode | NDCG@4 | MRR | Recall@4 | Forbidden Hits | Discover Useful |
-| --- | --- | --- | --- | --- | --- |
-| `balanced` | `0.9696` | `0.9881` | `1.0000` | `0` | `0.1429` |
-| `high_quality` | `0.9696` | `0.9881` | `1.0000` | `0` | `0.1429` |
+| Profile & Mode | NDCG@4 | MRR | Recall@4 | Forbidden | Discover Useful | P50 / P95 Latency |
+| --- | --- | --- | --- | --- | --- | --- |
+| `cpu_light` `fast` | `0.9474` | `0.9643` | `0.9762` | `0` | `5/21` | `13.1ms` / `18.8ms` |
+| `cpu_light` `balanced` | `0.9628` | `0.9762` | `1.0000` | `2` | `5/21` | `687.8ms` / `976.9ms` |
+| `gpu_m3` `fast` | `0.9474` | `0.9643` | `0.9762` | `0` | `8/21` | `21.9ms` / `27.5ms` |
+| `gpu_m3` `balanced` | `0.9696` | `0.9881` | `1.0000` | `0` | `4/21` | `105.2ms` / `133.9ms` |
+| `gpu_m3` `high_quality` | `0.9696` | `0.9881` | `1.0000` | `0` | `4/21` | `114.2ms` / `169.1ms` |
 
 > Note: Synthetic corpus benchmarks protect against regressions and measure pipeline speed, but real-world usefulness should always be judged on real Obsidian vaults.

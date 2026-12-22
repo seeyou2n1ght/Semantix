@@ -11,4 +11,4 @@ Local constraints for modifying the Python FastAPI + LanceDB sidecar. Loaded on 
 
 ## Commands
 - Sync & test: `cd engine; uv sync --locked; uv run pytest`
-- Retrieval benchmark (when changing chunking, retrieval, ranking, or models): `cd engine; uv run python ../benchmarks/eval_retrieval.py --modes fast balanced high_quality`
+- Retrieval benchmark (when changing chunking, retrieval, ranking, or models): `cd engine; uv run python ../benchmarks/eval_retrieval.py --modes fast,balanced,high_quality`

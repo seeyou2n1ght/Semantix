@@ -349,7 +349,9 @@ export class RadarView extends ItemView implements HoverParent {
 
         if (this.searchInfoEl) {
             const messages = warnings.length ? [t('SEARCH_DEGRADED')] : [];
-            if (partial) messages.unshift(t('SEARCH_PARTIAL'));
+            if (partial) {
+                messages.unshift(sourceKind === 'note' ? t('SEARCH_PARTIAL') : t('SEARCH_REFINING'));
+            }
             this.searchInfoEl.setText(messages.join(' '));
             this.searchInfoEl.toggleClass('is-hidden', messages.length === 0);
         }

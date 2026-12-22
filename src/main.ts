@@ -943,6 +943,7 @@ export default class SemantixPlugin extends Plugin {
             else this.indexedPaths.delete(doc.path);
         }
         this.invalidateExcludedPathsCache();
+        this.radar?.invalidateResultCache?.();
         if (this.indexedDocCount !== null) {
             this.indexedDocCount = Math.max(this.indexedDocCount, this.indexedPaths.size);
         }
@@ -956,6 +957,7 @@ export default class SemantixPlugin extends Plugin {
             this.indexedPaths.delete(path);
         }
         this.invalidateExcludedPathsCache();
+        this.radar?.invalidateResultCache?.();
         this.forEachRadarView(view => view.filterExcludedCards(path => deleted.has(path)));
         if (!deferPersist) this.persistIndexState();
     }
@@ -978,6 +980,7 @@ export default class SemantixPlugin extends Plugin {
             this.indexedPaths.clear();
             this.indexedDocCount = 0;
             this.invalidateExcludedPathsCache();
+            this.radar?.invalidateResultCache?.();
             this.signatureSnapshots[this.signatureKey] = this.fileSignatures;
             // A deliberate clear stays clear until later file events or explicit rebuild.
             this.reconciliationPending = false;

@@ -78,6 +78,7 @@ const radarExports = loadTs('src/core/radar.ts', {
             evaluate() { return { shouldTrigger: true }; }
         }
     },
+    './result-cache': loadTs('src/core/result-cache.ts'),
     './result-stabilizer': {
         ResultStabilizer: class {
             resetAll() {}

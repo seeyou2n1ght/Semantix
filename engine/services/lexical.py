@@ -132,6 +132,9 @@ def normalize_tech_symbols(text: str) -> str:
     """Replace protected technical symbols with analyzer-safe tokens symmetrically."""
     if not text:
         return ""
+    # Every protected technical symbol contains '+', '#', or '.'; skip 7 regex scans otherwise.
+    if "+" not in text and "#" not in text and "." not in text:
+        return text
     result = text
     for pattern, token, _ in _TECH_SYMBOL_REPLACEMENTS:
         result = pattern.sub(token, result)
@@ -228,6 +231,7 @@ def select_weighted_query_terms(
     max_display_terms: int = 4,
     vault_structural_terms: Optional[Iterable[str]] = None,
     suppressed_display_terms: Optional[Iterable[str]] = None,
+    idf_stats: Optional[Tuple[float, float]] = None,
 ) -> Tuple[List[str], List[str]]:
     """
     Select FTS query terms and top display terms using Markdown structure prior * Vault IDF * POS prior.
@@ -270,7 +274,9 @@ def select_weighted_query_terms(
     tf = Counter(raw_tokens)
     unique_terms = list(dict.fromkeys(raw_tokens))
     idf_map = vault_idf or {}
-    if idf_map:
+    if idf_stats is not None:
+        median_idf, max_idf = float(idf_stats[0]), float(idf_stats[1])
+    elif idf_map:
         sorted_idfs = sorted(float(v) for v in idf_map.values())
         median_idf = sorted_idfs[len(sorted_idfs) // 2]
         max_idf = sorted_idfs[-1]
@@ -282,12 +288,18 @@ def select_weighted_query_terms(
     vault_struct: Set[str] = set()
     suppressed: Set[str] = set()
     if is_focus_mode:
-        boilerplate = set(TEMPLATE_HEADING_TERMS) | {
-            str(h).strip().lower() for h in (boilerplate_headings or ()) if h and str(h).strip()
-        }
-        vault_struct = {
-            str(t).strip().lower() for t in (vault_structural_terms or ()) if t and str(t).strip()
-        }
+        if isinstance(boilerplate_headings, frozenset):
+            boilerplate = set(TEMPLATE_HEADING_TERMS) | boilerplate_headings
+        else:
+            boilerplate = set(TEMPLATE_HEADING_TERMS) | {
+                str(h).strip().lower() for h in (boilerplate_headings or ()) if h and str(h).strip()
+            }
+        if isinstance(vault_structural_terms, frozenset):
+            vault_struct = vault_structural_terms  # type: ignore[assignment]
+        else:
+            vault_struct = {
+                str(t).strip().lower() for t in (vault_structural_terms or ()) if t and str(t).strip()
+            }
         suppressed = {
             str(t).strip().lower() for t in (suppressed_display_terms or ()) if t and str(t).strip()
         }
@@ -398,19 +410,63 @@ def _eligible_match_terms(terms: Iterable[str], include_single_ascii: bool) -> L
     ]
 
 
+def _needs_regex_boundary(term: str) -> bool:
+    if len(term) == 1:
+        return True
+    return bool(_WORD_CHAR_RE.match(term[0]) or _WORD_CHAR_RE.match(term[-1]))
+
+
 def matching_terms(snippet: str, terms: Iterable[str], *, include_single_ascii: bool = False) -> List[str]:
     """Find query terms present in snippet or pretokenized FTS text with safe ASCII boundaries."""
-    normalized_snippet = normalize_tech_symbols(snippet or "")
     filtered = _eligible_match_terms(terms, include_single_ascii)
-    if not filtered:
+    if not filtered or not snippet:
         return []
-    return [term for term in filtered if _compiled_term_pattern(term).search(normalized_snippet)]
+    normalized_snippet = normalize_tech_symbols(snippet)
+    lowered = normalized_snippet.lower()
+    matched: List[str] = []
+    for term in filtered:
+        t_low = term.lower()
+        if t_low not in lowered:
+            continue
+        if not _needs_regex_boundary(term) or _compiled_term_pattern(term).search(normalized_snippet):
+            matched.append(term)
+    return matched
+
+
+def precompute_idf_coverage_spec(
+    terms: Iterable[str],
+    vault_idf: Optional[Dict[str, float]] = None,
+    *,
+    max_idf: Optional[float] = None,
+) -> Optional[Tuple[List[Tuple[str, str, bool, float]], float]]:
+    """Precompute per-query term weights and boundary flags once across all candidates."""
+    term_list = _eligible_match_terms(dict.fromkeys(terms), include_single_ascii=True)
+    if not term_list:
+        return None
+    idf_map = vault_idf or {}
+    if max_idf is not None:
+        default_idf = float(max_idf)
+    else:
+        default_idf = max(idf_map.values()) if idf_map else 2.0
+
+    weighted: List[Tuple[str, str, bool, float]] = []
+    total_idf = 0.0
+    for t in term_list:
+        w = max(0.15, float(idf_map.get(t, default_idf)))
+        total_idf += w
+        weighted.append((t, t.lower(), _needs_regex_boundary(t), w))
+    if total_idf <= 0:
+        return None
+    return weighted, total_idf
 
 
 def lexical_idf_coverage(
     text: str,
     terms: Iterable[str],
     vault_idf: Optional[Dict[str, float]] = None,
+    *,
+    precomputed: Optional[Tuple[List[Tuple[str, str, bool, float]], float]] = None,
+    is_pretokenized: bool = False,
 ) -> float:
     """
     Compute continuous IDF-weighted lexical coverage in [0, 1].
@@ -418,22 +474,34 @@ def lexical_idf_coverage(
     Uses identical term eligibility for numerator and denominator so single CJK chars
     cannot inflate the denominator with unmatched max-IDF weight.
     """
-    term_list = _eligible_match_terms(dict.fromkeys(terms), include_single_ascii=True)
-    if not term_list or not text:
+    if not text:
         return 0.0
-    matches = matching_terms(text, term_list, include_single_ascii=True)
-    if not matches:
+    spec = precomputed if precomputed is not None else precompute_idf_coverage_spec(terms, vault_idf)
+    if spec is None:
         return 0.0
-    idf_map = vault_idf or {}
-    default_idf = (max(idf_map.values()) if idf_map else 2.0)
+    weighted, total_idf = spec
+    normalized = text if is_pretokenized else normalize_tech_symbols(text)
+    lowered = normalized.lower()
+    token_set: Optional[Set[str]] = None
 
-    def _idf(t: str) -> float:
-        return max(0.15, float(idf_map.get(t, default_idf)))
+    matched_idf = 0.0
+    for term, t_low, needs_boundary, weight in weighted:
+        if t_low not in lowered:
+            continue
+        if not needs_boundary:
+            matched_idf += weight
+            continue
+        if is_pretokenized:
+            if token_set is None:
+                token_set = set(lowered.split())
+            if t_low in token_set:
+                matched_idf += weight
+                continue
+        if _compiled_term_pattern(term).search(normalized):
+            matched_idf += weight
 
-    total_idf = sum(_idf(t) for t in term_list)
-    if total_idf <= 0:
+    if matched_idf <= 0.0:
         return 0.0
-    matched_idf = sum(_idf(t) for t in matches)
     # Smooth saturation: matching most informative terms reaches 1.0,
     # while a single weak/frequent term receives proportionate partial credit.
     ratio = matched_idf / total_idf

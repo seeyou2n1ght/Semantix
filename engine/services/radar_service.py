@@ -1,10 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import time
 from collections import Counter
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Callable, Iterator, List, Dict, Any, Optional, Tuple
 from services.embedding_service import embedding_service
-from services.reranker_service import reranker_service
+from services.reranker_service import reranker_service, SearchPreemptedError
 from services.retrieval_service import RetrievalService, RetrievalCandidate
 from services.ranking.features import FeatureBuilder, CandidateFeatures
 from services.ranking.related import RelatedRanker
@@ -12,6 +13,7 @@ from services.ranking.discover import DiscoverRanker
 from config import ranking_config
 
 logger = logging.getLogger("semantix")
+_NOTE_SCAN_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="semantix-notescan")
 
 
 class RadarPipeline:
@@ -121,32 +123,46 @@ class RadarPipeline:
 
         return shortlist
 
+    def _format_rerank_passage(self, candidate: RetrievalCandidate) -> str:
+        snippet = self._truncate_head_tail(
+            candidate.snippet, ranking_config.RERANK_PASSAGE_MAX_CHARS
+        )
+        return f"[{candidate.full_path or candidate.title}]\n{snippet}"
+
     def _run_rerank_with_dual_passage(
         self,
         rerank_query: str,
         pool: List[RetrievalCandidate],
         dual_passage_limit: Optional[int] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Tuple[Optional[List[float]], List[RetrievalCandidate]]:
         """
-        对候选池执行 CrossEncoder 精排；对核心候选池内存在独立强词面块的文档执行按需双块精排并取高分块。
+        对候选池执行 CrossEncoder 精排；对核心候选池内存在显著强词面块的文档执行按需双块精排并取高分块。
         """
         pairs_meta: List[Tuple[int, bool]] = []  # (pool_idx, is_alt)
         texts: List[str] = []
         max_dual_idx = len(pool) if dual_passage_limit is None else dual_passage_limit
         for idx, c in enumerate(pool):
             pairs_meta.append((idx, False))
-            texts.append(f"[{c.full_path or c.title}]\n{c.snippet}")
+            texts.append(self._format_rerank_passage(c))
+            alt = c.alt_lexical_passage
             if (
                 idx < max_dual_idx
-                and c.alt_lexical_passage is not None
-                and c.alt_lexical_passage.lexical_score > 0
-                and c.alt_lexical_passage.snippet != c.snippet
+                and alt is not None
+                and alt.lexical_score > 0
+                and alt.lexical_score > c.lexical_score * 1.15
+                and alt.snippet != c.snippet
             ):
-                alt = c.alt_lexical_passage
                 pairs_meta.append((idx, True))
-                texts.append(f"[{alt.full_path or alt.title}]\n{alt.snippet}")
+                texts.append(self._format_rerank_passage(alt))
 
-        raw_scores = reranker_service.predict_scores(rerank_query, texts)
+        if cancel_check is not None:
+            try:
+                raw_scores = reranker_service.predict_scores(rerank_query, texts, cancel_check=cancel_check)
+            except TypeError:
+                raw_scores = reranker_service.predict_scores(rerank_query, texts)
+        else:
+            raw_scores = reranker_service.predict_scores(rerank_query, texts)
         if raw_scores is None:
             return None, pool
         if len(raw_scores) != len(texts):
@@ -186,6 +202,7 @@ class RadarPipeline:
         query_mode: str = "focus",
         precomputed_query_vector: Optional[List[float]] = None,
         vectors_out: Optional[Dict[str, List[float]]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         warnings: List[str] = []
         started = time.perf_counter()
@@ -200,16 +217,37 @@ class RadarPipeline:
             else self._build_structured_query(query_text, title=title, heading=heading)
         )
 
-        query_vector = (
-            precomputed_query_vector
-            if precomputed_query_vector is not None
-            else embedding_service.encode_query(structured_query_text)
-        )
+        # 当需要计算查询向量且底层为真实 RetrievalService 时，预先并行启动分词与 FTS 召回，
+        # 让 FTS/jieba 与 Embedding 推理流水线重叠执行。
+        prestarted_fts = None
+        if precomputed_query_vector is None and isinstance(self.retrieval_svc, RetrievalService):
+            prestarted_fts = self.retrieval_svc.start_fts_recall(
+                vault_id=vault_id,
+                query_text=query_text,
+                exclude_paths=exclude_paths,
+                candidate_limit=ranking_config.RECALL_CANDIDATE_LIMIT,
+                custom_stopwords=custom_stopwords,
+                title=None if normalized_mode == "search" else title,
+                heading=None if normalized_mode == "search" else heading,
+                query_mode=normalized_mode,
+                suppressed_display_terms=suppressed_display_terms,
+            )
+
+        try:
+            query_vector = (
+                precomputed_query_vector
+                if precomputed_query_vector is not None
+                else embedding_service.encode_query(structured_query_text)
+            )
+        except Exception:
+            if prestarted_fts is not None:
+                prestarted_fts.cancel()
+            raise
         embedded = time.perf_counter()
 
         # 2. 双路召回与聚合
         meta_out: Dict[str, Any] = {}
-        candidates = self.retrieval_svc.retrieve_candidates(
+        retrieve_kwargs: Dict[str, Any] = dict(
             vault_id=vault_id,
             query_vector=query_vector,
             query_text=query_text,
@@ -224,6 +262,13 @@ class RadarPipeline:
             query_mode=normalized_mode,
             suppressed_display_terms=suppressed_display_terms,
         )
+        if prestarted_fts is not None:
+            retrieve_kwargs["prestarted_fts"] = prestarted_fts
+        if isinstance(self.retrieval_svc, RetrievalService) and normalized_mode != "search":
+            retrieve_kwargs["current_path"] = current_path
+            retrieve_kwargs["current_links"] = current_links
+            retrieve_kwargs["current_tags"] = current_tags
+        candidates = self.retrieval_svc.retrieve_candidates(**retrieve_kwargs)
         recalled = time.perf_counter()
         display_query_terms = meta_out.get("query_terms", [])
         candidate_count = len(candidates)
@@ -261,10 +306,15 @@ class RadarPipeline:
             )
             try:
                 rerank_scores, winning_pool = self._run_rerank_with_dual_passage(
-                    rerank_query, pool_for_rerank, dual_passage_limit=dual_passage_limit
+                    rerank_query,
+                    pool_for_rerank,
+                    dual_passage_limit=dual_passage_limit,
+                    cancel_check=cancel_check,
                 )
                 if rerank_scores is not None:
                     candidates = winning_pool
+            except SearchPreemptedError:
+                raise
             except Exception as e:
                 logger.error("Reranking failed (%s), fallback to base semantic.", e)
                 rerank_scores = None
@@ -342,6 +392,81 @@ class RadarPipeline:
             "warnings": warnings,
         }
 
+    def execute_stream(
+        self,
+        vault_id: str,
+        query_text: str,
+        current_path: Optional[str] = None,
+        title: Optional[str] = None,
+        heading: Optional[str] = None,
+        current_tags: Optional[List[str]] = None,
+        current_links: Optional[List[str]] = None,
+        exclude_paths: Optional[List[str]] = None,
+        top_k_related: int = 4,
+        top_k_discover: int = 4,
+        ranking_mode: str = "balanced",
+        mmr_lambda: float = 0.65,
+        enable_adaptive_filtering: bool = True,
+        custom_stopwords: Optional[List[str]] = None,
+        suppressed_display_terms: Optional[List[str]] = None,
+        query_mode: str = "focus",
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Two-stage progressive generator: yields Stage 1 fast recall (~20ms), then Stage 2 reranked results."""
+        normalized_mode = "search" if query_mode == "search" else "focus"
+        if not query_text or not query_text.strip():
+            yield {"stage": "final", "related": [], "discover": [], "query_terms": [], "query_mode": normalized_mode, "warnings": []}
+            return
+
+        # Stage 1: fast recall (reuses query embedding cache for Stage 2)
+        stage1 = self.execute(
+            vault_id=vault_id,
+            query_text=query_text,
+            current_path=current_path,
+            title=title,
+            heading=heading,
+            current_tags=current_tags,
+            current_links=current_links,
+            exclude_paths=exclude_paths,
+            top_k_related=top_k_related,
+            top_k_discover=top_k_discover,
+            ranking_mode="fast",
+            mmr_lambda=mmr_lambda,
+            enable_adaptive_filtering=enable_adaptive_filtering,
+            custom_stopwords=custom_stopwords,
+            suppressed_display_terms=suppressed_display_terms,
+            query_mode=normalized_mode,
+        )
+        if ranking_mode == "fast":
+            yield {"stage": "final", **stage1}
+            return
+
+        yield {"stage": "recall", **stage1}
+        if cancel_check is not None and cancel_check():
+            return
+
+        # Stage 2: reranked final pass
+        stage2 = self.execute(
+            vault_id=vault_id,
+            query_text=query_text,
+            current_path=current_path,
+            title=title,
+            heading=heading,
+            current_tags=current_tags,
+            current_links=current_links,
+            exclude_paths=exclude_paths,
+            top_k_related=top_k_related,
+            top_k_discover=top_k_discover,
+            ranking_mode=ranking_mode,
+            mmr_lambda=mmr_lambda,
+            enable_adaptive_filtering=enable_adaptive_filtering,
+            custom_stopwords=custom_stopwords,
+            suppressed_display_terms=suppressed_display_terms,
+            query_mode=normalized_mode,
+            cancel_check=cancel_check,
+        )
+        yield {"stage": "final", **stage2}
+
     def execute_note_scan(
         self,
         vault_id: str,
@@ -391,38 +516,79 @@ class RadarPipeline:
         term_counts: Counter = Counter()
         term_first_seen: Dict[str, int] = {}
 
-        # 1. 单次批量向量化所有分段
+        # 1. 单次批量向量化所有分段（真实 RetrievalService 下同时预启动各分段 FTS 召回，实现流水线重叠）
         structured_parts = [
             self._build_structured_query(part, title=title) for part in bounded_parts
         ]
-        if hasattr(embedding_service, "encode_queries"):
-            part_vectors: List[Optional[List[float]]] = list(embedding_service.encode_queries(structured_parts))
-        else:
-            part_vectors = [embedding_service.encode_query(sp) for sp in structured_parts]
+        per_part_limit = ranking_config.NOTE_SCAN_PART_RECALL_LIMIT
+        use_parallel_scan = isinstance(self.retrieval_svc, RetrievalService) and len(bounded_parts) > 1
+        prestarted_fts_list: List[Any] = [None] * len(bounded_parts)
+        if use_parallel_scan:
+            prestarted_fts_list = [
+                self.retrieval_svc.start_fts_recall(
+                    vault_id=vault_id,
+                    query_text=part,
+                    exclude_paths=exclude_paths,
+                    candidate_limit=per_part_limit,
+                    custom_stopwords=custom_stopwords,
+                    title=title,
+                    heading=None,
+                    query_mode="focus",
+                    suppressed_display_terms=suppressed_display_terms,
+                )
+                for part in bounded_parts
+            ]
+        try:
+            if hasattr(embedding_service, "encode_queries"):
+                part_vectors: List[Optional[List[float]]] = list(embedding_service.encode_queries(structured_parts))
+            else:
+                part_vectors = [embedding_service.encode_query(sp) for sp in structured_parts]
+        except Exception:
+            for fut in prestarted_fts_list:
+                if fut is not None:
+                    fut.cancel()
+            raise
         embedded = time.perf_counter()
 
-        # 2. 分段轻量召回并按路径聚合多段共识度与最佳对应分段
-        per_part_limit = ranking_config.NOTE_SCAN_PART_RECALL_LIMIT
-        merged_by_path: Dict[str, Dict[str, Any]] = {}
-        for part, structured_part, part_vec in zip(bounded_parts, structured_parts, part_vectors):
-            if part_vec is None:
-                continue
-            part_warnings: List[str] = []
-            meta_out: Dict[str, Any] = {}
-            part_candidates = self.retrieval_svc.retrieve_candidates(
+        # 2. 分段轻量召回（真实 RetrievalService 下并行拉取，按原分段顺序确定性归并）
+        valid_parts = [
+            (part, structured_part, part_vec, fts_fut)
+            for part, structured_part, part_vec, fts_fut in zip(
+                bounded_parts, structured_parts, part_vectors, prestarted_fts_list
+            )
+            if part_vec is not None
+        ]
+
+        def _recall_one_part(item: Tuple[str, str, List[float], Any]):
+            part_txt, structured_part_txt, p_vec, fts_fut = item
+            p_warnings: List[str] = []
+            m_out: Dict[str, Any] = {}
+            call_kwargs: Dict[str, Any] = dict(
                 vault_id=vault_id,
-                query_vector=part_vec,
-                query_text=part,
+                query_vector=p_vec,
+                query_text=part_txt,
                 enable_adaptive_filtering=True,
                 custom_stopwords=custom_stopwords,
                 exclude_paths=exclude_paths,
                 candidate_limit=per_part_limit,
-                warnings=part_warnings,
+                warnings=p_warnings,
                 title=title,
                 heading=None,
-                meta_out=meta_out,
+                meta_out=m_out,
                 suppressed_display_terms=suppressed_display_terms,
             )
+            if fts_fut is not None:
+                call_kwargs["prestarted_fts"] = fts_fut
+            p_cands = self.retrieval_svc.retrieve_candidates(**call_kwargs)
+            return structured_part_txt, p_cands, p_warnings, m_out
+
+        if use_parallel_scan and len(valid_parts) > 1:
+            part_results = list(_NOTE_SCAN_EXECUTOR.map(_recall_one_part, valid_parts))
+        else:
+            part_results = [_recall_one_part(item) for item in valid_parts]
+
+        merged_by_path: Dict[str, Dict[str, Any]] = {}
+        for structured_part, part_candidates, part_warnings, meta_out in part_results:
             for w in part_warnings:
                 if w not in all_warnings:
                     all_warnings.append(w)
@@ -439,13 +605,11 @@ class RadarPipeline:
                         "best_query": structured_part,
                         "best_rrf": cand.rrf_score,
                         "best_sem": cand.semantic_score,
-                        "matched_terms": list(cand.matched_terms),
+                        "part_candidates": [cand],
                     }
                 else:
                     entry["hits"] += 1
-                    for mt in cand.matched_terms:
-                        if mt not in entry["matched_terms"] and len(entry["matched_terms"]) < 6:
-                            entry["matched_terms"].append(mt)
+                    entry["part_candidates"].append(cand)
                     is_better = (
                         cand.rrf_score > entry["best_rrf"] + 1e-6
                         or (abs(cand.rrf_score - entry["best_rrf"]) <= 1e-6 and cand.semantic_score > entry["best_sem"])
@@ -473,17 +637,17 @@ class RadarPipeline:
                 "warnings": all_warnings,
             }
 
-        # 按共识加权 RRF 排序，形成全篇统一去重候选池
+        # 按共识加权 RRF 排序，形成全篇统一去重候选池（保留 matched_terms 惰性求值至最终入选卡片）
         merged_entries = list(merged_by_path.values())
         for entry in merged_entries:
             cand = entry["candidate"]
-            cand.matched_terms = entry["matched_terms"]
             consensus_rrf_bonus = min(0.015, 0.004 * (entry["hits"] - 1))
             entry["consensus_rrf"] = cand.rrf_score + consensus_rrf_bonus
         merged_entries.sort(key=lambda e: (e["consensus_rrf"], e["best_sem"]), reverse=True)
         candidates = [entry["candidate"] for entry in merged_entries]
         hits_by_path = {entry["candidate"].path: entry["hits"] for entry in merged_entries}
         best_query_by_path = {entry["candidate"].path: entry["best_query"] for entry in merged_entries}
+        part_cands_by_path = {entry["candidate"].path: entry["part_candidates"] for entry in merged_entries}
 
         # 3. 单次统一去重 CrossEncoder 精排（每个唯一候选与其最佳匹配分段配对）
         rerank_scores: Optional[List[float]] = None
@@ -503,7 +667,7 @@ class RadarPipeline:
             pairs = [
                 [
                     self._truncate_head_tail(best_query_by_path[c.path], ranking_config.RERANK_QUERY_MAX_CHARS),
-                    f"[{c.full_path or c.title}]\n{c.snippet}",
+                    self._format_rerank_passage(c),
                 ]
                 for c in pool_for_rerank
             ]
@@ -569,6 +733,16 @@ class RadarPipeline:
             (reranked - recalled) * 1000, (time.perf_counter() - reranked) * 1000, all_warnings,
         )
 
+        def _materialize_merged_terms(path: str) -> List[str]:
+            merged_terms: List[str] = []
+            for pc in part_cands_by_path.get(path, ()):
+                for mt in pc.matched_terms:
+                    if mt not in merged_terms:
+                        merged_terms.append(mt)
+                        if len(merged_terms) >= 6:
+                            return merged_terms
+            return merged_terms
+
         def to_card_dict(f: CandidateFeatures, channel: str) -> Dict[str, Any]:
             score = f.relevance_score if channel == "related" else f.discover_score
             return {
@@ -580,7 +754,7 @@ class RadarPipeline:
                 "score": round(float(score), 4),
                 "labels": f.labels,
                 "matched_chunk_index": f.candidate.matched_chunk_index,
-                "matched_terms": f.candidate.matched_terms,
+                "matched_terms": _materialize_merged_terms(f.candidate.path),
             }
 
         return {

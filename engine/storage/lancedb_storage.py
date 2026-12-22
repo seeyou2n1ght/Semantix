@@ -12,6 +12,7 @@ logger = logging.getLogger("semantix")
 
 COLLECTION_NAME = "semantix_notes"
 INDEX_SCHEMA_VERSION = 2
+VECTOR_INDEX_MIN_ROWS = 15000
 
 
 class LanceDBStorage:
@@ -42,6 +43,8 @@ class LanceDBStorage:
         self._stopword_lock = threading.Lock()
         self.vault_stopwords: Dict[str, Set[str]] = self._load_custom_stopwords()
         self.vault_lexical_stats: Dict[str, Dict[str, Any]] = self._load_lexical_stats()
+        self._lexical_snapshot_cache: Dict[str, Dict[str, Any]] = {}
+        self._rebuild_lexical_snapshot_cache()
         for entry in self.vault_lexical_stats.values():
             if isinstance(entry, dict) and entry.get("domain_terms"):
                 from services.lexical import register_domain_terms
@@ -116,6 +119,8 @@ class LanceDBStorage:
         with self._stopword_lock:
             self._save_lexical_stats({})
             self.vault_lexical_stats = {}
+            self._lexical_snapshot_cache.clear()
+        self._invalidate_graph_cache(None)
         with self._fts_rebuild_lock:
             self._fts_dirty = False
             self._last_fts_rebuild_at = 0.0
@@ -170,6 +175,63 @@ class LanceDBStorage:
     def _save_lexical_stats(self, stats_by_vault: Dict[str, Dict[str, Any]]):
         self._save_json_atomic(self.lexical_stats_file, stats_by_vault, "lexical-stats-", "vault lexical stats")
 
+    @staticmethod
+    def _build_lexical_snapshot(entry: Dict[str, Any]) -> Dict[str, Any]:
+        raw_idf = entry.get("idf", {})
+        idf: Dict[str, float] = raw_idf if isinstance(raw_idf, dict) else {}
+        if idf:
+            sorted_idfs = sorted(float(v) for v in idf.values())
+            median_idf = sorted_idfs[len(sorted_idfs) // 2]
+            max_idf = sorted_idfs[-1]
+        else:
+            median_idf = 2.0
+            max_idf = 2.0
+        raw_bh = entry.get("boilerplate_headings", [])
+        boilerplate = (
+            frozenset(str(t).strip().lower() for t in raw_bh if t)
+            if isinstance(raw_bh, list)
+            else frozenset()
+        )
+        raw_st = entry.get("structural_terms", [])
+        structural = (
+            frozenset(str(t).strip().lower() for t in raw_st if t)
+            if isinstance(raw_st, list)
+            else frozenset()
+        )
+        return {
+            "idf": idf,
+            "median_idf": median_idf,
+            "max_idf": max_idf,
+            "boilerplate_headings": boilerplate,
+            "structural_terms": structural,
+        }
+
+    def _rebuild_lexical_snapshot_cache(self) -> None:
+        self._lexical_snapshot_cache = {
+            vid: self._build_lexical_snapshot(entry)
+            for vid, entry in self.vault_lexical_stats.items()
+            if isinstance(entry, dict)
+        }
+
+    def get_vault_lexical_snapshot(self, vault_id: str) -> Dict[str, Any]:
+        """Return a zero-copy read-only snapshot of precomputed vault lexical stats for hot query paths."""
+        with self._stopword_lock:
+            snap = self._lexical_snapshot_cache.get(vault_id)
+            if snap is not None:
+                return snap
+            entry = self.vault_lexical_stats.get(vault_id, {})
+            if isinstance(entry, dict) and entry:
+                snap = self._build_lexical_snapshot(entry)
+                self._lexical_snapshot_cache[vault_id] = snap
+                return snap
+            return {
+                "idf": {},
+                "median_idf": 2.0,
+                "max_idf": 2.0,
+                "boilerplate_headings": frozenset(),
+                "structural_terms": frozenset(),
+            }
+
     def get_vault_idf(self, vault_id: str) -> Dict[str, float]:
         with self._stopword_lock:
             entry = self.vault_lexical_stats.get(vault_id, {})
@@ -178,12 +240,18 @@ class LanceDBStorage:
 
     def get_vault_boilerplate_headings(self, vault_id: str) -> Set[str]:
         with self._stopword_lock:
+            snap = self._lexical_snapshot_cache.get(vault_id)
+            if snap is not None:
+                return set(snap["boilerplate_headings"])
             entry = self.vault_lexical_stats.get(vault_id, {})
             raw = entry.get("boilerplate_headings", [])
             return {str(t).strip().lower() for t in raw if t} if isinstance(raw, list) else set()
 
     def get_vault_structural_terms(self, vault_id: str) -> Set[str]:
         with self._stopword_lock:
+            snap = self._lexical_snapshot_cache.get(vault_id)
+            if snap is not None:
+                return set(snap["structural_terms"])
             entry = self.vault_lexical_stats.get(vault_id, {})
             raw = entry.get("structural_terms", [])
             return {str(t).strip().lower() for t in raw if t} if isinstance(raw, list) else set()
@@ -198,18 +266,20 @@ class LanceDBStorage:
         structural_terms: Optional[List[str]] = None,
     ):
         with self._stopword_lock:
+            entry = {
+                "total_docs": total_docs,
+                "idf": idf,
+                "domain_terms": domain_terms,
+                "boilerplate_headings": list(boilerplate_headings or []),
+                "structural_terms": list(structural_terms or []),
+            }
             updated = {
                 **self.vault_lexical_stats,
-                vault_id: {
-                    "total_docs": total_docs,
-                    "idf": idf,
-                    "domain_terms": domain_terms,
-                    "boilerplate_headings": list(boilerplate_headings or []),
-                    "structural_terms": list(structural_terms or []),
-                },
+                vault_id: entry,
             }
             self._save_lexical_stats(updated)
             self.vault_lexical_stats = updated
+            self._lexical_snapshot_cache[vault_id] = self._build_lexical_snapshot(entry)
 
     def _load_custom_stopwords(self) -> Dict[str, Set[str]]:
         data = self._load_json_file(self.stopword_file, "custom stopwords")
@@ -269,6 +339,14 @@ class LanceDBStorage:
             logger.error("Error getting indexed paths: %s", e)
             raise
 
+    @staticmethod
+    def _invalidate_graph_cache(vault_id: Optional[str]) -> None:
+        try:
+            from services.graph_service import vault_graph_service
+            vault_graph_service.invalidate(vault_id)
+        except Exception:
+            pass
+
     def delete_by_paths(self, vault_id: str, paths: List[str]):
         if not paths or self.table is None:
             return
@@ -277,6 +355,7 @@ class LanceDBStorage:
             formatted_paths = ", ".join([f"'{self._escape_sql_string(p)}'" for p in paths])
             where_clause = f"vault_id = '{self._escape_sql_string(vault_id)}' AND path IN ({formatted_paths})"
             self.table.delete(where_clause)
+            self._invalidate_graph_cache(vault_id)
             logger.info("Deleted %d paths for vault_id=%s", len(paths), vault_id)
         except Exception as e:
             logger.error("Error deleting paths: %s", e)
@@ -288,6 +367,7 @@ class LanceDBStorage:
         self._validate_identifier(vault_id, "vault_id")
         try:
             self.table.delete(f"vault_id = '{self._escape_sql_string(vault_id)}'")
+            self._invalidate_graph_cache(vault_id)
             self.set_vault_stopwords(vault_id, [])
             self.set_vault_lexical_stats(vault_id, {}, [], 0)
             # If the table is now completely empty and was dimension-mismatched, migrate schema safely
@@ -318,6 +398,8 @@ class LanceDBStorage:
          .when_not_matched_insert_all()
          .when_not_matched_by_source_delete(" OR ".join(scopes))
          .execute(data))
+        for vid in paths_by_vault:
+            self._invalidate_graph_cache(vid)
 
     def get_all_vault_ids(self) -> List[str]:
         if self.table is None or self.table.count_rows() == 0:
@@ -330,8 +412,11 @@ class LanceDBStorage:
         return [vid for vid in pc.unique(arrow_tbl.column("vault_id")).to_pylist() if vid]
 
     def ensure_query_indices(self) -> None:
-        """Drop stale legacy text_idx FTS index when fts_tokens_idx exists."""
-        if self.table is None or self.table.count_rows() == 0:
+        """Drop stale legacy text_idx FTS index and build ANN vector index for large vaults (>=15k chunks)."""
+        if self.table is None:
+            return
+        total_rows = self.table.count_rows()
+        if total_rows == 0:
             return
         try:
             indices = self.table.list_indices() if hasattr(self.table, "list_indices") else []
@@ -339,6 +424,23 @@ class LanceDBStorage:
             if "fts_tokens_idx" in names and "text_idx" in names and hasattr(self.table, "drop_index"):
                 self.table.drop_index("text_idx")
                 logger.info("Dropped stale legacy FTS index 'text_idx'.")
+
+            has_vector_idx = any(
+                "vector" in str(getattr(idx, "name", "")).lower()
+                or "vector" in str(getattr(idx, "columns", "")).lower()
+                for idx in indices
+            )
+            if total_rows >= VECTOR_INDEX_MIN_ROWS and not has_vector_idx and hasattr(self.table, "create_index"):
+                try:
+                    self.table.create_index(
+                        metric="cosine",
+                        vector_column_name="vector",
+                        index_type="IVF_HNSW_SQ",
+                        replace=False,
+                    )
+                    logger.info("Created IVF_HNSW_SQ vector index for large table (%d rows).", total_rows)
+                except Exception as ann_err:
+                    logger.debug("IVF_HNSW_SQ creation skipped (%s); falling back to exact vector scan.", ann_err)
         except Exception as e:
             logger.warning("Optional query index maintenance skipped: %s", e)
 

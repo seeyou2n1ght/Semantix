@@ -209,6 +209,7 @@ export default {
     INDEX_UNVERIFIED: "尚未完成索引核对；请检查或更新 Engine 并重建",
     INDEX_SYNC_PENDING: "待同步 {{count}} 篇",
     SEARCH_PARTIAL: "当前为部分结果，仍在扫描笔记其余内容。",
+    SEARCH_REFINING: "已展示快速召回结果，正在精排优化…",
     MATCH_POSITION_UNAVAILABLE: "已打开笔记。命中段落已变化或存在重复，无法准确定位。",
     SCAN_STOP: "停止扫描",
     SCAN_CANCELLED: "扫描已停止。当前展示的是部分结果或上次检索结果。",

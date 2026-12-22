@@ -2,7 +2,19 @@
 
 Tracks the current release state and open unverified gaps. Full release history lives in GitHub Releases and `git log`; design trade-offs live in [DECISION.md](DECISION.md).
 
-## Current Release: `v0.15.2` (2026-12-16)
+## Current Release: `v0.16.0` (2026-12-22)
+
+End-to-end CPU/GPU retrieval acceleration, zero-wait UX, ONNX Runtime hybrid backend, and 3-channel graph recall on top of `v0.15.2` (zero API/Index version break):
+- **Phase 1 (Zero-Wait UX)**: Plugin L1 session LRU cache (`src/core/result-cache.ts`, 0ms instant restore on file switch / Esc), non-blocking preemption (`SearchPreemptedError` across reranker micro-batches), pure-CPU progressive two-stage rendering (`Stage 1` fast recall ~13ms -> `Stage 2` reranked update), `SEARCH_REFINING` copy, transparent hardware/acceleration badge in Settings, and `POST /search/radar/stream` NDJSON endpoint (`capabilities: [..., "radar_stream"]`).
+- **Phase 2 (ONNX Runtime + Hardware-Optimal Inference)**: Added `onnxruntime` + `onnx` (`SEMANTIX_INFERENCE_BACKEND=auto|onnx|torch`) with persistent fused ONNX cache (`~/.cache/semantix/onnx`). Auto-routes CPU embedding to fused FP32 ONNX (`3.39ms` single query, `cos=1.000000`), Apple Silicon to CoreML EP when available, x86 CPU reranking to selective FFN-only dynamic INT8 (`SEMANTIX_CPU_INT8`, `int8_ffn`), and CUDA to direct FP16 + TF32 (`bs=32`, `pad_to_multiple_of=8`), plus reranker `(model, precision, query, passage)` LRU cache.
+- **Phase 3 & 4 (3-Channel Recall & Scaling)**: Zero-copy Vault lexical snapshot + precomputed O(1) `lexical_idf_coverage`, `Embedding || (Lexical + FTS)` overlap, parallel `note_scan`, in-memory `VaultGraphService` 3rd-channel recall (2-hop co-citation & rare cross-folder tag bridges for Focus Discover), Contextual Chunking (document lead prefix on multi-chunk body notes without schema changes), and automatic `IVF_HNSW_SQ` vector indexing for large vaults (`>= 15,000` chunks).
+- **Verified benchmarks (`eval_corpus_v2.json` + 10k-chunk/30k-IDF vault, zero accuracy regression)**:
+  - CPU `fast` / Stage-1 first-paint: `33.3ms → 13.8ms` (`P50 30.9ms → 13.1ms`, `2.41×`, Discover `4/21 → 5/21`)
+  - CPU `balanced` cold: `1386.8ms → 690.8ms` (`P95 2203.7ms → 976.9ms`, `2.01×`, Related equal `R@4=1.0000`, Discover `4/21 → 5/21`), warm cache `7.3ms` (`~190×`), CPU `note_scan` `1701.3ms → 970.2ms`
+  - CUDA `balanced` cold: `108.2ms → 100.1ms` (`P50 112.9ms → 105.2ms`, identical quality `NDCG@4=0.9696, R@4=1.0000`), warm `8.3ms`, CUDA `note_scan` `284.2ms → 209.9ms` (`-26.1%`)
+  - 10k-chunk / 30k-IDF `lexical_idf_coverage`: `18.9ms → 0.28ms` (`67×`)
+
+### Baseline from `v0.15.2` (2026-12-16)
 
 Obsidian review compliance & on-demand model download patch on top of `v0.15.0`:
 - **Obsidian review lint fix & runbook**: Removed the unnecessary type assertion flagged in `src/core/local-storage.ts` and documented Obsidian Community Plugin review pitfalls and release guardrails in [RELEASE.md](RELEASE.md).

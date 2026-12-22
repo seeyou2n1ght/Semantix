@@ -4,11 +4,19 @@ import logging
 import threading
 import time
 from collections import OrderedDict
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
+import numpy as np
 import torch
 from sentence_transformers import SentenceTransformer
 from services.device_service import device_manager
+from services.onnx_runtime import (
+    get_available_ort_providers,
+    load_or_build_embedding_onnx_session,
+    normalize_rows_np,
+)
 from config.model_config import (
+    get_cpu_threads,
+    get_inference_backend,
     resolve_model_profile,
     embedding_load_options,
     is_model_cached,
@@ -43,6 +51,9 @@ class EmbeddingService:
         self._load_error: Optional[Exception] = None
         self._lock = threading.Lock()
         self._query_cache: OrderedDict[Tuple[str, str, str], List[float]] = OrderedDict()
+        self._direct_pooling_mode: Optional[str] = None
+        self._direct_do_lower_case: bool = False
+        self._onnx_session: Optional[Any] = None
 
         is_testing = os.getenv("SEMANTIX_TESTING", "").lower() in ("1", "true") or "pytest" in sys.modules
         if not is_testing:
@@ -53,9 +64,110 @@ class EmbeddingService:
         thread = threading.Thread(target=self._load_model, daemon=True)
         thread.start()
 
+    def _detect_direct_pooling_mode(self) -> Optional[str]:
+        """Detect whether self._model supports zero-overhead direct Transformer forward (CLS or mean pooling)."""
+        model = self._model
+        if model is None or not hasattr(model, "tokenizer"):
+            return None
+        try:
+            modules = list(model)
+            if len(modules) < 2 or len(modules) > 3:
+                return None
+            if not hasattr(modules[0], "auto_model") or not hasattr(modules[1], "get_pooling_mode_str"):
+                return None
+            if len(modules) == 3 and modules[2].__class__.__name__ != "Normalize":
+                return None
+            mode = modules[1].get_pooling_mode_str()
+            if mode in ("cls", "mean"):
+                return mode
+        except Exception:
+            return None
+        return None
+
+    def _encode_onnx(self, texts: List[str], batch_size: int) -> List[List[float]]:
+        """Run fused ONNX Runtime embedding session with L2 normalization (cos=1.0000 vs PyTorch)."""
+        tokenizer = self._model.tokenizer
+        max_len = getattr(self._model, "max_seq_length", 512) or 512
+        n = len(texts)
+        order = list(range(n)) if n <= batch_size else sorted(range(n), key=lambda i: len(texts[i]))
+        do_lower = self._direct_do_lower_case
+        results: List[Optional[List[float]]] = [None] * n
+        for start in range(0, n, batch_size):
+            idxs = order[start : start + batch_size]
+            batch_texts = [texts[i].lower() for i in idxs] if do_lower else [texts[i] for i in idxs]
+            enc = tokenizer(
+                batch_texts,
+                padding=len(batch_texts) > 1,
+                truncation=True,
+                max_length=max_len,
+                return_tensors="np",
+            )
+            raw = self._onnx_session.run(
+                None,
+                {
+                    "input_ids": enc["input_ids"].astype(np.int64),
+                    "attention_mask": enc["attention_mask"].astype(np.int64),
+                },
+            )[0]
+            vecs = normalize_rows_np(raw).tolist()
+            for orig_idx, vec in zip(idxs, vecs):
+                results[orig_idx] = vec
+        return [r if r is not None else [] for r in results]
+
+    def _encode_direct(self, texts: List[str], batch_size: int) -> List[List[float]]:
+        """Direct tokenized forward + pooling + L2 normalize under torch.inference_mode."""
+        model = self._model
+        auto_model = model[0].auto_model
+        tokenizer = model.tokenizer
+        max_len = getattr(model, "max_seq_length", 512) or 512
+        dev = next(auto_model.parameters()).device
+        is_cuda = dev.type == "cuda"
+        pad_mult = 8 if is_cuda else None
+        mode = self._direct_pooling_mode
+
+        n = len(texts)
+        if n <= batch_size:
+            order = list(range(n))
+        else:
+            order = sorted(range(n), key=lambda i: len(texts[i]))
+
+        do_lower = self._direct_do_lower_case
+        results: List[Optional[List[float]]] = [None] * n
+        with torch.inference_mode():
+            for start in range(0, n, batch_size):
+                idxs = order[start : start + batch_size]
+                batch_texts = [texts[i].lower() for i in idxs] if do_lower else [texts[i] for i in idxs]
+                enc = tokenizer(
+                    batch_texts,
+                    padding=len(batch_texts) > 1 or is_cuda,
+                    pad_to_multiple_of=pad_mult,
+                    truncation=True,
+                    max_length=max_len,
+                    return_tensors="pt",
+                )
+                if is_cuda:
+                    enc = {k: v.to(dev, non_blocking=True) for k, v in enc.items()}
+                elif dev.type != "cpu":
+                    enc = {k: v.to(dev) for k, v in enc.items()}
+
+                token_embeddings = auto_model(**enc).last_hidden_state
+                if mode == "cls":
+                    pooled = token_embeddings[:, 0]
+                else:
+                    mask = enc["attention_mask"].unsqueeze(-1).to(token_embeddings.dtype)
+                    denom = mask.sum(dim=1).clamp(min=1e-9)
+                    pooled = (token_embeddings * mask).sum(dim=1) / denom
+
+                normalized = torch.nn.functional.normalize(pooled.float(), p=2, dim=-1)
+                vecs = normalized.cpu().tolist()
+                for orig_idx, vec in zip(idxs, vecs):
+                    results[orig_idx] = vec
+        return [r if r is not None else [] for r in results]
+
     def _load_model(self):
         try:
             target_device = device_manager.get_preferred_device()
+            device_manager.configure_runtime(target_device)
             self.profile = resolve_model_profile(target_device)
             if not self._model:
                 self.model_name = self._explicit_model_name or self.profile.embedding_model
@@ -64,6 +176,8 @@ class EmbeddingService:
                 self.configured_dim = self.profile.embedding_dim
                 self.query_prefix = self.profile.embedding_query_prefix
             self._query_cache.clear()
+            self._direct_pooling_mode = None
+            self._onnx_session = None
 
             use_fp16 = target_device != "cpu" and self.profile.use_fp16_on_gpu
             cached = is_model_cached(self.model_name)
@@ -105,11 +219,37 @@ class EmbeddingService:
 
             self._embedding_dim = self._model.get_sentence_embedding_dimension()
             self.configured_dim = self._embedding_dim or self.configured_dim
+            self._direct_pooling_mode = self._detect_direct_pooling_mode()
+            self._direct_do_lower_case = bool(
+                self._direct_pooling_mode is not None
+                and getattr(self._model[0], "do_lower_case", False)
+            )
+            if self._direct_pooling_mode is not None:
+                auto_model = self._model[0].auto_model
+                auto_model.eval()
+                auto_model.requires_grad_(False)
+                backend = get_inference_backend()
+                if self.active_device == "cpu" and backend in ("auto", "onnx"):
+                    req_threads = get_cpu_threads()
+                    ort_threads = req_threads if req_threads > 0 else min(8, max(2, os.cpu_count() or 4))
+                    prefer_coreml = "CoreMLExecutionProvider" in get_available_ort_providers()
+                    sess = load_or_build_embedding_onnx_session(
+                        self._model,
+                        self.model_name,
+                        self._direct_pooling_mode,
+                        intra_threads=ort_threads,
+                        prefer_coreml=prefer_coreml,
+                    )
+                    if sess is not None:
+                        self._onnx_session = sess
+                        self.precision = "onnx_fp32"
             self._load_error = None
             logger.info(
-                "Embedding model loaded on %s (%s). Dimension: %s",
+                "Embedding model loaded on %s (%s, direct=%s, onnx=%s). Dimension: %s",
                 self.active_device,
                 self.precision,
+                self._direct_pooling_mode or "fallback",
+                self._onnx_session is not None,
                 self._embedding_dim,
             )
         except Exception as e:
@@ -148,6 +288,10 @@ class EmbeddingService:
                 raise RuntimeError(f"Model not available: {self._load_error}")
             batch_size = 64 if (self.active_device and self.active_device != "cpu") else 32
             try:
+                if self._onnx_session is not None:
+                    return self._encode_onnx(texts, batch_size=batch_size)
+                if self._direct_pooling_mode is not None:
+                    return self._encode_direct(texts, batch_size=batch_size)
                 embeddings = self._model.encode(
                     texts,
                     normalize_embeddings=True,
@@ -171,6 +315,8 @@ class EmbeddingService:
                     self.precision = "fp32"
                     self._query_cache.clear()
                     device_manager.mark_fallback("embedding", f"Runtime inference failure: {e}")
+                    if self._direct_pooling_mode is not None:
+                        return self._encode_direct(texts, batch_size=32)
                     embeddings = self._model.encode(
                         texts,
                         normalize_embeddings=True,

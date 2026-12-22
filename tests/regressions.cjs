@@ -189,6 +189,7 @@ class MockEl {
         let capturedListener = null;
         const contextMod = loadTs('src/core/context.ts', { obsidian: { Editor: class {}, MarkdownView: class {} } }, { window: fakeWindow });
         const queryGateMod = loadTs('src/core/query-gate.ts', {}, { window: fakeWindow });
+        const resultCacheMod = loadTs('src/core/result-cache.ts', {}, { window: fakeWindow });
         const stabilizerMod = loadTs('src/core/result-stabilizer.ts', {}, { window: fakeWindow });
         const noteScanMod = loadTs('src/core/note-scan.ts', { '../utils/markdown': loadTs('src/utils/markdown.ts') }, { window: fakeWindow });
         let capturedPluginClass = null;
@@ -196,6 +197,7 @@ class MockEl {
             obsidian: { MarkdownView: class {}, TFile: class {}, Notice: class {}, Editor: class {}, debounce: (fn) => fn },
             './context': contextMod,
             './query-gate': queryGateMod,
+            './result-cache': resultCacheMod,
             './result-stabilizer': stabilizerMod,
             './note-scan': noteScanMod,
             '../ui/radar-view': { RADAR_VIEW_TYPE: 'radar', RadarView: class {} },

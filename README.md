@@ -7,7 +7,7 @@ Semantix runs beside your editor and surfaces two streams from your own vault—
 - **Related**: Notes most directly relevant to what you are writing or searching right now.
 - **Discover**: Relevant yet diverse notes from other topics or folders to spark unexpected connections.
 
-> Version: `v0.15.2` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
+> Version: `v0.16.0` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
 
 ---
 
@@ -19,7 +19,7 @@ Semantix runs beside your editor and surfaces two streams from your own vault—
 - **One-Click Card Ignore**: Dismiss irrelevant suggestions right from the sidebar.
 - **Hardware-Adaptive Local Models**:
   - **NVIDIA GPU (`gpu_m3`, auto on CUDA)**: `BAAI/bge-m3` (1024-dim, FP16) + `BAAI/bge-reranker-v2-m3` (FP16) for strong bilingual (Chinese/English), code, and long-context retrieval.
-  - **CPU (`cpu_light`, auto on CPU-only machines)**: `BAAI/bge-small-zh-v1.5` (512-dim, FP32) + `BAAI/bge-reranker-base` (FP32) for lower memory usage.
+  - **CPU (`cpu_light`, auto on CPU-only machines)**: `BAAI/bge-small-zh-v1.5` (512-dim, FP32) + `BAAI/bge-reranker-base` (FFN dynamic INT8 on CPU by default, toggleable to FP32 via `SEMANTIX_CPU_INT8=0`) for lower memory usage and faster CPU reranking.
   - Switch profiles anytime in **Settings → Advanced & Maintenance → Model profile**.
 - **Vault Isolation & Safe Storage Reclaim**: Multiple vaults safely share one engine (every query and write is strictly vault-scoped). Manual **Optimize storage** reclaims old snapshots older than a safe 60-second active-reader window without risking concurrent reads.
 - **Multi-Device Sync Safe**: Retrieval preferences (ranking quality, exclusions, stopwords, etc.) stay in `.obsidian/plugins/semantix/data.json` so they sync cleanly across devices, while machine-specific engine settings (mode, URL, API token, backend path, auto-start, model profile) and incremental index signatures are stored locally per device (Obsidian local storage + IndexedDB) and never overwrite other machines.
@@ -74,6 +74,9 @@ Daily options live in Obsidian Settings. For custom deployments or remote engine
 | `SEMANTIX_EMBEDDING_MODEL` | *(from profile)* | Override the embedding model ID (e.g. `BAAI/bge-m3`). |
 | `SEMANTIX_RERANKER_MODEL` | *(from profile)* | Override the reranker model ID (e.g. `BAAI/bge-reranker-v2-m3`). |
 | `SEMANTIX_USE_FP16` | `auto` | Set `1` or `0` to force/disable FP16 on CUDA. |
+| `SEMANTIX_INFERENCE_BACKEND` | `auto` | Inference backend: `auto` (ONNX Runtime fused FP32 embedding on CPU + fastest reranker per hardware), `onnx`, or `torch`. |
+| `SEMANTIX_CPU_INT8` | `1` | Set `1` or `0` to enable/disable selective FFN-only dynamic INT8 quantization for CPU rerankers (`int8_ffn` vs `fp32`). |
+| `SEMANTIX_CPU_THREADS` | `0` *(auto)* | Explicit PyTorch CPU intra-op thread count (`0` auto-tunes up to 16 logical CPUs when `OMP_NUM_THREADS`/`MKL_NUM_THREADS` are unset). |
 | `SEMANTIX_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` only on a trusted LAN with a token). |
 | `SEMANTIX_PORT` | `8000` | HTTP server port. |
 | `SEMANTIX_DB_PATH` | `engine/semantix_lance` | Directory for the LanceDB index and lexical stats. |

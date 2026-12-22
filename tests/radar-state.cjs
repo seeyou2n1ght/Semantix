@@ -42,6 +42,7 @@ const modules = {
     '../ui/radar-view': { RADAR_VIEW_TYPE: 'radar', RadarView },
     './context': { ContextEngine: class {} },
     './query-gate': { QueryChangeGate: class { reset() {} } },
+    './result-cache': { RadarResultCache: class { getRevision() { return 0; } invalidate() {} get() { return null; } set() {} } },
     './result-stabilizer': { ResultStabilizer: class { stabilize(related, discover) { return { related, discover }; } } },
     './note-scan': noteScan
 };

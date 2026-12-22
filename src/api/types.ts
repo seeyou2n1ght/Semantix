@@ -147,5 +147,15 @@ export interface HealthResponse {
     index_version?: string;
     requires_rebuild?: boolean;
     schema_error?: string | null;
+    hardware?: {
+        device?: string;
+        device_name?: string;
+        acceleration?: 'gpu' | 'mps' | 'none';
+        cuda_available?: boolean;
+        vram_total_mb?: number | null;
+        vram_used_mb?: number | null;
+        is_degraded?: boolean;
+        fallback_reason?: string | null;
+    };
 }
 

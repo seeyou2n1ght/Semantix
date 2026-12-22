@@ -7,6 +7,7 @@ import { RADAR_VIEW_TYPE, RadarView } from '../ui/radar-view';
 import { ContextEngine, ContextSnapshot } from './context';
 import { loadChipDismissCounts, saveChipDismissCounts } from './local-storage';
 import { QueryChangeGate } from './query-gate';
+import { RadarResultCache } from './result-cache';
 import { ResultStabilizer } from './result-stabilizer';
 import { mergeNoteResults, splitNoteQueries } from './note-scan';
 
@@ -16,6 +17,7 @@ export class RadarEngine {
     plugin: SemantixPlugin;
     private contextEngine: ContextEngine;
     private queryGate: QueryChangeGate;
+    private resultCache: RadarResultCache;
     private stabilizer: ResultStabilizer;
 
     private currentSearchId: number = 0;
@@ -34,8 +36,23 @@ export class RadarEngine {
         this.plugin = plugin;
         this.contextEngine = new ContextEngine();
         this.queryGate = new QueryChangeGate();
+        this.resultCache = new RadarResultCache();
         this.stabilizer = new ResultStabilizer();
         this.setupDebounce();
+    }
+
+    public invalidateResultCache(): void {
+        this.resultCache.invalidate();
+    }
+
+    private shouldUseProgressiveTwoStage(rankingMode: string): boolean {
+        if (rankingMode === 'fast') return false;
+        const health = this.plugin.apiClient.lastHealthResponse;
+        return health?.hardware?.acceleration === 'none';
+    }
+
+    private buildResultCacheKey(parts: Array<string | number | undefined>): string {
+        return `${this.resultCache.getRevision()}\0${parts.map(p => (p === undefined ? '' : String(p))).join('\0')}`;
     }
 
     public isInActiveSearch(): boolean {
@@ -263,9 +280,42 @@ export class RadarEngine {
         const contextId = `search:${searchId}`;
         const activeFile = this.getCurrentMarkdownView()?.file;
         const topK = Math.max(6, (this.plugin.settings.topNResults || 4) * 2);
+        const rankingMode = this.plugin.settings.rankingMode || 'balanced';
+        const effectiveStopwords = this.getEffectiveStopwords();
+        const mmrLambda = this.plugin.settings.mmrLambda ?? 0.65;
+        const cacheKey = this.buildResultCacheKey([
+            this.plugin.vaultId,
+            'search',
+            trimmed,
+            rankingMode,
+            topK,
+            mmrLambda,
+            excludes.join('|'),
+            effectiveStopwords.join('|'),
+        ]);
+        const cached = this.resultCache.get(cacheKey);
+        if (cached) {
+            this.activeSearch = null;
+            this.clearLoading();
+            this.lastRenderedScope = 'search';
+            this.lastResponseHadDegradedReranker = false;
+            this.renderResults(
+                cached.related || [],
+                [],
+                undefined,
+                undefined,
+                trimmed,
+                cached.warnings,
+                false,
+                undefined,
+                'search',
+                cached.query_terms || []
+            );
+            return;
+        }
 
         try {
-            const response = await this.requestLatest({
+            const baseReq: RadarSearchRequest = {
                 vault_id: this.plugin.vaultId,
                 context_id: contextId,
                 query_mode: 'search',
@@ -277,20 +327,45 @@ export class RadarEngine {
                 },
                 top_k_related: topK,
                 top_k_discover: 0,
-                ranking_mode: this.plugin.settings.rankingMode || 'balanced',
+                ranking_mode: rankingMode,
                 exclude_paths: excludes,
-                custom_stopwords: this.getEffectiveStopwords(),
-                mmr_lambda: this.plugin.settings.mmrLambda ?? 0.65
-            }, searchId);
+                custom_stopwords: effectiveStopwords,
+                mmr_lambda: mmrLambda
+            };
+
+            if (this.shouldUseProgressiveTwoStage(rankingMode)) {
+                const fastResp = await this.requestLatest({ ...baseReq, ranking_mode: 'fast' }, searchId);
+                if (searchId !== this.currentSearchId) return;
+                if (fastResp && fastResp.context_id === contextId && !fastResp.warnings?.includes('search_preempted')) {
+                    this.renderResults(
+                        fastResp.related || [],
+                        [],
+                        undefined,
+                        undefined,
+                        trimmed,
+                        fastResp.warnings,
+                        true,
+                        undefined,
+                        'search',
+                        fastResp.query_terms || []
+                    );
+                }
+            }
+
+            const response = await this.requestLatest(baseReq, searchId);
 
             if (searchId !== this.currentSearchId) return;
             if (!response || response.context_id !== contextId) {
                 this.showActiveSearchError(trimmed);
                 return;
             }
+            if (response.warnings?.includes('search_preempted')) return;
 
             this.lastRenderedScope = 'search';
             this.lastResponseHadDegradedReranker = Boolean(response.warnings?.includes('reranker_unavailable'));
+            if (!this.lastResponseHadDegradedReranker && (!response.warnings || response.warnings.length === 0)) {
+                this.resultCache.set(cacheKey, response);
+            }
             this.renderResults(
                 response.related || [],
                 [],
@@ -449,6 +524,7 @@ export class RadarEngine {
     }
 
     public invalidateForSettingsChange() {
+        this.resultCache.invalidate();
         this.refreshScopeAfterSettingsChange = this.refreshScopeAfterSettingsChange || this.activeSearch?.scope || this.lastRenderedScope;
         this.currentSearchId++;
         this.activeSearch = null;
@@ -486,8 +562,14 @@ export class RadarEngine {
         send: () => Promise<RadarSearchResponse | null>,
         searchId: number
     ): Promise<RadarSearchResponse | null> {
+        const supportsPreemption = this.plugin.apiClient.lastHealthResponse?.capabilities?.includes('radar_stream') === true;
         if (this.requestInFlight) {
-            try { await this.requestInFlight; } catch { /* The owning search reports failure. */ }
+            if (supportsPreemption) {
+                // Coalesce burst triggers in the same turn, then dispatch immediately to preempt stale backend reranking.
+                await Promise.resolve();
+            } else {
+                try { await this.requestInFlight; } catch { /* The owning search reports failure. */ }
+            }
         }
         if (searchId !== this.currentSearchId) return null;
         const pending = send();
@@ -552,6 +634,52 @@ export class RadarEngine {
 
         const configuredStopwords = this.getConfiguredStopwords();
         const suppressedDisplayTerms = this.getSuppressedDisplayTerms();
+        const rankingMode = this.plugin.settings.rankingMode || 'balanced';
+        const topN = this.plugin.settings.topNResults || 4;
+        const mmrLambda = this.plugin.settings.mmrLambda ?? 0.65;
+
+        const focusCacheKey = snapshot.context.scope === 'focus'
+            ? this.buildResultCacheKey([
+                this.plugin.vaultId,
+                'focus',
+                snapshot.context.path,
+                snapshot.context.heading,
+                snapshot.cleanedText,
+                rankingMode,
+                topN,
+                mmrLambda,
+                excludes.join('|'),
+                configuredStopwords.join('|'),
+                suppressedDisplayTerms.join('|'),
+            ])
+            : null;
+        if (focusCacheKey) {
+            const cached = this.resultCache.get(focusCacheKey);
+            if (cached) {
+                this.activeSearch = null;
+                this.clearLoading();
+                this.lastRenderedScope = 'focus';
+                this.lastResponseHadDegradedReranker = false;
+                const stabilized = this.stabilizer.stabilize(
+                    cached.related || [],
+                    cached.discover || [],
+                    snapshot.transitionType
+                );
+                this.renderResults(
+                    stabilized.related,
+                    stabilized.discover,
+                    snapshot.context.path,
+                    snapshot.context.heading,
+                    snapshot.cleanedText,
+                    cached.warnings,
+                    false,
+                    snapshot.sourceKind,
+                    'focus',
+                    cached.query_terms || []
+                );
+                return;
+            }
+        }
 
         try {
             const queries = snapshot.context.scope === 'note'
@@ -573,13 +701,13 @@ export class RadarEngine {
                     parts: queries,
                     tags: snapshot.context.tags,
                     links: snapshot.context.links,
-                    top_k_related: this.plugin.settings.topNResults || 4,
-                    top_k_discover: this.plugin.settings.topNResults || 4,
-                    ranking_mode: this.plugin.settings.rankingMode || 'balanced',
+                    top_k_related: topN,
+                    top_k_discover: topN,
+                    ranking_mode: rankingMode,
                     exclude_paths: excludes,
                     custom_stopwords: configuredStopwords,
                     suppressed_display_terms: suppressedDisplayTerms,
-                    mmr_lambda: this.plugin.settings.mmrLambda ?? 0.65
+                    mmr_lambda: mmrLambda
                 }, searchId);
                 if (searchId !== this.currentSearchId) return;
                 if (!response || response.context_id !== snapshot.contextId) {
@@ -592,31 +720,60 @@ export class RadarEngine {
                 const responses: RadarSearchResponse[] = [];
                 for (const [index, query] of queries.entries()) {
                     const contextId = queries.length === 1 ? snapshot.contextId : `${snapshot.contextId}#${index}`;
-                    const partResponse = await this.requestLatest({
+                    const reqPayload: RadarSearchRequest = {
                         vault_id: this.plugin.vaultId,
                         context_id: contextId,
                         query_mode: 'focus',
                         context: { ...snapshot.context, text: query },
-                        top_k_related: this.plugin.settings.topNResults || 4,
-                        top_k_discover: this.plugin.settings.topNResults || 4,
-                        ranking_mode: this.plugin.settings.rankingMode || 'balanced',
+                        top_k_related: topN,
+                        top_k_discover: topN,
+                        ranking_mode: rankingMode,
                         exclude_paths: excludes,
                         custom_stopwords: configuredStopwords,
                         suppressed_display_terms: suppressedDisplayTerms,
-                        mmr_lambda: this.plugin.settings.mmrLambda ?? 0.65
-                    }, searchId);
+                        mmr_lambda: mmrLambda
+                    };
+                    if (
+                        snapshot.context.scope === 'focus'
+                        && queries.length === 1
+                        && this.shouldUseProgressiveTwoStage(rankingMode)
+                    ) {
+                        const fastResp = await this.requestLatest({ ...reqPayload, ranking_mode: 'fast' }, searchId);
+                        if (searchId !== this.currentSearchId) return;
+                        if (fastResp && fastResp.context_id === contextId && !fastResp.warnings?.includes('search_preempted')) {
+                            const prelim = this.stabilizer.stabilize(
+                                fastResp.related || [],
+                                fastResp.discover || [],
+                                snapshot.transitionType
+                            );
+                            this.renderResults(
+                                prelim.related,
+                                prelim.discover,
+                                snapshot.context.path,
+                                snapshot.context.heading,
+                                snapshot.cleanedText,
+                                fastResp.warnings,
+                                true,
+                                snapshot.sourceKind,
+                                'focus',
+                                fastResp.query_terms || []
+                            );
+                        }
+                    }
+                    const partResponse = await this.requestLatest(reqPayload, searchId);
                     if (searchId !== this.currentSearchId) return;
                     if (!partResponse || partResponse.context_id !== contextId) {
                         this.showSearchError(snapshot);
                         return;
                     }
+                    if (partResponse.warnings?.includes('search_preempted')) return;
                     responses.push(partResponse);
                     if (snapshot.context.scope === 'note') {
                         const currentView = this.getCurrentMarkdownView();
                         if (!currentView || currentView.file?.path !== snapshot.context.path
                             || this.contextEngine.captureNoteSnapshot(currentView)?.cleanedText !== snapshot.cleanedText) return;
                         if (index + 1 < queries.length) {
-                            const partial = mergeNoteResults(responses, this.plugin.settings.topNResults || 4);
+                            const partial = mergeNoteResults(responses, topN);
                             this.renderResults(partial.related, partial.discover, snapshot.context.path,
                                 snapshot.context.heading, undefined, partial.warnings, true, snapshot.sourceKind,
                                 'focus', partResponse.query_terms || []);
@@ -625,7 +782,7 @@ export class RadarEngine {
                     }
                 }
                 response = responses.length === 1 ? (responses[0] ?? null)
-                    : { context_id: snapshot.contextId, ...mergeNoteResults(responses, this.plugin.settings.topNResults || 4) };
+                    : { context_id: snapshot.contextId, ...mergeNoteResults(responses, topN) };
             }
 
             if (searchId !== this.currentSearchId) {
@@ -643,6 +800,13 @@ export class RadarEngine {
             if (response) {
                 this.lastRenderedScope = snapshot.context.scope;
                 this.lastResponseHadDegradedReranker = Boolean(response.warnings?.includes('reranker_unavailable'));
+                if (
+                    focusCacheKey
+                    && !this.lastResponseHadDegradedReranker
+                    && (!response.warnings || response.warnings.length === 0)
+                ) {
+                    this.resultCache.set(focusCacheKey, response);
+                }
                 const stabilized = this.stabilizer.stabilize(
                     response.related || [],
                     response.discover || [],

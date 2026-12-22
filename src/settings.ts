@@ -397,7 +397,16 @@ export class SemantixSettingTab extends PluginSettingTab {
             const sizeStr = this.dbMetrics?.db_size_bytes === undefined
                 ? '' : this.formatBytes(this.dbMetrics.db_size_bytes);
             const modelName = health?.embedding_model?.split('/').pop() || t('STATUS_UNKNOWN');
-            const profileTag = health?.model_profile ? ` [${health.model_profile}]` : '';
+            const accel = health?.hardware?.acceleration;
+            const accelLabel = accel === 'gpu' ? 'GPU' : (accel === 'mps' ? 'MPS' : (accel === 'none' ? 'CPU' : ''));
+            const precTokens: string[] = [];
+            if (health?.embedding_precision === 'onnx_fp32') precTokens.push('ONNX');
+            else if (health?.embedding_precision === 'fp16') precTokens.push('FP16');
+            if (health?.reranker_precision === 'int8_ffn' || health?.reranker_precision === 'onnx_int8') {
+                precTokens.push('INT8');
+            }
+            const runtimeBadgeParts = [accelLabel || health?.model_profile || '', precTokens.join('/')].filter(Boolean);
+            const profileTag = runtimeBadgeParts.length > 0 ? ` [${runtimeBadgeParts.join(' · ')}]` : '';
             const relativeTime = this.formatRelativeTime(this.dbMetrics?.last_index_at);
             const pendingCount = this.plugin.syncManager.getPendingCount();
 

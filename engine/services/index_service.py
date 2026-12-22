@@ -122,7 +122,8 @@ class IndexService:
                 continue
 
             chunks_with_idx = split_into_chunks(text)
-            if not chunks_with_idx:
+            is_heading_only_fallback = not chunks_with_idx
+            if is_heading_only_fallback:
                 chunks_with_idx = [
                     (part, part, index, "")
                     for index, part in enumerate(_sliding_window_split(text, 400, 50))
@@ -133,10 +134,23 @@ class IndexService:
             if file_basename.lower().endswith(".md"):
                 file_basename = file_basename[:-3]
 
+            # Contextual chunking: extract a concise document lead summary so later chunks in long notes
+            # preserve core topic context without altering stored display text or index schema.
+            doc_lead = ""
+            if not is_heading_only_fallback and len(chunks_with_idx) > 1:
+                first_chunk_text = (chunks_with_idx[0][1] or "").strip().replace("\n", " ")
+                if len(first_chunk_text) >= 12:
+                    doc_lead = first_chunk_text[:90].strip()
+
             chunks_for_encoding = []
-            for _, child_text, _, h_str in chunks_with_idx:
+            for chunk_pos, (_, child_text, _, h_str) in enumerate(chunks_with_idx):
                 header_part = f" [{h_str}]" if h_str else ""
-                enriched_text = f"[{file_basename}]{header_part}\n{child_text}"
+                context_part = (
+                    f" ({doc_lead})"
+                    if (chunk_pos > 0 and doc_lead and doc_lead[:24] not in child_text)
+                    else ""
+                )
+                enriched_text = f"[{file_basename}]{header_part}{context_part}\n{child_text}"
                 chunks_for_encoding.append(enriched_text)
 
             prepared_docs.append((vault_id, path, file_basename, tags, links, chunks_with_idx, chunks_for_encoding))

@@ -7,7 +7,7 @@ class RadarView {constructor(){this.rendered=[];this.insufficient=0;}showLoading
 function load(file,modules={}){const exports={};vm.runInNewContext(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,{exports,require:n=>modules[n]||{},console,window:{setTimeout(fn){timers.set(++timerId,fn);return timerId;},clearTimeout(id){timers.delete(id);}}});return exports;}
 const obsidian={MarkdownView,TFile,debounce:fn=>{const callback=()=>fn();callback.cancel=()=>{};return callback;}};
 const ContextEngine=load('src/core/context.ts',{'../utils/markdown':load('src/utils/markdown.ts')}).ContextEngine;
-const Radar=load('src/core/radar.ts',{obsidian,'@codemirror/view':{},'../ui/radar-view':{RadarView,RADAR_VIEW_TYPE:'radar'},'./context':{ContextEngine},'./query-gate':load('src/core/query-gate.ts'),'./result-stabilizer':load('src/core/result-stabilizer.ts'),'./note-scan':load('src/core/note-scan.ts')}).RadarEngine;
+const Radar=load('src/core/radar.ts',{obsidian,'@codemirror/view':{},'../ui/radar-view':{RadarView,RADAR_VIEW_TYPE:'radar'},'./context':{ContextEngine},'./query-gate':load('src/core/query-gate.ts'),'./result-cache':load('src/core/result-cache.ts'),'./result-stabilizer':load('src/core/result-stabilizer.ts'),'./note-scan':load('src/core/note-scan.ts')}).RadarEngine;
 (async()=>{
  const sidebar=new RadarView(),view=new MarkdownView();view.file={path:'current.md',extension:'md',basename:'current'};
  let line=0,text='First meaningful sentence';

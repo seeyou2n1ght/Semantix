@@ -25,14 +25,14 @@ FastAPI sidecar (Python, engine/)
 
 | Method | Route | Contract |
 | --- | --- | --- |
-| `GET` | `/health`, `/ready`, `/ping` | Reports `ok \| loading \| error`, active `model_profile`, `embedding_dim`, `requires_rebuild`, `schema_error`, and `capabilities`: `["vault_indexed_paths", "continuous_idf", "query_mode", "note_scan_batch", "schema_recreate"]`. |
+| `GET` | `/health`, `/ready`, `/ping` | Reports `ok \| loading \| error`, active `model_profile`, `embedding_dim`, `requires_rebuild`, `schema_error`, and `capabilities`: `["vault_indexed_paths", "continuous_idf", "query_mode", "note_scan_batch", "schema_recreate", "radar_stream"]`. |
 | `GET` | `/index/status`, `/metrics` | Vault-scoped indexed counts + engine-wide storage/timing metrics. |
 | `GET` | `/index/paths` | Distinct indexed paths for `vault_id`; storage failure returns HTTP error, never an empty list. |
 | `POST` | `/index/batch`, `/index/delete` | Vault-scoped document replacement (preserving prior valid chunks on failure) and path deletion. |
 | `POST` | `/index/clear/request`, `/index/clear/confirm` | Two-step Vault-scoped destructive clear. |
 | `POST` | `/index/recreate-schema/request`, `/index/recreate-schema/confirm` | Two-step schema recreation for dimension mismatches (returns HTTP `409` if already healthy). |
 | `POST` | `/index/compute-stopwords`, `/index/rebuild-fts` | Recompute Vault lexical stats (`vault_lexical_stats.json`: smoothed IDF, domain terms, boilerplate headings, structural terms) and rebuild FTS index. |
-| `POST` | `/search/radar` | Focus or Active Search query (`query_mode: "focus" \| "search"`), supporting optional `custom_stopwords` and Focus-only soft `suppressed_display_terms`, echoing `context_id` and returning `query_terms`, `related`, `discover`, and optional `warnings`. |
+| `POST` | `/search/radar`, `/search/radar/stream` | Focus or Active Search query (`query_mode: "focus" \| "search"`), supporting optional `custom_stopwords`, Focus-only soft `suppressed_display_terms`, per-vault cooperative rerank preemption, and progressive NDJSON streaming (`/search/radar/stream`), echoing `context_id` and returning `query_terms`, `related`, `discover`, and optional `warnings`. |
 | `POST` | `/search/note-scan` | Single-request multi-part whole-note scan with cross-part consensus, Focus-only soft `suppressed_display_terms`, one unified rerank pass, and global MMR. |
 | `POST` | `/maintenance/run` | Physical maintenance: scheduled runs honor `retention_days >= 1` (default `7`); manual `reclaim_now: true` uses safe `grace_seconds >= 60` (`delete_unverified=False`). |
 

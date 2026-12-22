@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import time
@@ -8,6 +9,7 @@ import signal
 import ctypes
 from fastapi import FastAPI, HTTPException, Depends, Header, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from datetime import datetime, timedelta
 from typing import Dict, Optional
 from contextlib import asynccontextmanager
@@ -28,9 +30,23 @@ from models import (
     RadarCardItem,
 )
 from services.embedding_service import embedding_service
-from services.reranker_service import reranker_service
+from services.reranker_service import reranker_service, SearchPreemptedError
 from services.device_service import device_manager
 from services.database_service import storage, index_service, radar_pipeline
+
+_search_gen_lock = threading.Lock()
+_vault_search_gen: Dict[str, int] = {}
+
+
+def _next_search_generation(vault_id: str) -> int:
+    with _search_gen_lock:
+        nxt = _vault_search_gen.get(vault_id, 0) + 1
+        _vault_search_gen[vault_id] = nxt
+        return nxt
+
+
+def _is_search_preempted(vault_id: str, gen: int) -> bool:
+    return _vault_search_gen.get(vault_id, 0) != gen
 
 API_TOKEN = os.getenv("SEMANTIX_API_TOKEN", "").strip() or None
 ALLOWED_ORIGINS = [
@@ -119,7 +135,7 @@ def verify_token(x_semantix_token: str | None = Header(default=None)):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-ENGINE_VERSION = "0.15.2"
+ENGINE_VERSION = "0.16.0"
 API_VERSION = "2"
 INDEX_VERSION = "2"
 
@@ -222,6 +238,7 @@ def health_check():
         "query_mode",
         "note_scan_batch",
         "schema_recreate",
+        "radar_stream",
     ]
 
     base_payload = {
@@ -561,24 +578,40 @@ def radar_search(request: RadarSearchRequest):
             discover=[]
         )
 
+    my_gen = _next_search_generation(request.vault_id)
+    cancel_check = lambda: _is_search_preempted(request.vault_id, my_gen)
+    execute_kwargs = dict(
+        vault_id=request.vault_id,
+        query_text=query_text,
+        enable_adaptive_filtering=request.enable_adaptive_filtering,
+        custom_stopwords=request.custom_stopwords,
+        suppressed_display_terms=request.suppressed_display_terms,
+        current_path=ctx.path,
+        title=ctx.title,
+        heading=ctx.heading,
+        current_tags=ctx.tags,
+        current_links=ctx.links,
+        exclude_paths=request.exclude_paths,
+        top_k_related=request.top_k_related or 4,
+        top_k_discover=request.top_k_discover or 4,
+        ranking_mode=request.ranking_mode or "balanced",
+        mmr_lambda=request.mmr_lambda if request.mmr_lambda is not None else 0.65,
+        query_mode=request.query_mode,
+    )
+
     try:
-        radar_result = radar_pipeline.execute(
-            vault_id=request.vault_id,
-            query_text=query_text,
-            enable_adaptive_filtering=request.enable_adaptive_filtering,
-            custom_stopwords=request.custom_stopwords,
-            suppressed_display_terms=request.suppressed_display_terms,
-            current_path=ctx.path,
-            title=ctx.title,
-            heading=ctx.heading,
-            current_tags=ctx.tags,
-            current_links=ctx.links,
-            exclude_paths=request.exclude_paths,
-            top_k_related=request.top_k_related or 4,
-            top_k_discover=request.top_k_discover or 4,
-            ranking_mode=request.ranking_mode or "balanced",
-            mmr_lambda=request.mmr_lambda if request.mmr_lambda is not None else 0.65,
+        try:
+            radar_result = radar_pipeline.execute(**execute_kwargs, cancel_check=cancel_check)
+        except TypeError:
+            radar_result = radar_pipeline.execute(**execute_kwargs)
+    except SearchPreemptedError:
+        logger.debug("Radar search [%s] preempted by newer request.", request.context_id)
+        return RadarSearchResponse(
+            context_id=request.context_id,
+            related=[],
+            discover=[],
             query_mode=request.query_mode,
+            warnings=["search_preempted"],
         )
     except Exception as e:
         logger.error("Radar search failed: %s", e)
@@ -598,6 +631,55 @@ def radar_search(request: RadarSearchRequest):
         query_mode=radar_result.get("query_mode", request.query_mode),
         warnings=radar_result.get("warnings", []),
     )
+
+
+@app.post("/search/radar/stream", tags=["Search"])
+def radar_search_stream(request: RadarSearchRequest):
+    """Progressive NDJSON stream: Stage 1 fast recall (~20ms) followed by Stage 2 reranked results."""
+    ctx = request.context
+    query_text = ctx.text.strip() if ctx.text else ""
+    my_gen = _next_search_generation(request.vault_id)
+    cancel_check = lambda: _is_search_preempted(request.vault_id, my_gen)
+
+    def _event_gen():
+        if not query_text:
+            payload = {
+                "stage": "final",
+                "context_id": request.context_id,
+                "related": [],
+                "discover": [],
+                "query_terms": [],
+                "query_mode": request.query_mode,
+                "warnings": [],
+            }
+            yield json.dumps(payload, ensure_ascii=False) + "\n"
+            return
+        try:
+            for event in radar_pipeline.execute_stream(
+                vault_id=request.vault_id,
+                query_text=query_text,
+                enable_adaptive_filtering=request.enable_adaptive_filtering,
+                custom_stopwords=request.custom_stopwords,
+                suppressed_display_terms=request.suppressed_display_terms,
+                current_path=ctx.path,
+                title=ctx.title,
+                heading=ctx.heading,
+                current_tags=ctx.tags,
+                current_links=ctx.links,
+                exclude_paths=request.exclude_paths,
+                top_k_related=request.top_k_related or 4,
+                top_k_discover=request.top_k_discover or 4,
+                ranking_mode=request.ranking_mode or "balanced",
+                mmr_lambda=request.mmr_lambda if request.mmr_lambda is not None else 0.65,
+                query_mode=request.query_mode,
+                cancel_check=cancel_check,
+            ):
+                payload = {"context_id": request.context_id, **event}
+                yield json.dumps(payload, ensure_ascii=False) + "\n"
+        except SearchPreemptedError:
+            return
+
+    return StreamingResponse(_event_gen(), media_type="application/x-ndjson")
 
 
 @app.post("/search/note-scan", response_model=RadarSearchResponse, tags=["Search"])
