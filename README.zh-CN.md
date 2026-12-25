@@ -7,7 +7,7 @@ Semantix 运行在你的编辑器侧边栏，在你写作或查找资料时，�
 - **强相关（Related）**：与当前段落或搜索意图最直接相关的笔记。
 - **跨界发现（Discover）**：尚未建链的远距离语义关联与 2-hop 概念共引笔记（不依赖文件夹层级结构），用来激发跨主题联想。
 
-> 当前版本：`v0.17.1` · 仅支持桌面端 Obsidian `1.8.7+` · [English README](README.md)
+> 当前版本：`v0.18.0` · 仅支持桌面端 Obsidian `1.8.7+` · [English README](README.md)
 
 ---
 
@@ -78,4 +78,5 @@ uv run python main.py
 - **首次启动等待较久**：引擎正在下载本地模型权重至 `engine/models/hub/`（可通过 `SEMANTIX_MODELS_DIR` 自定义），可先执行 `cd engine && uv run python scripts/download_models.py` 直观看到进度。
 - **侧边栏提示“需要重建索引”**：通常是切换了模型配置或升级了新版高维模型，前往 **设置 → Semantix** 按两步确认重建即可。
 - **多次编辑或重建后目录占用变大**：前往 **设置 → Semantix → 高级与维护 → 存储维护** 点击 **优化存储空间**，系统会安全清理旧版本并汇报释放的空间大小。
+- **排查启动或连接异常**：前往 **设置 → Semantix → 高级与维护**，可开启 **调试日志（仅本机）** 并点击 **复制诊断报告**（自动脱敏 API 令牌，附带近期插件日志与引擎输出）。
 - **环境变量与远程部署参数**：全部 `SEMANTIX_*` 环境变量定义统一维护在英文主文档的 [Engine Environment Variables](README.md#engine-environment-variables)（避免双份参数表漂移）。

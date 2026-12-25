@@ -18,6 +18,11 @@ logger = logging.getLogger("semantix")
 _NOTE_SCAN_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="semantix-notescan")
 
 
+def shutdown_executors() -> None:
+    """Release module-level note-scan thread pool during graceful engine shutdown."""
+    _NOTE_SCAN_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+
+
 class RadarPipeline:
     """
     统一双流检索与排序管线：
@@ -721,6 +726,7 @@ class RadarPipeline:
         mmr_lambda: float = 0.65,
         custom_stopwords: Optional[List[str]] = None,
         suppressed_display_terms: Optional[List[str]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """
         单次批量全篇扫描：
@@ -749,6 +755,7 @@ class RadarPipeline:
                 custom_stopwords=custom_stopwords,
                 suppressed_display_terms=suppressed_display_terms,
                 query_mode="focus",
+                cancel_check=cancel_check,
             )
 
         all_warnings: List[str] = []
@@ -788,6 +795,11 @@ class RadarPipeline:
                     fut.cancel()
             raise
         embedded = time.perf_counter()
+        if cancel_check is not None and cancel_check():
+            for fut in prestarted_fts_list:
+                if fut is not None:
+                    fut.cancel()
+            raise SearchPreemptedError("Note scan preempted after embedding")
 
         # 2. 分段轻量召回（真实 RetrievalService 下并行拉取，并在首段附带单次图谱桥接召回，按原分段顺序确定性归并）
         valid_parts = [
@@ -892,6 +904,8 @@ class RadarPipeline:
         best_query_by_path = {entry["candidate"].path: entry["best_query"] for entry in merged_entries}
         part_cands_by_path = {entry["candidate"].path: entry["part_candidates"] for entry in merged_entries}
 
+        if cancel_check is not None and cancel_check():
+            raise SearchPreemptedError("Note scan preempted before reranking")
         # 3. 单次统一去重 CrossEncoder 精排（每个唯一候选与其最佳匹配分段配对）
         hub_targets, rare_tags, has_multi_tld = self._get_vault_graph_signals(vault_id)
         rerank_scores: Optional[List[float]] = None
@@ -937,7 +951,10 @@ class RadarPipeline:
                         ):
                             pairs_meta.append((idx, True))
                             pairs.append([q_str, self._format_rerank_passage(alt)])
-                    raw_scores = reranker_service.predict_pair_scores(pairs)
+                    try:
+                        raw_scores = reranker_service.predict_pair_scores(pairs, cancel_check=cancel_check)
+                    except TypeError:
+                        raw_scores = reranker_service.predict_pair_scores(pairs)
                     if raw_scores is not None:
                         if len(raw_scores) != len(pairs):
                             raise ValueError("Reranker score count does not match note-scan candidate count")
@@ -959,13 +976,22 @@ class RadarPipeline:
                     fallback_query = self._truncate_head_tail(
                         structured_parts[0], ranking_config.RERANK_QUERY_MAX_CHARS
                     )
-                    rerank_scores = reranker_service.predict_scores(
-                        fallback_query, [self._format_rerank_passage(c) for c in pool_for_rerank]
-                    )
+                    try:
+                        rerank_scores = reranker_service.predict_scores(
+                            fallback_query,
+                            [self._format_rerank_passage(c) for c in pool_for_rerank],
+                            cancel_check=cancel_check,
+                        )
+                    except TypeError:
+                        rerank_scores = reranker_service.predict_scores(
+                            fallback_query, [self._format_rerank_passage(c) for c in pool_for_rerank]
+                        )
                     if rerank_scores is not None:
                         if len(rerank_scores) != len(pool_for_rerank):
                             raise ValueError("Reranker score count does not match note-scan candidate count")
                         candidates = pool_for_rerank
+            except SearchPreemptedError:
+                raise
             except Exception as e:
                 logger.error("Note-scan reranking failed (%s), fallback to base semantic.", e)
                 rerank_scores = None

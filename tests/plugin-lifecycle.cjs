@@ -4,7 +4,7 @@ const vm = require('node:vm');
 const ts = require('typescript');
 
 const VIEW = 'semantix-whisperer-view';
-const HealthStatus = { READY: 'ready', LOADING: 'loading', ERROR: 'error', NONE: 'none' };
+const HealthStatus = { READY: 'ready', LOADING: 'loading', ERROR: 'error', AUTH_ERROR: 'auth_error', CONFLICT: 'conflict', NONE: 'none' };
 const modules = {
     obsidian: { Plugin: class {}, Modal: class {}, Notice: class {}, Platform: { isDesktop: true } },
     './ui/radar-view': { RADAR_VIEW_TYPE: VIEW },
@@ -155,18 +155,27 @@ function fixture() {
     assert.equal(recoveries, 1);
     assert.deepEqual(statuses, ['disconnected']);
     assert.deepEqual(readiness, [false]);
+    // Port conflict & auth error must NOT trigger blind self-healing and must map to distinct EnginePhase.
+    connection.apiClient.checkFullHealth = async () => HealthStatus.CONFLICT;
+    await connection.checkConnection({ silent: true });
+    assert.equal(recoveries, 1, 'port conflict must not trigger self-healing restart');
+    assert.equal(connection.getEnginePhase(), 'conflict');
+    connection.apiClient.checkFullHealth = async () => HealthStatus.AUTH_ERROR;
+    await connection.checkConnection({ silent: true });
+    assert.equal(recoveries, 1, 'auth error must not trigger self-healing restart');
+    assert.equal(connection.getEnginePhase(), 'auth_error');
     connection.apiClient = { checkFullHealth: async () => HealthStatus.READY,
         ping() {}, getIndexStatus: async () => null };
     connection.serviceManager.onHealthyStable = () => {};
     await connection.checkConnection({ silent: true });
-    assert.deepEqual(readiness, [false, true]);
+    assert.deepEqual(readiness, [false, false, false, true]);
     connection.apiClient.checkFullHealth = async () => HealthStatus.LOADING;
     await connection.checkConnection({ silent: true });
     connection.apiClient.checkFullHealth = async () => HealthStatus.ERROR;
     await connection.checkConnection({ silent: true });
     connection.serviceManager.isUserStopped = () => true;
     await connection.checkConnection({ silent: true });
-    assert.deepEqual(readiness, [false, true, false, false, false]);
+    assert.deepEqual(readiness, [false, false, false, true, false, false, false]);
 
     // Stop/unload during a health request cannot resume queued indexing.
     connection.serviceManager.isUserStopped = () => false;

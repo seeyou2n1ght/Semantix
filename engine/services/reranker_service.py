@@ -1,7 +1,9 @@
+import gc
 import os
 import sys
 import logging
 import threading
+import time
 from collections import OrderedDict
 from typing import Any, Callable, List, Optional, Tuple
 import numpy as np
@@ -54,6 +56,9 @@ class RerankerService:
         self._pair_cache: OrderedDict[Tuple[str, str, str, str], float] = OrderedDict()
         self._cache_model_id: int = 0
         self._onnx_session: Optional[Any] = None
+        self._tokenizer: Optional[Any] = None
+        self._max_length: int = RERANKER_MAX_LENGTH
+        self.last_used_at: float = 0.0
 
     @staticmethod
     def _select_cpu_qengine() -> Optional[str]:
@@ -162,8 +167,8 @@ class RerankerService:
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> List[float]:
         """Direct length-bucketed ONNX Runtime CrossEncoder forward with cooperative preemption."""
-        tokenizer = self._model.tokenizer
-        max_length = getattr(self._model, "max_length", None) or RERANKER_MAX_LENGTH
+        tokenizer = self._tokenizer or getattr(self._model, "tokenizer", None)
+        max_length = self._max_length or getattr(self._model, "max_length", None) or RERANKER_MAX_LENGTH
         lengths = [len(p[0]) + len(p[1]) for p in pairs]
         batches = self._build_length_batches(lengths, max_batch_size=8)
         out = [0.0] * len(pairs)
@@ -346,13 +351,26 @@ class RerankerService:
                 if onnx_session is None and self._try_apply_cpu_ffn_int8(loaded_model):
                     precision = "int8_ffn"
 
-            self._model = loaded_model
-            self._onnx_session = onnx_session
+            tokenizer = getattr(loaded_model, "tokenizer", None)
+            max_length = getattr(loaded_model, "max_length", None) or RERANKER_MAX_LENGTH
+            self._tokenizer = tokenizer
+            self._max_length = max_length
+            if onnx_session is not None and tokenizer is not None:
+                # Release redundant PyTorch weights once ONNX session + standalone tokenizer are ready.
+                self._model = None
+                self._onnx_session = onnx_session
+                self._cache_model_id = id(onnx_session)
+                del loaded_model
+                gc.collect()
+            else:
+                self._model = loaded_model
+                self._onnx_session = onnx_session
+                self._cache_model_id = id(loaded_model)
             self.active_device = active_dev
             self.precision = precision
             self._pair_cache.clear()
-            self._cache_model_id = id(loaded_model)
             self._load_error = None
+            self.last_used_at = time.time()
             logger.info(
                 "Reranker model loaded successfully on %s (%s, onnx=%s).",
                 self.active_device,
@@ -382,7 +400,35 @@ class RerankerService:
 
     @property
     def is_ready(self) -> bool:
-        return self._model is not None and not self._loading
+        return (self._model is not None or self._onnx_session is not None) and not self._loading
+
+    def unload_if_idle(self, idle_seconds: int) -> bool:
+        """Unload reranker weights when idle beyond threshold to reclaim VRAM/RAM; reloads on demand."""
+        if idle_seconds <= 0 or self._loading:
+            return False
+        with self._lock:
+            if self._loading or (self._model is None and self._onnx_session is None):
+                return False
+            if self.last_used_at <= 0 or (time.time() - self.last_used_at) < idle_seconds:
+                return False
+            prev_dev = self.active_device
+            self._model = None
+            self._onnx_session = None
+            self._tokenizer = None
+            self.active_device = None
+            self.precision = "fp32"
+            self._pair_cache.clear()
+            self._cache_model_id = 0
+            gc.collect()
+            if prev_dev and prev_dev.startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            logger.info(
+                "Unloaded idle reranker model %s after %ds of inactivity (reclaimed %s memory).",
+                self.model_name,
+                idle_seconds,
+                prev_dev or "host",
+            )
+            return True
 
     def predict_scores(
         self,
@@ -406,16 +452,18 @@ class RerankerService:
         if cancel_check is not None and cancel_check():
             raise SearchPreemptedError("Rerank preempted before acquiring model lock")
         if not self.is_ready:
-            if not self._loading and self._model is None and self._load_error is None:
+            if not self._loading and self._model is None and self._onnx_session is None and self._load_error is None:
                 self.start_loading()
             return None
 
         with self._lock:
             if cancel_check is not None and cancel_check():
                 raise SearchPreemptedError("Rerank preempted after acquiring model lock")
-            if self._model is None or self._loading:
+            if (self._model is None and self._onnx_session is None) or self._loading:
                 return None
-            model_id = id(self._model)
+            self.last_used_at = time.time()
+            active_handle = self._onnx_session if self._onnx_session is not None else self._model
+            model_id = id(active_handle)
             if self._cache_model_id != model_id:
                 self._pair_cache.clear()
                 self._cache_model_id = model_id
@@ -441,7 +489,7 @@ class RerankerService:
             computed: Optional[List[float]] = None
             full_recompute = False
             try:
-                if self._onnx_session is not None and getattr(self._model, "tokenizer", None) is not None:
+                if self._onnx_session is not None and (self._tokenizer is not None or getattr(self._model, "tokenizer", None) is not None):
                     computed = self._predict_onnx(missing_pairs, cancel_check=cancel_check)
                 elif use_direct:
                     computed = self._predict_direct(missing_pairs, cancel_check=cancel_check)
@@ -481,7 +529,7 @@ class RerankerService:
                         device_manager.mark_fallback("reranker", f"Runtime inference failure: {e}")
                         full_recompute = True
                         if use_direct:
-                            computed = self._predict_direct(pairs)
+                            computed = self._predict_direct(pairs, cancel_check=cancel_check)
                         else:
                             try:
                                 raw_scores = self._model.predict(

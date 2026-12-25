@@ -26,6 +26,35 @@ class IndexService:
         self._dirty_idf_vaults: Set[str] = set()
         self._idf_refresh_in_progress = False
         self._last_idf_refresh_at = 0.0
+        self._idf_timer: Optional[threading.Timer] = None
+        self._closed = False
+
+    def close(self) -> None:
+        """Cancel any pending background lexical stats refresh timer on shutdown."""
+        with self._idf_lock:
+            self._closed = True
+            if self._idf_timer is not None:
+                self._idf_timer.cancel()
+                self._idf_timer = None
+
+    def _schedule_deferred_idf_refresh_locked(self, delay_seconds: float, min_interval_seconds: float) -> None:
+        if self._closed or self._idf_timer is not None:
+            return
+        timer = threading.Timer(
+            max(0.05, delay_seconds),
+            self._run_deferred_idf_refresh,
+            args=(min_interval_seconds,),
+        )
+        timer.daemon = True
+        self._idf_timer = timer
+        timer.start()
+
+    def _run_deferred_idf_refresh(self, min_interval_seconds: float) -> None:
+        with self._idf_lock:
+            self._idf_timer = None
+            if self._closed:
+                return
+        self.maybe_refresh_vault_lexical_stats(min_interval_seconds=min_interval_seconds)
 
     def mark_vault_lexical_dirty(self, vault_id: str) -> None:
         if not vault_id:
@@ -34,18 +63,28 @@ class IndexService:
             self._dirty_idf_vaults.add(vault_id)
 
     def maybe_refresh_vault_lexical_stats(self, min_interval_seconds: float = 45.0) -> None:
-        """Throttled background refresh so Continuous Vault-IDF stays live in production."""
+        """Throttled background refresh with trailing debounce so dirty vaults are never dropped."""
         with self._idf_lock:
-            if not self._dirty_idf_vaults or self._idf_refresh_in_progress:
+            if self._closed or not self._dirty_idf_vaults:
                 return
-            if (time.time() - self._last_idf_refresh_at) < min_interval_seconds:
+            if self._idf_refresh_in_progress:
+                self._schedule_deferred_idf_refresh_locked(min_interval_seconds, min_interval_seconds)
                 return
+            elapsed = time.time() - self._last_idf_refresh_at
+            if elapsed < min_interval_seconds:
+                self._schedule_deferred_idf_refresh_locked(min_interval_seconds - elapsed, min_interval_seconds)
+                return
+            if self._idf_timer is not None:
+                self._idf_timer.cancel()
+                self._idf_timer = None
             vaults = sorted(self._dirty_idf_vaults)
             self._dirty_idf_vaults.clear()
             self._idf_refresh_in_progress = True
         failed_vaults: List[str] = []
         try:
             for vid in vaults:
+                if self._closed:
+                    break
                 try:
                     self.compute_vault_lexical_stats(vid)
                 except Exception as e:
@@ -57,6 +96,8 @@ class IndexService:
                 if not failed_vaults:
                     self._last_idf_refresh_at = time.time()
                 self._idf_refresh_in_progress = False
+                if self._dirty_idf_vaults and not self._closed:
+                    self._schedule_deferred_idf_refresh_locked(min_interval_seconds, min_interval_seconds)
 
     def refresh_all_vault_lexical_stats(self) -> int:
         """Recompute continuous IDF and domain terms for every vault currently in storage."""

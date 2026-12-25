@@ -681,7 +681,11 @@ export class RadarView extends ItemView implements HoverParent {
                 editor.scrollIntoView({ from: { line: location.start, ch: 0 },
                     to: { line: location.end, ch: editor.getLine(location.end).length } }, true);
             } else {
-                new Notice(t('MATCH_POSITION_UNAVAILABLE'), 2500);
+                if (typeof this.plugin.notify === 'function') {
+                    this.plugin.notify('action', t('MATCH_POSITION_UNAVAILABLE'), { timeoutMs: 2500 });
+                } else {
+                    new Notice(t('MATCH_POSITION_UNAVAILABLE'), 2500);
+                }
             }
         }
     }
@@ -705,7 +709,11 @@ export class RadarView extends ItemView implements HoverParent {
     private handleInsertLink(item: RadarCardItem) {
         const view = this.findTargetMarkdownView();
         if (!view) {
-            new Notice(t('CARD_INSERT_LINK_NO_EDITOR'), 2500);
+            if (typeof this.plugin.notify === 'function') {
+                this.plugin.notify('action', t('CARD_INSERT_LINK_NO_EDITOR'), { timeoutMs: 2500 });
+            } else {
+                new Notice(t('CARD_INSERT_LINK_NO_EDITOR'), 2500);
+            }
             return;
         }
         const editor = view.editor;
@@ -718,7 +726,12 @@ export class RadarView extends ItemView implements HoverParent {
         editor.replaceRange(link, cursor);
         editor.setCursor({ line: cursor.line, ch: cursor.ch + link.length });
         editor.focus();
-        new Notice(`${t('CARD_INSERT_LINK_NOTICE')}${link}`, 1500);
+        const linkMsg = `${t('CARD_INSERT_LINK_NOTICE')}${link}`;
+        if (typeof this.plugin.notify === 'function') {
+            this.plugin.notify('action', linkMsg, { timeoutMs: 1500 });
+        } else {
+            new Notice(linkMsg, 1500);
+        }
     }
 
     public showLoading() {
@@ -772,6 +785,7 @@ export class RadarView extends ItemView implements HoverParent {
             || (status === 'syncing' && indexingActive && this.plugin.getConnectionStatus?.() === 'connected');
         const requiresRebuild = engineConnected
             && Boolean(this.plugin.apiClient?.lastHealthResponse?.requires_rebuild);
+        const phase = this.plugin.getEnginePhase?.();
 
         if (this.indicatorEl && this.statusTextEl) {
             if (!(this.isSearching && engineConnected && !requiresRebuild)) {
@@ -783,8 +797,16 @@ export class RadarView extends ItemView implements HoverParent {
                     this.indicatorEl.classList.add(`status-${status}`);
                     let text = t('STATUS_DISABLED');
                     if (status === 'connected') text = t('STATUS_CONNECTED');
-                    else if (status === 'disconnected') text = t('STATUS_DISCONNECTED');
-                    else if (status === 'syncing') text = indexingActive ? t('STATUS_INDEXING') : t('STATUS_SYNCING');
+                    else if (status === 'disconnected') {
+                        if (phase === 'conflict') text = t('STATUS_CONFLICT');
+                        else if (phase === 'auth_error') text = t('STATUS_AUTH_ERROR');
+                        else if (phase === 'error') text = t('STATUS_ERROR');
+                        else text = t('STATUS_DISCONNECTED');
+                    } else if (status === 'syncing') {
+                        text = indexingActive
+                            ? t('STATUS_INDEXING')
+                            : (phase === 'loading_models' ? t('STATUS_LOADING') : t('STATUS_SYNCING'));
+                    }
                     this.statusTextEl.setText(text);
                 }
             }
@@ -846,11 +868,11 @@ export class RadarView extends ItemView implements HoverParent {
             return;
         }
 
-        if (status === 'disconnected') {
+        if (status === 'disabled') {
             this.stateBannerEl.empty();
             this.stateBannerEl.removeClass('is-hidden', 'is-warning');
             this.stateBannerEl.addClass('is-info');
-            this.stateBannerEl.createSpan({ cls: 'semantix-state-banner-text', text: t('SIDEBAR_DISCONNECTED_HINT') });
+            this.stateBannerEl.createSpan({ cls: 'semantix-state-banner-text', text: t('SIDEBAR_DISABLED_HINT') });
             const actions = this.stateBannerEl.createDiv({ cls: 'semantix-state-banner-actions' });
             const canStartLocal = Platform?.isDesktop
                 && this.plugin.settings?.backendMode === 'local'
@@ -864,6 +886,38 @@ export class RadarView extends ItemView implements HoverParent {
                 });
             }
             const settingsBtn = actions.createEl('button', { text: t('SIDEBAR_BTN_OPEN_SETTINGS') });
+            settingsBtn.addEventListener('click', () => this.plugin.openSettingsTab?.());
+            return;
+        }
+
+        if (status === 'disconnected') {
+            const phase = this.plugin.getEnginePhase?.();
+            this.stateBannerEl.empty();
+            this.stateBannerEl.removeClass('is-hidden', 'is-warning', 'is-info');
+            const isWarningPhase = phase === 'conflict' || phase === 'auth_error' || phase === 'error';
+            this.stateBannerEl.addClass(isWarningPhase ? 'is-warning' : 'is-info');
+            let hintText = t('SIDEBAR_DISCONNECTED_HINT');
+            if (phase === 'conflict') hintText = t('SIDEBAR_CONFLICT_HINT');
+            else if (phase === 'auth_error') hintText = t('SIDEBAR_AUTH_ERROR_HINT');
+            else if (phase === 'error') hintText = t('SIDEBAR_ERROR_HINT');
+            this.stateBannerEl.createSpan({ cls: 'semantix-state-banner-text', text: hintText });
+            const actions = this.stateBannerEl.createDiv({ cls: 'semantix-state-banner-actions' });
+            const canStartLocal = !isWarningPhase
+                && Platform?.isDesktop
+                && this.plugin.settings?.backendMode === 'local'
+                && Boolean(this.plugin.settings?.backendPath?.trim());
+            if (canStartLocal) {
+                const startBtn = actions.createEl('button', { cls: 'mod-cta', text: t('SIDEBAR_BTN_START_ENGINE') });
+                startBtn.addEventListener('click', () => {
+                    this.plugin.serviceManager.setUserIntentStopped(false);
+                    this.plugin.serviceManager.resetHealing();
+                    void this.plugin.serviceManager.start({ force: true });
+                });
+            }
+            const settingsBtn = actions.createEl('button', {
+                cls: isWarningPhase ? 'mod-cta' : undefined,
+                text: t('SIDEBAR_BTN_OPEN_SETTINGS')
+            });
             settingsBtn.addEventListener('click', () => this.plugin.openSettingsTab?.());
             return;
         }

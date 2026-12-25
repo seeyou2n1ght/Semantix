@@ -17,11 +17,12 @@ import {
 } from './types';
 
 export enum HealthStatus {
-    ERROR = "ERROR",       // Semantix responded with a permanent initialization failure.
-    READY = "READY",       // Backend is ready.
-    LOADING = "LOADING",   // Backend is loading models.
-    CONFLICT = "CONFLICT", // Port is occupied by a non-Semantix service.
-    NONE = "NONE"          // Port is unreachable / idle.
+    ERROR = "ERROR",           // Semantix responded with a permanent initialization failure.
+    READY = "READY",           // Backend is ready.
+    LOADING = "LOADING",       // Backend is loading models.
+    AUTH_ERROR = "AUTH_ERROR", // Backend rejected API token (401).
+    CONFLICT = "CONFLICT",     // Port is occupied by a non-Semantix service.
+    NONE = "NONE"              // Port is unreachable / idle.
 }
 
 export class ApiClient {
@@ -106,6 +107,10 @@ export class ApiClient {
                 const res: RequestUrlResponse = await requestUrl(req);
                 if (identity !== this.connectionIdentity || requestId !== this.healthRequestId) return HealthStatus.NONE;
                 
+                if (res.status === 401) {
+                    this.lastHealthResponse = null;
+                    return HealthStatus.AUTH_ERROR;
+                }
                 if (res.status === 200 && res.json) {
                     const healthData = res.json as HealthResponse;
                     const isSemantix = typeof healthData.engine_version === 'string' && typeof healthData.api_version === 'string';

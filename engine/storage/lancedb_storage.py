@@ -38,8 +38,11 @@ class LanceDBStorage:
         self._fts_rebuild_in_progress = False
         self._fts_dirty = False
         self._last_fts_rebuild_at = 0.0
+        self._fts_timer: Optional[threading.Timer] = None
+        self._closed = False
         self.stopword_file = os.path.join(db_path, "custom_stopwords.json")
         self.lexical_stats_file = os.path.join(db_path, "vault_lexical_stats.json")
+        self.maintenance_meta_file = os.path.join(db_path, "maintenance_meta.json")
         self._stopword_lock = threading.Lock()
         self.vault_stopwords: Dict[str, Set[str]] = self._load_custom_stopwords()
         self.vault_lexical_stats: Dict[str, Dict[str, Any]] = self._load_lexical_stats()
@@ -48,13 +51,18 @@ class LanceDBStorage:
         for entry in self.vault_lexical_stats.values():
             if isinstance(entry, dict) and entry.get("domain_terms"):
                 from services.lexical import register_domain_terms
-                register_domain_terms(entry["domain_terms"])
+                register_domain_terms(entry["domain_terms"], defer=True)
         self.table = None
         self._init_collection()
 
     def close(self):
         """关闭数据库连接与清理"""
         try:
+            with self._fts_rebuild_lock:
+                self._closed = True
+                if self._fts_timer is not None:
+                    self._fts_timer.cancel()
+                    self._fts_timer = None
             if hasattr(self, "db") and self.db is not None:
                 logger.info("LanceDBStorage connection closing...")
                 self.db = None
@@ -167,6 +175,29 @@ class LanceDBStorage:
         finally:
             if temporary_path is not None and os.path.exists(temporary_path):
                 os.unlink(temporary_path)
+
+    def get_last_maintenance_timestamp(self) -> float:
+        """Return persisted epoch timestamp of the last completed DB maintenance (0.0 if never)."""
+        data = self._load_json_file(self.maintenance_meta_file, "maintenance metadata")
+        if isinstance(data, dict):
+            try:
+                return float(data.get("last_maintenance_ts", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+        return 0.0
+
+    def record_maintenance_timestamp(self, ts: Optional[float] = None) -> None:
+        """Atomically persist the latest maintenance timestamp so short sessions still schedule maintenance."""
+        now_ts = int(ts if ts is not None else time.time())
+        try:
+            self._save_json_atomic(
+                self.maintenance_meta_file,
+                {"last_maintenance_ts": now_ts},
+                "maintenance-meta-",
+                "maintenance metadata",
+            )
+        except Exception as e:
+            logger.warning("Could not persist maintenance timestamp: %s", e)
 
     def _load_lexical_stats(self) -> Dict[str, Dict[str, Any]]:
         data = self._load_json_file(self.lexical_stats_file, "vault lexical stats")
@@ -459,15 +490,43 @@ class LanceDBStorage:
         with self._fts_rebuild_lock:
             self._fts_dirty = True
 
+    def _schedule_deferred_fts_rebuild_locked(self, delay_seconds: float, min_interval_seconds: float) -> None:
+        if self._closed or self._fts_timer is not None:
+            return
+        timer = threading.Timer(
+            max(0.05, delay_seconds),
+            self._run_deferred_fts_rebuild,
+            args=(min_interval_seconds,),
+        )
+        timer.daemon = True
+        self._fts_timer = timer
+        timer.start()
+
+    def _run_deferred_fts_rebuild(self, min_interval_seconds: float) -> None:
+        with self._fts_rebuild_lock:
+            self._fts_timer = None
+            if self._closed:
+                return
+        try:
+            self.maybe_rebuild_fts_index(min_interval_seconds=min_interval_seconds)
+        except Exception as e:
+            logger.warning("Deferred FTS rebuild failed: %s", e)
+
     def maybe_rebuild_fts_index(self, min_interval_seconds: float = 30.0):
         with self._fts_rebuild_lock:
-            if not self._fts_dirty:
+            if self._closed or not self._fts_dirty:
                 return
             if self._fts_rebuild_in_progress:
+                self._schedule_deferred_fts_rebuild_locked(min_interval_seconds, min_interval_seconds)
                 return
-            if (time.time() - self._last_fts_rebuild_at) < min_interval_seconds:
+            elapsed = time.time() - self._last_fts_rebuild_at
+            if elapsed < min_interval_seconds:
+                self._schedule_deferred_fts_rebuild_locked(min_interval_seconds - elapsed, min_interval_seconds)
                 return
 
+            if self._fts_timer is not None:
+                self._fts_timer.cancel()
+                self._fts_timer = None
             self._fts_rebuild_in_progress = True
             self._fts_dirty = False
 
@@ -482,6 +541,8 @@ class LanceDBStorage:
         finally:
             with self._fts_rebuild_lock:
                 self._fts_rebuild_in_progress = False
+                if self._fts_dirty and not self._closed:
+                    self._schedule_deferred_fts_rebuild_locked(min_interval_seconds, min_interval_seconds)
 
     def optimize_database(self, retention_days: int = 7, grace_seconds: Optional[int] = None) -> Dict[str, Any]:
         from datetime import datetime, timedelta, timezone
@@ -611,6 +672,7 @@ class LanceDBStorage:
                     )
 
             bytes_after = self.get_storage_metrics()
+            self.record_maintenance_timestamp()
             logger.info(
                 "Database optimization completed (before=%dB, after=%dB, versions_removed=%d, compacted=%s, index_opt=%s, grace_seconds=%s).",
                 bytes_before,

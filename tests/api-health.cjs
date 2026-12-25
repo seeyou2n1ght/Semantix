@@ -32,6 +32,9 @@ vm.runInNewContext(code, {
     assert.equal(await client.checkFullHealth(), apiExports.HealthStatus.ERROR);
     assert.equal(client.lastHealthResponse.message, 'Model load failed');
     assert.equal(await client.checkHealth(), false);
+    delayedRequest = Promise.resolve({ status: 401, json: { detail: 'Unauthorized' } });
+    assert.equal(await client.checkFullHealth(), apiExports.HealthStatus.AUTH_ERROR);
+    delayedRequest = null;
     let resolveOld;
     delayedRequest = new Promise(resolve => { resolveOld = resolve; });
     const oldHealth = client.checkFullHealth();

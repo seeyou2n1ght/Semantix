@@ -10,6 +10,7 @@ const SUITES = [
     'service-manager.cjs',
     'plugin-lifecycle.cjs',
     'api-health.cjs',
+    'logger-and-notice.cjs',
     'card-hover-hints.cjs',
     'regressions.cjs',
     'contracts.cjs',

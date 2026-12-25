@@ -2,7 +2,14 @@
 
 Tracks the current release state and open unverified gaps. Full release history lives in GitHub Releases and `git log`; design trade-offs live in [DECISION.md](DECISION.md).
 
-## Current Release: `v0.17.1` (2026-12-23)
+## Current Release: `v0.18.0` (2026-12-25)
+
+Backend lifecycle/scheduling hardening and unified plugin state, notice, and diagnostic logging architecture on top of `v0.17.1` (`API_VERSION="1"`, `INDEX_VERSION="1"`):
+- **Backend lifecycle, startup & reclamation**: Sleep-resilient monotonic Watchdog with Windows-safe graceful shutdown, trailing debounce timers for FTS/Vault-IDF dirty flags, lazy `jieba` dictionary init + background warmup, ONNX-only PyTorch weight release, persisted `maintenance_meta.json` timestamps for short sessions, `/search/note-scan` per-vault preemption + executor shutdown, interactive-priority query scheduling over batch indexing (preserving device native batch size and length bucketing), and optional idle reranker unloading (`SEMANTIX_IDLE_UNLOAD_SECONDS`).
+- **Unified plugin status, `NoticeCenter` & hybrid logging**: Single-source `EnginePhase` (`ready / ready_degraded / starting / loading_models / indexing / disabled / disconnected / conflict / auth_error / error / rebuild_required`) driving sidebar, clickable status bar, and Settings header; `HealthStatus.AUTH_ERROR` (401) distinction; single-slot deduplicated `NoticeCenter` with 45s startup fallback and unload cleanup; always-on in-memory `PluginLogger` ring buffer (plugin + engine `stdout/stderr`) with device-local `debugLogging` toggle and redacted one-click diagnostic report; dead i18n key gate in `tests/contracts.cjs`.
+- **Verification**: `npm run check` (0 warnings, 236 aligned live i18n keys, 17 documented env vars), `npm run engine:test` (132 passed).
+
+### Baseline from `v0.17.1` (2026-12-23)
 
 Live-vault retrieval/keyword quality hardening, Markdown sanitization repair, and ranking/streaming consistency fixes on top of `v0.17.0` (`API_VERSION="1"`, `INDEX_VERSION="1"`):
 - **Markdown sanitization & UI consistency**: Fixed `src/utils/markdown.ts` regex `/<[^>]*>?/gm` truncating note tails after unclosed `<` (such as math `<` or generics), preserved fenced code blocks, stripped Obsidian `%%...%%` comments; cleared stale cards/chips in `showInsufficientContext`; removed dead `addExclusionRule` / `CARD_IGNORED_NOTICE` and stale README copy.
@@ -51,5 +58,6 @@ Obsidian review compliance & on-demand model download patch on top of `v0.15.0`:
 
 ## Open / Unverified Gaps
 
-- **Live Obsidian desktop visual pass** of the focused `PopoverPreview` (single-paragraph focus, keyword highlight, on-demand surrounding context toggle), remembered Discover collapse toggle, and `v0.15.0` chip feedback loop across default/custom themes.
+- **Live Obsidian desktop visual pass** of the focused `PopoverPreview` (single-paragraph focus, keyword highlight, on-demand surrounding context toggle), remembered Discover collapse toggle, `v0.15.0` chip feedback loop, clickable status bar states, and one-click diagnostic report copy across default/custom themes.
+- **Host runtime validation** of OS sleep/suspend Watchdog wakeup resilience and `SEMANTIX_IDLE_UNLOAD_SECONDS` VRAM reclamation on a live CUDA desktop.
 - **Real-Vault human relevance labeling** (`benchmarks/eval_retrieval.py --export-template`) beyond the synthetic `eval_corpus_v2.json` benchmark (needed before tuning `DISCOVER_MIN_RERANK_NORM` or deciding further dual-stream changes).

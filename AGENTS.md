@@ -5,7 +5,9 @@ Global invariants and routing for Semantix (local-first Obsidian semantic retrie
 ## Core Invariants
 - **Vault isolation**: Every stored, retrieved, or deleted record `MUST` scope by `vault_id`.
 - **Index integrity**: Failed updates or dimension mismatches `MUST NOT` destroy the prior valid index.
-- **Truthful state**: Never present loading, partial, degraded, or schema-mismatch states as healthy success.
+- **Truthful state**: Never present loading, partial, degraded, or schema-mismatch states as healthy success. Drive sidebar, status bar, and Settings from the single `EnginePhase` source of truth.
+- **Feedback & logging discipline**: Route all plugin notices through `NoticeCenter` (`plugin.notify`, never unbounded `timeout=0` or scattered raw `new Notice`); keep persistent state in persistent UI and transient events in bounded notices; keep `debugLogging` device-local (`LocalSettings`) and redact secrets in diagnostics.
+- **No dead drift**: Prune replaced i18n keys (enforced by `tests/contracts.cjs`) and unreachable branches immediately; never let local concurrency tweaks shrink GPU/CPU native batch sizes or break length bucketing.
 - **Safety boundaries**: Default branch is `master`. Never write to `engine/semantix_lance` during dev/tests or kill the user's running engine process. Preserve unrelated uncommitted changes.
 
 ## Verification (Single Source of Truth)

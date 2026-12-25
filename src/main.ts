@@ -29,9 +29,24 @@ import {
     sanitizeSignatureSnapshots
 } from './core/local-storage';
 import { getElectronNodeModule } from './utils/node-adapter';
+import { PluginLogger } from './core/logger';
+import { NoticeCenter } from './core/notice-center';
 import { t } from './i18n/helpers';
 
 export type { FileSignature };
+
+export type EnginePhase =
+    | 'ready'
+    | 'ready_degraded'
+    | 'starting'
+    | 'loading_models'
+    | 'indexing'
+    | 'disabled'
+    | 'disconnected'
+    | 'conflict'
+    | 'auth_error'
+    | 'error'
+    | 'rebuild_required';
 
 export type IndexingState = {
     active: boolean;
@@ -48,6 +63,8 @@ export default class SemantixPlugin extends Plugin {
     syncManager: SyncManager;
     radar: RadarEngine;
     serviceManager: ServiceManager;
+    logger: PluginLogger;
+    noticeCenter: NoticeCenter;
     vaultId: string;
     private healthTimer: number | null = null;
     private radarActivation: Promise<void> | null = null;
@@ -55,9 +72,9 @@ export default class SemantixPlugin extends Plugin {
     private consolidatingRadar = false;
     private indexingState: IndexingState = { active: false, current: 0, total: 0 };
     private lastConnectionStatus: 'connected' | 'disconnected' | 'syncing' | 'disabled' = 'disabled';
+    private lastHealthStatus: HealthStatus | null = null;
     private isFullIndexing: boolean = false;
     private fullIndexCancelRequested: boolean = false;
-    private startupNotice: Notice | null = null;
     private isStartupNoticeCompleted: boolean = false;
     private settingTab: SemantixSettingTab | null = null;
     private statusBarItem: HTMLElement | null = null;
@@ -88,53 +105,42 @@ export default class SemantixPlugin extends Plugin {
         this.vaultId = this.computeVaultId();
         await this.loadSettings();
 
-        // 2. 初始化 API Client & Engines
+        // 2. 初始化 Logger, NoticeCenter, API Client & Engines
+        this.logger = new PluginLogger({ debugEnabled: Boolean(this.settings.debugLogging) });
+        this.noticeCenter = new NoticeCenter();
         this.apiClient = new ApiClient(this.settings, this.vaultId);
         this.syncManager = new SyncManager(this);
         this.radar = new RadarEngine(this);
         this.serviceManager = new ServiceManager(this);
 
-        // 2.1 注册状态播报消费者（实现右上角动态 Notice）
-        this.serviceManager.setStatusConsumer((msg) => {
-            // 如果本轮启动已结束，则不再处理后续杂散日志
+        // 2.1 注册状态播报消费者（统一接入 NoticeCenter 单槽启动提示，常规自动冷启动静默，仅手动/下载/错误时提示）
+        this.serviceManager.setStatusConsumer((msg, meta) => {
             if (this.isStartupNoticeCompleted) return;
-
-            let translatedMsg = msg;
-            if (msg.includes("正在唤醒后端服务")) translatedMsg = t('STARTUP_WAKING');
-            else if (msg.includes("正在加载语义引擎")) translatedMsg = t('STARTUP_STILL_WAKING');
-            else if (msg.includes("启动失败")) translatedMsg = t('STARTUP_FAILED');
-            else if (msg.includes("模型下载中")) translatedMsg = msg;
-
-            // 联动：当检测到后端已成功拉起，立即触发一次非阻塞探活，消除 3s 盲等
-            if (msg.includes("Uvicorn running on")) {
-                void this.checkConnection({ silent: true });
+            const isClosing = Boolean(meta?.isFinal);
+            if (meta?.showNotice) {
+                this.noticeCenter.updateStartup(msg, isClosing);
+            } else if (isClosing) {
+                this.noticeCenter.hideCategory('startup');
             }
-
-            if (!this.startupNotice) {
-                // 创建一个持久化的 Notice (timeout 为 0 表示手动关闭或后续代码关闭)
-                this.startupNotice = new Notice(translatedMsg, 0);
-            } else {
-                this.startupNotice.setMessage(translatedMsg);
-            }
-
-            // 如果是结束态，则设置一个较短的延迟后关闭
-            const isClosingMsg = msg.includes("✅") || msg.includes("🚀") || msg.includes("❌") || msg.includes("🛑") || msg.includes("就绪");
-            if (isClosingMsg) {
-                this.isStartupNoticeCompleted = true; // 锁定状态，禁止后续日志复现浮窗
-                const noticeToClose = this.startupNotice;
-                this.startupNotice = null; 
-                window.setTimeout(() => {
-                    noticeToClose?.hide();
-                }, 4000);
+            if (isClosing) {
+                this.isStartupNoticeCompleted = true;
             }
         });
 
         // 2.1 注册 CodeMirror 扩展（光标活动监听）
         this.registerEditorExtension(this.radar.getCursorActivityExtension());
 
-        // 3. 注册配置面板与底部状态栏
+        // 3. 注册配置面板与底部状态栏（空闲空白，仅加载/索引/异常时展示并支持点击跳转）
         this.statusBarItem = this.addStatusBarItem();
         this.statusBarItem.addClass('semantix-status-bar-item');
+        this.statusBarItem.addEventListener('click', () => {
+            const phase = this.getEnginePhase();
+            if (phase === 'conflict' || phase === 'auth_error' || phase === 'error' || phase === 'rebuild_required') {
+                this.openSettingsTab();
+            } else {
+                void this.activateRadarView();
+            }
+        });
 
         this.settingTab = new SemantixSettingTab(this.app, this);
         this.addSettingTab(this.settingTab);
@@ -333,8 +339,11 @@ export default class SemantixPlugin extends Plugin {
         }
 
         // 2. 探活心跳检测（解耦进程归属与连接可用性，支持外部手动启动的本地引擎）
+        const prevHealth = this.lastHealthStatus;
         const health = await this.apiClient.checkFullHealth();
         if (this.unloaded || checkId !== this.connectionCheckId) return;
+        this.lastHealthStatus = health;
+        this.logger?.debug('health', `checkConnection health=${health} manual=${manual} silent=${silent}`);
         if (Platform.isDesktop && this.settings.backendMode === 'local' && this.serviceManager.isUserStopped()) {
             this.syncManager.setConnectionReady(false);
             this.updateAllViewStatus('disabled');
@@ -355,9 +364,29 @@ export default class SemantixPlugin extends Plugin {
             this.flushSettingsRefresh();
             return;
         }
+        if (health === HealthStatus.AUTH_ERROR) {
+            this.logger?.warn('health', 'Engine rejected API token (401)');
+            if (manual || (!silent && prevHealth !== HealthStatus.AUTH_ERROR)) {
+                this.notify('connection', t('NOTICE_AUTH_ERROR'), { timeoutMs: 5000, dedupeMs: 30000 });
+            }
+            this.updateAllViewStatus('disconnected');
+            this.flushSettingsRefresh();
+            return;
+        }
+        if (health === HealthStatus.CONFLICT) {
+            this.logger?.warn('health', 'Configured engine port is occupied by a non-Semantix service');
+            if (manual || (!silent && prevHealth !== HealthStatus.CONFLICT)) {
+                this.notify('connection', t('NOTICE_PORT_CONFLICT'), { timeoutMs: 5000, dedupeMs: 30000 });
+            }
+            this.updateAllViewStatus('disconnected');
+            this.flushSettingsRefresh();
+            return;
+        }
         if (health === HealthStatus.ERROR) {
-            if (manual || (!silent && this.lastConnectionStatus !== 'disconnected')) {
-                new Notice(this.apiClient.lastHealthResponse?.message || t('STARTUP_FAILED'));
+            const errMsg = this.apiClient.lastHealthResponse?.message || t('STARTUP_FAILED');
+            this.logger?.error('health', errMsg);
+            if (manual || (!silent && prevHealth !== HealthStatus.ERROR)) {
+                this.notify('connection', errMsg, { timeoutMs: 5000, dedupeMs: 30000 });
             }
             this.updateAllViewStatus('disconnected');
             this.flushSettingsRefresh();
@@ -379,22 +408,18 @@ export default class SemantixPlugin extends Plugin {
         if (isConnected) {
             // 情况 A: 连接恢复 (从断连状态转为连接成功)
             if (this.lastConnectionStatus === 'disconnected') {
-                new Notice(t('NOTICE_RECOVERED'));
+                this.notify('connection', t('NOTICE_RECOVERED'), { timeoutMs: 3500 });
                 this.reconciliationPending = true;
             }
             // 情况 B: 手动测试成功 (排除本身已经在连接状态的情形，除非是手动点击)
             else if (manual) {
                 this.reconciliationPending = true;
-                new Notice(t('NOTICE_HEALTHY'));
+                this.notify('action', t('NOTICE_HEALTHY'), { timeoutMs: 2500 });
             }
             
-            // 联动：如果此时启动浮窗还在，说明日志解析可能滞后，强制清理它
-            if (this.startupNotice) {
-                this.isStartupNoticeCompleted = true;
-                const noticeToClose = this.startupNotice;
-                this.startupNotice = null;
-                noticeToClose.hide();
-            }
+            // 联动：就绪后收起启动期单槽浮窗
+            this.isStartupNoticeCompleted = true;
+            this.noticeCenter?.hideCategory('startup');
 
             // 仅在状态跃迁、手动检查或尚未获取文档计数时查询 /index/status，避免每 30s 静默轮询全表扫描
             if (!wasConnected || manual || this.indexedDocCount === null) {
@@ -406,18 +431,24 @@ export default class SemantixPlugin extends Plugin {
                 }
             }
         } else {
-            // 连接中断时若符合自愈条件，触发自愈机制
-            if (Platform.isDesktop && this.settings.backendMode === 'local' && this.settings.autoStartServer && !this.serviceManager.isUserStopped()) {
-                this.serviceManager.triggerSelfHealing("心跳无响应");
+            // 仅在端口不可达 (NONE) 时触发自愈；端口被非 Semantix 服务占用 (CONFLICT) 或鉴权失败时不盲目重启
+            if (
+                health === HealthStatus.NONE
+                && Platform.isDesktop
+                && this.settings.backendMode === 'local'
+                && this.settings.autoStartServer
+                && !this.serviceManager.isUserStopped()
+            ) {
+                this.serviceManager.triggerSelfHealing("heartbeat unresponsive");
             }
 
             // 情况 C: 首次发生断连 (从正常转为异常)
             if (this.lastConnectionStatus === 'connected' && !silent) {
-                new Notice(t('NOTICE_DISCONNECTED'));
+                this.notify('connection', t('NOTICE_DISCONNECTED'), { timeoutMs: 5000, dedupeMs: 30000 });
             }
             // 情况 D: 手动测试失败 (且不是因为 Disabled)
             else if (manual) {
-                new Notice(t('NOTICE_DISCONNECTED'));
+                this.notify('connection', t('NOTICE_DISCONNECTED'), { timeoutMs: 4000 });
             }
             // 情况 E: 心跳周期内的持续断连 -> 保持静默
         }
@@ -440,11 +471,89 @@ export default class SemantixPlugin extends Plugin {
     }
 
     /**
+     * 统一 Notice 出口（兼容单测未初始化 noticeCenter 场景）
+     */
+    public notify(
+        category: 'startup' | 'connection' | 'indexing' | 'action',
+        message: string,
+        options?: { timeoutMs?: number; dedupeMs?: number; replace?: boolean }
+    ): void {
+        if (this.noticeCenter) {
+            this.noticeCenter.show(category, message, options);
+        } else {
+            new Notice(message, options?.timeoutMs ?? 3500);
+        }
+    }
+
+    /**
+     * 单一状态源：汇总当前引擎所处阶段，供侧栏、状态栏与设置页统一消费。
+     */
+    public getEnginePhase(): EnginePhase {
+        if (this.indexingState?.active) return 'indexing';
+        if (this.lastConnectionStatus === 'disabled' && (this.serviceManager?.isUserStopped?.() || this.lastHealthStatus === null)) {
+            return 'disabled';
+        }
+        if (this.lastConnectionStatus === 'connected') {
+            const health = this.apiClient?.lastHealthResponse;
+            if (health?.requires_rebuild) return 'rebuild_required';
+            if (health?.reranker_status === 'error') return 'ready_degraded';
+            return 'ready';
+        }
+        if (this.lastHealthStatus === HealthStatus.LOADING) return 'loading_models';
+        if (this.lastConnectionStatus === 'syncing' || this.serviceManager?.isActivating?.()) return 'starting';
+        if (this.lastHealthStatus === HealthStatus.AUTH_ERROR) return 'auth_error';
+        if (this.lastHealthStatus === HealthStatus.CONFLICT) return 'conflict';
+        if (this.lastHealthStatus === HealthStatus.ERROR) return 'error';
+        return 'disconnected';
+    }
+
+    private updateStatusBar(): void {
+        if (!this.statusBarItem) return;
+        const state = this.indexingState;
+        if (state && state.active && state.total > 0) {
+            const pct = Math.min(100, Math.max(0, Math.round((state.current / state.total) * 100)));
+            const prefix = state.label === 'sync' ? t('PROGRESS_LABEL_SYNC') : t('PROGRESS_LABEL_INDEX');
+            this.statusBarItem.setText(`Semantix: ${prefix} ${pct}% (${state.current}/${state.total})`);
+            return;
+        }
+        const phase = this.getEnginePhase();
+        switch (phase) {
+            case 'starting':
+            case 'loading_models':
+                this.statusBarItem.setText(t('STATUSBAR_LOADING'));
+                break;
+            case 'rebuild_required':
+                this.statusBarItem.setText(t('STATUSBAR_REBUILD'));
+                break;
+            case 'conflict':
+                this.statusBarItem.setText(t('STATUSBAR_CONFLICT'));
+                break;
+            case 'auth_error':
+                this.statusBarItem.setText(t('STATUSBAR_AUTH_ERROR'));
+                break;
+            case 'error':
+                this.statusBarItem.setText(t('STATUSBAR_ERROR'));
+                break;
+            case 'disconnected':
+                this.statusBarItem.setText(t('STATUSBAR_OFFLINE'));
+                break;
+            case 'ready':
+            case 'ready_degraded':
+            case 'disabled':
+            case 'indexing':
+            default:
+                this.statusBarItem.setText('');
+                break;
+        }
+    }
+
+    /**
      * 批量更新所有已打开视图的连接状态
      */
     public updateAllViewStatus(status: 'connected' | 'disconnected' | 'syncing' | 'disabled') {
         this.lastConnectionStatus = status; // 同步内部状态标签
         this.forEachRadarView(view => view.updateStatus(status));
+        this.updateStatusBar();
 
         // 同步通知设置面板刷新（如果已打开）
         if (this.settingTab) {
@@ -458,23 +567,13 @@ export default class SemantixPlugin extends Plugin {
     public updateIndexingProgress(current: number, total: number, active: boolean = true, label?: string) {
         this.indexingState = { active, current, total, label };
         this.updateAllViewIndexingProgress(this.indexingState);
-        if (this.statusBarItem) {
-            if (active && total > 0) {
-                const pct = Math.min(100, Math.max(0, Math.round((current / total) * 100)));
-                const prefix = label === 'sync' ? t('PROGRESS_LABEL_SYNC') : t('PROGRESS_LABEL_INDEX');
-                this.statusBarItem.setText(`Semantix: ${prefix} ${pct}% (${current}/${total})`);
-            } else {
-                this.statusBarItem.setText("");
-            }
-        }
+        this.updateStatusBar();
     }
 
     public clearIndexingProgress() {
         this.indexingState = { active: false, current: 0, total: 0 };
         this.updateAllViewIndexingProgress(this.indexingState);
-        if (this.statusBarItem) {
-            this.statusBarItem.setText("");
-        }
+        this.updateStatusBar();
     }
 
     public getIndexingState(): IndexingState {
@@ -514,16 +613,16 @@ export default class SemantixPlugin extends Plugin {
 
     public cancelFullIndexing() {
         if (!this.isFullIndexing) {
-            new Notice(t('NOTICE_NO_FULL_INDEX'));
+            this.notify('action', t('NOTICE_NO_FULL_INDEX'), { timeoutMs: 2500 });
             return;
         }
         this.fullIndexCancelRequested = true;
-        new Notice(t('NOTICE_CANCEL_INDEX_REQUESTED'));
+        this.notify('indexing', t('NOTICE_CANCEL_INDEX_REQUESTED'), { timeoutMs: 3000 });
     }
 
     public async startFullIndexing(options?: { skipConfirm?: boolean; allowSchemaRecreate?: boolean }) {
         if (this.writeCoordinationState !== 'idle') {
-            new Notice(t('NOTICE_INDEX_BUSY'));
+            this.notify('action', t('NOTICE_INDEX_BUSY'), { timeoutMs: 3000 });
             return;
         }
         this.writeCoordinationState = 'full_rebuild';
@@ -637,14 +736,14 @@ export default class SemantixPlugin extends Plugin {
                     this.reconciliationStatus = 'checked';
                 }
             }
-            if (completed) new Notice(failedPaths.length
+            if (completed) this.notify('indexing', failedPaths.length
                 ? t('NOTICE_INDEX_PARTIAL', { failed: failedPaths.length })
-                : t('NOTICE_INDEX_COMPLETE', { total }));
-            else new Notice(t('NOTICE_INDEX_CANCELLED'));
+                : t('NOTICE_INDEX_COMPLETE', { total }), { timeoutMs: 4000 });
+            else this.notify('indexing', t('NOTICE_INDEX_CANCELLED'), { timeoutMs: 3000 });
         } catch (error) {
             this.reconciliationStatus = 'failed';
             console.error('Semantix: Full indexing incomplete.', error);
-            new Notice(t('NOTICE_INDEX_INCOMPLETE', { reason: error instanceof Error ? error.message : String(error) }));
+            this.notify('indexing', t('NOTICE_INDEX_INCOMPLETE', { reason: error instanceof Error ? error.message : String(error) }), { timeoutMs: 5000 });
         } finally {
             if (dirtyPersistCount > 0) {
                 dirtyPersistCount = 0;
@@ -673,6 +772,7 @@ export default class SemantixPlugin extends Plugin {
         this.syncManager.setConnectionReady(false);
         this.syncManager.clearTimer();
         this.clearHealthTimer();
+        this.noticeCenter?.hideAll();
         this.serviceManager.stop();
     }
 
@@ -851,7 +951,7 @@ export default class SemantixPlugin extends Plugin {
         void this.saveIndexSignatures().catch(error => {
             this.reconciliationStatus = 'failed';
             console.error('Semantix: Could not persist successful index signatures.', error);
-            new Notice(t('NOTICE_SYNC_PERSIST_FAILED'));
+            this.notify('indexing', t('NOTICE_SYNC_PERSIST_FAILED'), { timeoutMs: 5000, dedupeMs: 15000 });
         });
     }
 
@@ -864,6 +964,7 @@ export default class SemantixPlugin extends Plugin {
             saveLocalDeviceSettings(this.app, this.settings);
             this.lastSavedLocalJson = localJson;
         }
+        this.logger?.setDebugEnabled(Boolean(this.settings.debugLogging));
         if (scope === 'synced' || (scope === 'all' && syncedJson !== this.lastSavedSyncedJson)) {
             await this.saveSyncedSettings();
         }
@@ -948,7 +1049,7 @@ export default class SemantixPlugin extends Plugin {
 
     public async clearVaultIndex(): Promise<boolean> {
         if (this.writeCoordinationState !== 'idle') {
-            new Notice(t('NOTICE_CLEAR_BUSY'));
+            this.notify('action', t('NOTICE_CLEAR_BUSY'), { timeoutMs: 3000 });
             return false;
         }
         this.writeCoordinationState = 'clear';
@@ -975,7 +1076,7 @@ export default class SemantixPlugin extends Plugin {
             catch (error) {
                 this.reconciliationStatus = 'failed';
                 console.error('Semantix: Index was cleared but sync record persistence failed.', error);
-                new Notice(t('NOTICE_CLEAR_PERSIST_FAILED'));
+                this.notify('indexing', t('NOTICE_CLEAR_PERSIST_FAILED'), { timeoutMs: 5000 });
             }
             return true;
         } finally {
@@ -1047,7 +1148,7 @@ export default class SemantixPlugin extends Plugin {
             this.queueSettingsRefresh();
             void this.saveSettings('synced').then(() => this.flushSettingsRefresh()).catch(error => {
                 console.error('Semantix: Could not apply search settings.', error);
-                new Notice(t('NOTICE_SEARCH_SETTINGS_FAILED'));
+                this.notify('action', t('NOTICE_SEARCH_SETTINGS_FAILED'), { timeoutMs: 4000 });
             });
         }, 250);
     }
@@ -1071,10 +1172,7 @@ export default class SemantixPlugin extends Plugin {
      */
     public resetStartupNotice() {
         this.isStartupNoticeCompleted = false;
-        if (this.startupNotice) {
-            this.startupNotice.hide();
-            this.startupNotice = null;
-        }
+        this.noticeCenter?.hideCategory('startup');
     }
 
     private computeVaultId(): string {

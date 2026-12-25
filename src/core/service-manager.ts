@@ -42,8 +42,9 @@ export class ServiceManager {
     private plugin: SemantixPlugin;
     private process: ManagedProcess | null = null;
     private isStarting: boolean = false;
+    private isManualStart: boolean = false;
     private startGeneration = 0;
-    private onStatusCallback?: (msg: string) => void;
+    private onStatusCallback?: (msg: string, meta?: { isFinal?: boolean; level?: 'info' | 'warn' | 'error'; showNotice?: boolean }) => void;
     private lastStatus = '';
 
     // 自愈与熔断状态机 (Self-Healing & Circuit Breaker)
@@ -51,6 +52,7 @@ export class ServiceManager {
     private readonly maxHealAttempts: number = 3;
     private healingSuspended: boolean = false;
     private healTimer: number | null = null;
+    private startupProbeTimer: number | null = null;
     private userIntentStopped: boolean = false;
 
     constructor(plugin: SemantixPlugin) {
@@ -60,13 +62,18 @@ export class ServiceManager {
     /**
      * 注册状态消费者
      */
-    public setStatusConsumer(callback: (msg: string) => void) {
+    public setStatusConsumer(callback: (msg: string, meta?: { isFinal?: boolean; level?: 'info' | 'warn' | 'error'; showNotice?: boolean }) => void) {
         this.onStatusCallback = callback;
     }
 
-    private reportStatus(msg: string) {
+    private reportStatus(msg: string, meta: { isFinal?: boolean; level?: 'info' | 'warn' | 'error'; showNotice?: boolean } = {}) {
         this.lastStatus = msg;
-        if (this.onStatusCallback) this.onStatusCallback(msg);
+        const level = meta.level ?? 'info';
+        if (level === 'error') this.plugin.logger?.error('service', msg);
+        else if (level === 'warn') this.plugin.logger?.warn('service', msg);
+        else this.plugin.logger?.info('service', msg);
+        const showNotice = meta.showNotice ?? (this.isManualStart || level === 'error');
+        if (this.onStatusCallback) this.onStatusCallback(msg, { ...meta, showNotice });
     }
 
     public getLastStatus(): string { return this.lastStatus; }
@@ -102,6 +109,35 @@ export class ServiceManager {
         }
     }
 
+    private cancelStartupProbe() {
+        if (this.startupProbeTimer !== null) {
+            window.clearTimeout(this.startupProbeTimer);
+            this.startupProbeTimer = null;
+        }
+    }
+
+    /**
+     * 启动期自适应快探活：避免模型加载耗时 5-20s 时落入 30s 慢心跳盲等。
+     */
+    private scheduleStartupProbe(generation: number, attempt: number = 0) {
+        this.cancelStartupProbe();
+        const maxAttempts = 20;
+        if (attempt >= maxAttempts || generation !== this.startGeneration || !this.isStarting || this.userIntentStopped) {
+            return;
+        }
+        const delays = [1200, 1500, 2000, 2500, 3000];
+        const delay = delays[Math.min(attempt, delays.length - 1)] ?? 3000;
+        this.startupProbeTimer = window.setTimeout(() => {
+            this.startupProbeTimer = null;
+            if (generation !== this.startGeneration || !this.isStarting || this.userIntentStopped) return;
+            void this.plugin.checkConnection({ silent: true }).then(() => {
+                if (generation === this.startGeneration && this.isStarting && !this.userIntentStopped) {
+                    this.scheduleStartupProbe(generation, attempt + 1);
+                }
+            });
+        }, delay);
+    }
+
     /**
      * 触发自愈重启流程 (带指数退避与三振出局熔断保护)
      */
@@ -117,8 +153,15 @@ export class ServiceManager {
         // 熔断保护：连续失败达到 3 次，停止自动拉起，避免 CPU 飙升与死循环
         if (this.healAttempts >= this.maxHealAttempts) {
             this.healingSuspended = true;
-            this.reportStatus("后台服务连续异常退出，自愈机制已熔断暂停 🛑");
-            new Notice(t('SERVICE_HEALING_SUSPENDED'));
+            this.reportStatus(t('SERVICE_HEALING_SUSPENDED'), { isFinal: true, level: 'error' });
+            if (this.plugin.noticeCenter) {
+                this.plugin.noticeCenter.show('connection', t('SERVICE_HEALING_SUSPENDED'), {
+                    timeoutMs: 6000,
+                    dedupeMs: 30000,
+                });
+            } else {
+                new Notice(t('SERVICE_HEALING_SUSPENDED'));
+            }
             return;
         }
 
@@ -126,7 +169,12 @@ export class ServiceManager {
 
         // 指数退避调度: 1次 3s, 2次 6s, 3次 15s
         const backoffDelay = this.healAttempts === 1 ? 3000 : this.healAttempts === 2 ? 6000 : 15000;
-        this.reportStatus(`服务异常 (${reason})，${backoffDelay / 1000}s 后尝试自动自愈 (${this.healAttempts}/${this.maxHealAttempts})...`);
+        this.reportStatus(t('SERVICE_HEALING_RETRY', {
+            reason,
+            seconds: backoffDelay / 1000,
+            attempt: this.healAttempts,
+            max: this.maxHealAttempts,
+        }), { level: 'warn' });
 
         const generation = this.startGeneration;
         this.healTimer = window.setTimeout(() => {
@@ -140,16 +188,16 @@ export class ServiceManager {
                     this.plugin.settings.backendMode !== 'local' || !this.plugin.settings.autoStartServer) return;
                 if (status === HealthStatus.READY) {
                     this.onHealthyStable();
-                    this.reportStatus("后端连接已恢复 ✅");
+                    this.reportStatus(t('SERVICE_STATUS_READY'), { isFinal: true });
                     void this.plugin.checkConnection({ silent: true });
                     return;
                 }
                 if (status === HealthStatus.LOADING) {
-                    this.reportStatus("后端正在载入模型，等待就绪... ⏳");
+                    this.reportStatus(t('SERVICE_LOADING_MODELS'));
                     return;
                 }
                 if (status === HealthStatus.ERROR) {
-                    this.reportStatus(this.plugin.apiClient.lastHealthResponse?.message || "后端模型加载失败，请修正原因后重启。");
+                    this.reportStatus(this.plugin.apiClient.lastHealthResponse?.message || t('STARTUP_FAILED'), { isFinal: true, level: 'error' });
                     return;
                 }
 
@@ -162,9 +210,11 @@ export class ServiceManager {
      * 外部通知连接恢复稳定，重置熔断计数
      */
     public onHealthyStable() {
+        this.isStarting = false;
         this.healAttempts = 0;
         this.healingSuspended = false;
         this.cancelSelfHealing();
+        this.cancelStartupProbe();
         this.lastStatus = t('SERVICE_STATUS_READY');
     }
 
@@ -195,11 +245,18 @@ export class ServiceManager {
         if (!settings.autoStartServer && !force) return;
 
         if (!settings.backendPath || settings.backendPath.trim() === '') {
-            if (force) new Notice(t('SERVICE_MISSING_BACKEND_PATH'));
+            if (force) {
+                if (typeof this.plugin.notify === 'function') {
+                    this.plugin.notify('action', t('SERVICE_MISSING_BACKEND_PATH'), { timeoutMs: 4000 });
+                } else {
+                    new Notice(t('SERVICE_MISSING_BACKEND_PATH'));
+                }
+            }
             return;
         }
 
         this.isStarting = true;
+        this.isManualStart = Boolean(force && !isHeal);
         const generation = ++this.startGeneration;
         this.plugin.updateAllViewStatus('syncing');
 
@@ -208,21 +265,27 @@ export class ServiceManager {
             const status = await this.plugin.apiClient.checkFullHealth();
             if (generation !== this.startGeneration) return;
             if (status === HealthStatus.READY) {
-                this.reportStatus("后端已在运行中 ✅");
+                this.reportStatus(t('SERVICE_ALREADY_RUNNING'), { isFinal: true });
                 this.isStarting = false;
                 this.onHealthyStable();
                 void this.plugin.checkConnection({ silent: !force });
                 return;
             }
             if (status === HealthStatus.LOADING) {
-                this.reportStatus("后端正在载入模型... ⏳");
+                this.reportStatus(t('SERVICE_LOADING_MODELS'));
                 this.isStarting = false;
                 return;
             }
             if (status === HealthStatus.ERROR) {
-                const message = this.plugin.apiClient.lastHealthResponse?.message || "后端模型加载失败，请修正原因后重启。";
-                this.reportStatus(message);
-                if (force) new Notice(message);
+                const message = this.plugin.apiClient.lastHealthResponse?.message || t('STARTUP_FAILED');
+                this.reportStatus(message, { isFinal: true, level: 'error', showNotice: force });
+                if (force) {
+                    if (typeof this.plugin.notify === 'function') {
+                        this.plugin.notify('connection', message, { timeoutMs: 5000 });
+                    } else {
+                        new Notice(message);
+                    }
+                }
                 this.isStarting = false;
                 return;
             }
@@ -248,7 +311,9 @@ export class ServiceManager {
                     effectivePort = await probe(0);
                     settings.backendUrl = `http://127.0.0.1:${effectivePort}`;
                     await this.plugin.saveSettings('local');
-                    this.reportStatus(`默认端口被占用，改用 ${effectivePort} 端口`);
+                    const portMsg = t('SERVICE_PORT_SWITCHED', { port: effectivePort });
+                    this.reportStatus(portMsg, { level: 'warn' });
+                    this.plugin.noticeCenter?.show('connection', portMsg, { timeoutMs: 4000 });
                 }
             }
             if (generation !== this.startGeneration) return;
@@ -267,17 +332,18 @@ export class ServiceManager {
             const env: Record<string, string | undefined> = { 
                 ...(electronProc?.env ?? {}), 
                 SEMANTIX_PARENT_PID: parentPid,
-                SEMANTIX_MODEL_PROFILE: settings.modelProfile || 'auto'
+                SEMANTIX_MODEL_PROFILE: settings.modelProfile || 'auto',
+                ...(settings.debugLogging ? { SEMANTIX_LOG_LEVEL: 'DEBUG' } : {}),
             };
 
             const cp = getChildProcess();
             if (!cp) {
-                this.reportStatus("当前环境不支持本地进程管理 ❌");
+                this.reportStatus(t('SERVICE_UNSUPPORTED_ENV'), { isFinal: true, level: 'error' });
                 this.isStarting = false;
                 return;
             }
 
-            this.reportStatus("正在唤醒后端服务...");
+            this.reportStatus(t('STARTUP_WAKING'));
             // 安全：禁用 shell 模式防止 pythonPath 注入攻击
             // spawn 在非 shell 模式下原生支持含空格路径
             const proc = cp.spawn(command, args, {
@@ -290,43 +356,44 @@ export class ServiceManager {
             this.process = proc;
             let lastStderr = '';
 
-            // 实时监听日志流
+            // 实时监听日志流并写入环形缓冲，便于复制诊断报告
             proc.stdout?.on('data', (chunk: unknown) => {
                 if (this.process !== proc) return; // 关键：丢弃非当前活跃进程的日志
                 const line = String(chunk);
-                if (line.includes("Model loaded")) {
-                    this.reportStatus("模型加载完成 🧠");
+                this.plugin.logger?.recordEngineOutput('stdout', line);
+                if (line.includes("Embedding model loaded") || line.includes("Model loaded")) {
+                    this.reportStatus(t('SERVICE_MODEL_LOADED'));
+                    window.setTimeout(() => { void this.plugin.checkConnection({ silent: true }); }, 150);
                 } else if (line.includes("Uvicorn running on")) {
                     this.reportStatus(t('SERVICE_STATUS_LOADING_MODELS'));
                     // 只有当前进程成功触发时才执行一次健康检查更新
                     window.setTimeout(() => { void this.plugin.checkConnection({ silent: true }); }, 500);
-                } else if (line.includes("Downloading:")) {
-                    // 尝试提取下载进度
-                    const match = line.match(/Downloading[:\s]+(\d+%)|(\d+\.?\d*[kM]B\/s)/);
-                    if (match) {
-                        this.reportStatus(`模型下载中: ${match[0] ?? ''}...`);
-                    } else {
-                        this.reportStatus("正在下载语义模型 (首次运行耗时较长)...");
-                    }
+                } else if (line.includes("Downloading")) {
+                    this.reportStatus(t('SERVICE_MODEL_DOWNLOADING'), { showNotice: true });
                 }
             });
 
             proc.stderr?.on('data', (chunk: unknown) => {
                 if (this.process !== proc) return; 
                 const line = String(chunk);
+                this.plugin.logger?.recordEngineOutput('stderr', line);
                 lastStderr = line.trim().split(/\r?\n/).filter(Boolean).pop() || lastStderr;
+                if (line.includes("Embedding model loaded") || line.includes("Model loaded")) {
+                    this.reportStatus(t('SERVICE_MODEL_LOADED'));
+                    window.setTimeout(() => { void this.plugin.checkConnection({ silent: true }); }, 150);
+                }
                 if (line.includes("Uvicorn running on")) {
                     this.reportStatus(t('SERVICE_STATUS_LOADING_MODELS'));
                     window.setTimeout(() => { void this.plugin.checkConnection({ silent: true }); }, 500);
                 }
                 // 识别一些常见的加载提示或错误
                 if (line.includes("Loading model") || line.includes("Loading embedding model")) {
-                    this.reportStatus("正在加载语义引擎 (约需 10-30s)...");
+                    this.reportStatus(t('SERVICE_LOADING_MODELS'));
                 } else if (line.includes("Downloading")) {
-                    this.reportStatus("正在从 HuggingFace/ModelScope 下载模型数据...");
+                    this.reportStatus(t('SERVICE_MODEL_DOWNLOADING'), { showNotice: true });
                 } else if (line.includes("ERROR")) {
                     const firstLine = line.split('\n')[0] ?? '';
-                    this.reportStatus(`出错了: ${firstLine.substring(0, 50)}...`);
+                    this.reportStatus(t('SERVICE_START_FAILED', { reason: firstLine.substring(0, 80) }), { level: 'error' });
                 }
             });
 
@@ -335,28 +402,34 @@ export class ServiceManager {
                 
                 this.process = null;
                 this.isStarting = false;
+                this.cancelStartupProbe();
                 void this.plugin.checkConnection();
                 if (code !== 0 && code !== null) {
-                    this.reportStatus(`服务异常退出 (Code: ${code})${lastStderr ? `: ${lastStderr.slice(0, 160)}` : ''} ❌`);
-                    this.triggerSelfHealing(`进程意外退出 (Code: ${code})`);
+                    const reason = `${t('SERVICE_EXITED_ABNORMALLY', { code })}${lastStderr ? ` ${lastStderr.slice(0, 120)}` : ''}`;
+                    this.reportStatus(reason, { isFinal: true, level: 'error' });
+                    this.triggerSelfHealing(`code ${code}`);
                 }
             });
 
             proc.on('error', (err: Error) => {
                 if (this.process !== proc) return;
-                this.reportStatus(`启动失败: ${err.message} ❌`);
+                this.reportStatus(t('SERVICE_START_FAILED', { reason: err.message }), { isFinal: true, level: 'error' });
                 this.process = null;
                 this.isStarting = false;
-                this.triggerSelfHealing(`启动错误: ${err.message}`);
+                this.cancelStartupProbe();
+                this.triggerSelfHealing(err.message);
             });
 
-            // 给予一定时间再检查状态
-            window.setTimeout(() => { void this.plugin.checkConnection(); }, 3000);
+            // 启动期自适应快探活，替代单次 3s 探测后落入 30s 盲等
+            this.scheduleStartupProbe(generation, 0);
 
         } catch (error) {
-            this.reportStatus(`启动失败: ${error instanceof Error ? error.message : String(error)} ❌`);
+            this.reportStatus(
+                t('SERVICE_START_FAILED', { reason: error instanceof Error ? error.message : String(error) }),
+                { isFinal: true, level: 'error' }
+            );
             this.isStarting = false;
-            this.triggerSelfHealing("启动流程抛出异常");
+            this.triggerSelfHealing("startup exception");
         }
     }
 
@@ -380,7 +453,9 @@ export class ServiceManager {
         // An explicit restart is a new user intent, even after a previous stop.
         if (!options.isHeal) this.resetHealing();
         const port = this.getEffectivePort();
-        this.reportStatus(options.isHeal ? "正在自愈重启引擎..." : `正在重新启动 ${port} 端口上的受管引擎...`);
+        this.reportStatus(
+            options.isHeal ? t('SERVICE_HEALING_RESTARTING') : t('SERVICE_RESTARTING_PORT', { port })
+        );
         this.stop();
         const generation = this.startGeneration;
         // 给系统一点释放资源的时间
@@ -396,14 +471,17 @@ export class ServiceManager {
     public stop() {
         if (!Platform.isDesktop) return;
 
-        // 停止任何正在排队的自愈定时器
+        // 停止任何正在排队的自愈与启动探活定时器
         this.startGeneration++;
         this.isStarting = false;
+        this.isManualStart = false;
         this.cancelSelfHealing();
+        this.cancelStartupProbe();
 
         const targetPid = this.process?.pid;
         if (this.process && targetPid) {
-            this.reportStatus("正在停止服务并回收资源...");
+            this.reportStatus(t('SERVICE_STOPPING'), { isFinal: true, showNotice: false });
+            this.plugin.noticeCenter?.hideCategory('startup');
             const cp = getChildProcess();
             
             if (Platform.isWin) {
@@ -436,10 +514,10 @@ export class ServiceManager {
     }
 
     /**
-     * 判断是否正在处理启动流程
+     * 判断是否正在处理启动流程（已稳定就绪后不再视为 activating，避免心跳期 UI 抖动）
      */
     public isActivating(): boolean {
-        return (this.isStarting || this.isRunning()) && Platform.isDesktop;
+        return this.isStarting && Platform.isDesktop;
     }
 }
 

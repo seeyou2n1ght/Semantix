@@ -7,7 +7,7 @@ Semantix runs beside your editor and surfaces two streams from your own vault—
 - **Related**: Notes most directly relevant to what you are writing or searching right now.
 - **Discover**: Unlinked, semantically distinct notes and 2-hop concept bridges (directory-structure agnostic) to spark unexpected connections.
 
-> Version: `v0.17.1` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
+> Version: `v0.18.0` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
 
 ---
 
@@ -86,7 +86,8 @@ Daily options live in Obsidian Settings. For custom deployments or remote engine
 | `SEMANTIX_ALLOWED_ORIGINS` | `app://obsidian.md,capacitor://localhost,http://localhost` | Comma-separated CORS origins. |
 | `SEMANTIX_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `SEMANTIX_PARENT_PID` | *(unset)* | Set automatically by the plugin so the sidecar exits cleanly with Obsidian. |
-| `SEMANTIX_WATCHDOG_TIMEOUT` | `1800` | Idle watchdog timeout in seconds when managed as a sidecar. |
+| `SEMANTIX_WATCHDOG_TIMEOUT` | `600` | Idle watchdog timeout in seconds when managed as a sidecar (`<=0` disables). |
+| `SEMANTIX_IDLE_UNLOAD_SECONDS` | `0` | Optional idle threshold in seconds before unloading the reranker to reclaim RAM/VRAM (`0` disables; reloads automatically on next reranked search). |
 
 ---
 
@@ -104,6 +105,7 @@ Daily options live in Obsidian Settings. For custom deployments or remote engine
 - **First run seems slow**: Model weights are downloading to `engine/models/hub/` (overridable via `SEMANTIX_MODELS_DIR`). Run `cd engine && uv run python scripts/download_models.py` once to see progress directly.
 - **"Index rebuild required" banner**: Appears when upgrading from `0.13.x` to `0.14.0` on a GPU or switching model profiles. Follow the two-step rebuild prompt in **Settings → Semantix**.
 - **Disk usage grew after rebuilds or bulk edits**: Open **Settings → Semantix → Advanced & Maintenance → Storage Maintenance** and click **Optimize storage** to safely prune old snapshots and report the reclaimed space.
+- **Debugging connection or startup issues**: Open **Settings → Semantix → Advanced & Maintenance → Storage & Diagnostics**, optionally toggle **Debug logging (this device)**, and click **Copy diagnostic report** (automatically redacts API tokens and includes recent plugin & engine logs).
 
 ---
 

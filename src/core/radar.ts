@@ -141,7 +141,12 @@ export class RadarEngine {
             existing.push(term);
             this.plugin.settings.suppressedChipTerms = existing.join(', ');
             void this.plugin.saveSettings?.('synced');
-            new Notice(t('CHIP_SUPPRESSED_PERMANENT_NOTICE', { term }));
+            const msg = t('CHIP_SUPPRESSED_PERMANENT_NOTICE', { term });
+            if (typeof this.plugin.notify === 'function') {
+                this.plugin.notify('action', msg, { timeoutMs: 3000 });
+            } else {
+                new Notice(msg);
+            }
         }
     }
 

@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting, Notice, Platform, ButtonComponent } from "obsidian";
+import { App, PluginSettingTab, Setting, Platform, ButtonComponent } from "obsidian";
 import SemantixPlugin from "./main";
 import { t } from "./i18n/helpers";
 import { getElectronNodeModule } from "./utils/node-adapter";
@@ -29,6 +29,7 @@ export interface LocalSettings {
     pythonPath: string;
     backendPath: string;
     modelProfile: 'auto' | 'gpu_m3' | 'cpu_light';
+    debugLogging: boolean;
 }
 
 export interface SyncedSettings {
@@ -57,6 +58,7 @@ export const DEFAULT_LOCAL_SETTINGS: LocalSettings = {
     pythonPath: 'uv',
     backendPath: '',
     modelProfile: 'auto',
+    debugLogging: false,
 };
 
 export const DEFAULT_SYNCED_SETTINGS: SyncedSettings = {
@@ -431,10 +433,32 @@ export class SemantixSettingTab extends PluginSettingTab {
             ].filter(Boolean);
             descEl.setText(parts.join(' · '));
         } else {
-            dotEl.addClass('dot-disconnected');
-            titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_DISCONNECTED')}`);
-            descEl.setText(health?.status === 'error' || health?.status === 'loading'
-                ? health.message : t('STATUS_BANNER_DISCONNECTED_DESC'));
+            const phase = this.plugin.getEnginePhase?.() ?? 'disconnected';
+            if (phase === 'starting' || phase === 'loading_models') {
+                dotEl.addClass('dot-indexing');
+                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_LOADING')}`);
+                descEl.setText(health?.status === 'loading' && health.message
+                    ? health.message
+                    : (this.plugin.serviceManager.getLastStatus() || t('SERVICE_LOADING_MODELS')));
+            } else if (phase === 'disabled') {
+                dotEl.addClass('dot-disconnected');
+                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_DISABLED')}`);
+                descEl.setText(t('STATUS_BANNER_DISABLED_DESC'));
+            } else if (phase === 'conflict') {
+                dotEl.addClass('dot-disconnected');
+                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_CONFLICT')}`);
+                descEl.setText(t('STATUS_BANNER_CONFLICT_DESC'));
+            } else if (phase === 'auth_error') {
+                dotEl.addClass('dot-disconnected');
+                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_AUTH_ERROR')}`);
+                descEl.setText(t('STATUS_BANNER_AUTH_ERROR_DESC'));
+            } else {
+                dotEl.addClass('dot-disconnected');
+                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_DISCONNECTED')}`);
+                descEl.setText(health?.status === 'error' && health.message
+                    ? health.message
+                    : (this.plugin.serviceManager.getLastStatus() || t('STATUS_BANNER_DISCONNECTED_DESC')));
+            }
         }
 
         if (requiresRebuild) {
@@ -468,7 +492,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 this.dbMetrics = await this.plugin.apiClient.getMetrics();
             } catch (error) {
                 console.error('Semantix: Connection check failed.', error);
-                new Notice(t('CONNECTION_CHECK_FAILED'));
+                this.plugin.notify('connection', t('CONNECTION_CHECK_FAILED'), { timeoutMs: 4000 });
             } finally {
                 checkBtn.disabled = false;
                 checkBtn.setText(t('BTN_CHECK_CONNECTION'));
@@ -490,7 +514,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 () => {
                     rebuildBtnComp.setButtonText(t('REBUILDING'));
                     rebuildBtnComp.setDisabled(true);
-                    new Notice(t('REBUILDING'));
+                    this.plugin.notify('indexing', t('REBUILDING'), { timeoutMs: 3000 });
                     void this.plugin.checkConnection({ silent: true });
                     try {
                         (this.app as unknown as { setting?: { close: () => void } }).setting?.close();
@@ -672,7 +696,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .onClick(async () => {
                     this.plugin.serviceManager.setUserIntentStopped(true);
                     this.plugin.serviceManager.stop();
-                    new Notice(t('NOTICE_ENGINE_STOPPED'));
+                    this.plugin.notify('action', t('NOTICE_ENGINE_STOPPED'), { timeoutMs: 2500 });
                     await this.plugin.checkConnection();
                     this.refreshStatusDisplay();
                 }));
@@ -682,7 +706,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .setCta()
                 .onClick(async () => {
                     btn.setDisabled(true);
-                    new Notice(t('NOTICE_ENGINE_STARTED'));
+                    this.plugin.notify('action', t('NOTICE_ENGINE_STARTED'), { timeoutMs: 2500 });
                     this.plugin.serviceManager.setUserIntentStopped(false);
                     this.plugin.serviceManager.resetHealing();
                     await this.plugin.serviceManager.start({ force: true });
@@ -862,12 +886,12 @@ export class SemantixSettingTab extends PluginSettingTab {
                             } else {
                                 deltaText = t('MAINTENANCE_NO_EXPIRED', { days: this.plugin.settings.dbRetentionDays });
                             }
-                            new Notice(t('MAINTENANCE_RESULT_DETAIL', { delta: deltaText }));
+                            this.plugin.notify('indexing', t('MAINTENANCE_RESULT_DETAIL', { delta: deltaText }), { timeoutMs: 4000 });
                             this.dbMetrics = await this.plugin.apiClient.getMetrics();
                             this.storageSetting?.setDesc(this.getStorageDescription());
                             this.refreshStatusDisplay();
                         } else {
-                            new Notice(t('MAINTENANCE_FAILED'));
+                            this.plugin.notify('indexing', t('MAINTENANCE_FAILED'), { timeoutMs: 4500 });
                         }
                     } finally {
                         btn.setDisabled(false);
@@ -887,6 +911,17 @@ export class SemantixSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings('synced');
                 }));
 
+        new Setting(card)
+            .setName(t('DEBUG_LOGGING_NAME'))
+            .setDesc(t('DEBUG_LOGGING_DESC'))
+            .addToggle(toggle => toggle
+                .setValue(Boolean(this.plugin.settings.debugLogging))
+                .onChange(async (val) => {
+                    this.plugin.settings.debugLogging = val;
+                    this.plugin.logger?.setDebugEnabled(val);
+                    await this.plugin.saveSettings('local');
+                }));
+
         const health = this.plugin.apiClient.lastHealthResponse;
         const dimStr = health?.embedding_dim ? `${health.embedding_dim}d` : '';
         const precStr = health?.embedding_precision ? ` ${health.embedding_precision}` : '';
@@ -903,10 +938,23 @@ export class SemantixSettingTab extends PluginSettingTab {
             .setName(t('DIAGNOSTICS_NAME'))
             .setDesc(diagText)
             .addButton(btn => btn
-                .setButtonText(t('BTN_COPY_DIAGNOSTICS'))
+                .setButtonText(t('BTN_COPY_DIAGNOSTIC_REPORT'))
                 .onClick(async () => {
-                    await navigator.clipboard.writeText(diagText);
-                    new Notice(t('COPIED_TO_CLIPBOARD'));
+                    const report = this.plugin.logger
+                        ? this.plugin.logger.buildDiagnosticReport({
+                            pluginVersion: this.plugin.manifest?.version,
+                            vaultId: this.plugin.vaultId,
+                            backendMode: this.plugin.settings.backendMode,
+                            backendUrl: this.plugin.settings.backendUrl,
+                            enginePhase: this.plugin.getEnginePhase?.(),
+                            lastServiceStatus: this.plugin.serviceManager?.getLastStatus?.(),
+                            debugLogging: this.plugin.settings.debugLogging,
+                            health: health as Record<string, unknown> | null,
+                            apiToken: this.plugin.settings.apiToken,
+                        })
+                        : diagText;
+                    await navigator.clipboard.writeText(report);
+                    this.plugin.notify('action', t('DIAGNOSTIC_REPORT_COPIED'), { timeoutMs: 2500 });
                 }));
 
         // 危险操作区
@@ -924,13 +972,13 @@ export class SemantixSettingTab extends PluginSettingTab {
                     try {
                         const success = await this.plugin.clearVaultIndex();
                         if (success) {
-                            new Notice(t('CLEAR_SUCCESS'));
+                            this.plugin.notify('indexing', t('CLEAR_SUCCESS'), { timeoutMs: 3500 });
                             await this.plugin.checkConnection({ silent: true });
                             this.dbMetrics = await this.plugin.apiClient.getMetrics();
                             this.storageSetting?.setDesc(this.getStorageDescription());
                             this.refreshStatusDisplay();
                         } else {
-                            new Notice(t('CLEAR_FAILED'));
+                            this.plugin.notify('indexing', t('CLEAR_FAILED'), { timeoutMs: 4500 });
                         }
                     } finally {
                         btn.setDisabled(false);

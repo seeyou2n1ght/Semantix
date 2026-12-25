@@ -1,3 +1,4 @@
+import gc
 import os
 import sys
 import logging
@@ -49,11 +50,18 @@ class EmbeddingService:
         self.precision: str = "fp32"
         self._loading = False
         self._load_error: Optional[Exception] = None
+        self._load_done_event = threading.Event()
+        self._load_done_event.set()
         self._lock = threading.Lock()
+        self._priority_lock = threading.Lock()
+        self._priority_cond = threading.Condition(self._lock)
+        self._pending_queries: int = 0
         self._query_cache: OrderedDict[Tuple[str, str, str], List[float]] = OrderedDict()
         self._direct_pooling_mode: Optional[str] = None
         self._direct_do_lower_case: bool = False
         self._onnx_session: Optional[Any] = None
+        self._tokenizer: Optional[Any] = None
+        self._max_seq_length: int = 512
 
         is_testing = os.getenv("SEMANTIX_TESTING", "").lower() in ("1", "true") or "pytest" in sys.modules
         if not is_testing:
@@ -61,6 +69,7 @@ class EmbeddingService:
 
     def _start_async_load(self):
         self._loading = True
+        self._load_done_event.clear()
         thread = threading.Thread(target=self._load_model, daemon=True)
         thread.start()
 
@@ -86,8 +95,8 @@ class EmbeddingService:
 
     def _encode_onnx(self, texts: List[str], batch_size: int) -> List[List[float]]:
         """Run fused ONNX Runtime embedding session with L2 normalization (cos=1.0000 vs PyTorch)."""
-        tokenizer = self._model.tokenizer
-        max_len = getattr(self._model, "max_seq_length", 512) or 512
+        tokenizer = self._tokenizer or getattr(self._model, "tokenizer", None)
+        max_len = self._max_seq_length or getattr(self._model, "max_seq_length", 512) or 512
         n = len(texts)
         order = list(range(n)) if n <= batch_size else sorted(range(n), key=lambda i: len(texts[i]))
         do_lower = self._direct_do_lower_case
@@ -219,6 +228,8 @@ class EmbeddingService:
 
             self._embedding_dim = self._model.get_sentence_embedding_dimension()
             self.configured_dim = self._embedding_dim or self.configured_dim
+            self._tokenizer = getattr(self._model, "tokenizer", None)
+            self._max_seq_length = getattr(self._model, "max_seq_length", 512) or 512
             self._direct_pooling_mode = self._detect_direct_pooling_mode()
             self._direct_do_lower_case = bool(
                 self._direct_pooling_mode is not None
@@ -240,9 +251,12 @@ class EmbeddingService:
                         intra_threads=ort_threads,
                         prefer_coreml=prefer_coreml,
                     )
-                    if sess is not None:
+                    if sess is not None and self._tokenizer is not None:
                         self._onnx_session = sess
                         self.precision = "onnx_fp32"
+                        # Release redundant PyTorch weights once ONNX session + standalone tokenizer are ready.
+                        self._model = None
+                        gc.collect()
             self._load_error = None
             logger.info(
                 "Embedding model loaded on %s (%s, direct=%s, onnx=%s). Dimension: %s",
@@ -257,6 +271,7 @@ class EmbeddingService:
             logger.error("Failed to load embedding model: %s", e)
         finally:
             self._loading = False
+            self._load_done_event.set()
 
     @property
     def load_error(self) -> Optional[Exception]:
@@ -264,67 +279,103 @@ class EmbeddingService:
 
     @property
     def is_ready(self) -> bool:
-        return self._model is not None and not self._loading
+        return (self._model is not None or self._onnx_session is not None) and not self._loading
 
     @property
     def embedding_dim(self) -> int:
         self._wait_for_load()
-        if self._model is None:
+        if self._model is None and self._onnx_session is None:
             raise RuntimeError(f"Model not loaded: {self._load_error}")
         return self._embedding_dim or self.configured_dim
 
     def _wait_for_load(self, timeout: float = 60.0):
-        start = time.time()
-        while self._loading and (time.time() - start) < timeout:
-            time.sleep(0.1)
+        if self._loading:
+            self._load_done_event.wait(timeout=timeout)
 
-    def encode(self, texts: List[str]) -> List[List[float]]:
-        """通用文本批量向量化，带线程安全、无进度条开销与运行态显存溢出自愈回退"""
-        if not texts:
-            return []
-        self._wait_for_load()
-        with self._lock:
-            if self._model is None:
-                raise RuntimeError(f"Model not available: {self._load_error}")
-            batch_size = 64 if (self.active_device and self.active_device != "cpu") else 32
-            try:
-                if self._onnx_session is not None:
-                    return self._encode_onnx(texts, batch_size=batch_size)
+    def _encode_locked(self, texts: List[str]) -> List[List[float]]:
+        if self._model is None and self._onnx_session is None:
+            raise RuntimeError(f"Model not available: {self._load_error}")
+        batch_size = 64 if (self.active_device and self.active_device != "cpu") else 32
+        try:
+            if self._onnx_session is not None:
+                return self._encode_onnx(texts, batch_size=batch_size)
+            if self._direct_pooling_mode is not None:
+                return self._encode_direct(texts, batch_size=batch_size)
+            embeddings = self._model.encode(
+                texts,
+                normalize_embeddings=True,
+                batch_size=batch_size,
+                show_progress_bar=False,
+            )
+            return embeddings.tolist()
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+            if self.active_device and self.active_device != "cpu" and self._model is not None:
+                logger.warning(
+                    "Error during embedding encode on %s (%s). Purging cache and falling back to CPU (fp32).",
+                    self.active_device,
+                    e,
+                )
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                self._model = self._model.to("cpu")
+                if hasattr(self._model, "float"):
+                    self._model = self._model.float()
+                self.active_device = "cpu"
+                self.precision = "fp32"
+                self._query_cache.clear()
+                device_manager.mark_fallback("embedding", f"Runtime inference failure: {e}")
                 if self._direct_pooling_mode is not None:
-                    return self._encode_direct(texts, batch_size=batch_size)
+                    return self._encode_direct(texts, batch_size=32)
                 embeddings = self._model.encode(
                     texts,
                     normalize_embeddings=True,
-                    batch_size=batch_size,
+                    batch_size=32,
                     show_progress_bar=False,
                 )
                 return embeddings.tolist()
-            except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
-                if self.active_device and self.active_device != "cpu":
-                    logger.warning(
-                        "Error during embedding encode on %s (%s). Purging cache and falling back to CPU (fp32).",
-                        self.active_device,
-                        e,
-                    )
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    self._model = self._model.to("cpu")
-                    if hasattr(self._model, "float"):
-                        self._model = self._model.float()
-                    self.active_device = "cpu"
-                    self.precision = "fp32"
-                    self._query_cache.clear()
-                    device_manager.mark_fallback("embedding", f"Runtime inference failure: {e}")
-                    if self._direct_pooling_mode is not None:
-                        return self._encode_direct(texts, batch_size=32)
-                    embeddings = self._model.encode(
-                        texts,
-                        normalize_embeddings=True,
-                        batch_size=32,
-                        show_progress_bar=False,
-                    )
-                    return embeddings.tolist()
-                raise
+            raise
+
+    def encode(self, texts: List[str], priority: str = "normal") -> List[List[float]]:
+        """通用文本批量向量化：保持 GPU/CPU 满血批大小与长度分桶，同时支持交互查询优先插队让锁"""
+        if not texts:
+            return []
+        self._wait_for_load()
+        if priority == "high":
+            # Increment before contending for self._lock so in-flight batch workers yield on the next slice.
+            with self._priority_lock:
+                self._pending_queries += 1
+            try:
+                with self._priority_cond:
+                    return self._encode_locked(texts)
+            finally:
+                with self._priority_lock:
+                    self._pending_queries -= 1
+                    remaining = self._pending_queries
+                if remaining == 0:
+                    with self._priority_cond:
+                        self._priority_cond.notify_all()
+
+        # Align outer slice size with device native batch size so GPU/CPU throughput and length bucketing stay intact.
+        slice_size = 64 if (self.active_device and self.active_device != "cpu") else 32
+        if len(texts) <= slice_size:
+            with self._priority_cond:
+                while self._pending_queries > 0:
+                    self._priority_cond.wait(timeout=0.5)
+                return self._encode_locked(texts)
+
+        # Preserve cross-document length bucketing across slices to minimize padding waste.
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        results: List[Optional[List[float]]] = [None] * len(texts)
+        for start in range(0, len(order), slice_size):
+            idxs = order[start : start + slice_size]
+            chunk = [texts[i] for i in idxs]
+            with self._priority_cond:
+                while self._pending_queries > 0:
+                    self._priority_cond.wait(timeout=0.5)
+                vecs = self._encode_locked(chunk)
+            for orig_idx, vec in zip(idxs, vecs):
+                results[orig_idx] = vec
+        return [r if r is not None else [] for r in results]
 
     def _format_query(self, query: str) -> str:
         cleaned = query.strip()
@@ -339,7 +390,10 @@ class EmbeddingService:
             if cached is not None:
                 self._query_cache.move_to_end(cache_key)
                 return list(cached)
-        vec = self.encode([prefix_query])[0]
+        try:
+            vec = self.encode([prefix_query], priority="high")[0]
+        except TypeError:
+            vec = self.encode([prefix_query])[0]
         with self._lock:
             final_key = (self.model_name, self.precision, prefix_query)
             self._query_cache[final_key] = list(vec)
@@ -367,7 +421,10 @@ class EmbeddingService:
                     missing_indices.append(idx)
                     missing_texts.append(pq)
         if missing_texts:
-            computed = self.encode(missing_texts)
+            try:
+                computed = self.encode(missing_texts, priority="high")
+            except TypeError:
+                computed = self.encode(missing_texts)
             with self._lock:
                 for idx, pq, vec in zip(missing_indices, missing_texts, computed):
                     results[idx] = vec

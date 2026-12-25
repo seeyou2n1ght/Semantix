@@ -1,6 +1,7 @@
 """Lexical tokenization, technical symbol protection, Vault-IDF query reduction, and snippet highlights."""
 import math
 import re
+import threading
 from collections import Counter
 from functools import lru_cache
 from typing import Dict, Iterable, List, Optional, Set, Tuple
@@ -44,10 +45,35 @@ _TOKEN_TO_DISPLAY: Dict[str, str] = {
     "toknodejs": "Node.js",
     "tokvuejs": "Vue.js",
 }
-for _protected_tok in _TOKEN_TO_DISPLAY:
-    jieba.add_word(_protected_tok, freq=100000)
 
+_JIEBA_INIT_LOCK = threading.Lock()
+_JIEBA_READY = False
+_PENDING_DOMAIN_TERMS: Dict[str, str] = {}
 _REGISTERED_DOMAIN_TERMS: Set[str] = set()
+
+
+def _ensure_jieba_ready() -> None:
+    """Lazily initialize jieba dictionary and flush any deferred protected/domain terms."""
+    global _JIEBA_READY
+    if _JIEBA_READY:
+        return
+    with _JIEBA_INIT_LOCK:
+        if _JIEBA_READY:
+            return
+        for protected_tok in _TOKEN_TO_DISPLAY:
+            jieba.add_word(protected_tok, freq=100000)
+        if _PENDING_DOMAIN_TERMS:
+            for key, term in list(_PENDING_DOMAIN_TERMS.items()):
+                if key not in _REGISTERED_DOMAIN_TERMS:
+                    jieba.add_word(term)
+                    _REGISTERED_DOMAIN_TERMS.add(key)
+            _PENDING_DOMAIN_TERMS.clear()
+        _JIEBA_READY = True
+
+
+def warmup_lexical() -> None:
+    """Background warmup hook called after server startup to preload jieba off the import path."""
+    _ensure_jieba_ready()
 
 _MARKDOWN_EMPHASIS_RE = re.compile(r"\*\*([^*]{2,40})\*\*|`([^`]{2,40})`|\[\[([^\]|]{2,40})(?:\|[^\]]+)?\]\]")
 
@@ -174,9 +200,26 @@ def display_token(term: str) -> str:
     return _TOKEN_TO_DISPLAY.get(term.lower(), term)
 
 
-def register_domain_terms(terms: Iterable[str]) -> int:
+def register_domain_terms(terms: Iterable[str], *, defer: bool = False) -> int:
     """Inject Vault-derived CJK/mixed titles/headings/wikilinks into jieba without corrupting ASCII words."""
     added = 0
+    if defer and not _JIEBA_READY:
+        with _JIEBA_INIT_LOCK:
+            if not _JIEBA_READY:
+                for raw in terms:
+                    term = (raw or "").strip()
+                    if not term or len(term) < 2 or len(term) > 16 or term.isascii():
+                        continue
+                    key = term.lower()
+                    if key in _REGISTERED_DOMAIN_TERMS or key in _PENDING_DOMAIN_TERMS or key in BASE_STOPWORDS:
+                        continue
+                    if not any(ch.isalpha() for ch in term):
+                        continue
+                    _PENDING_DOMAIN_TERMS[key] = term
+                    added += 1
+                return added
+
+    _ensure_jieba_ready()
     for raw in terms:
         term = (raw or "").strip()
         if not term or len(term) < 2 or len(term) > 16:
@@ -200,12 +243,14 @@ def tokenize_for_fts(text: str) -> str:
     """Tokenize text for LanceDB FTS with technical symbol protection and jieba search mode."""
     if not text:
         return ""
+    _ensure_jieba_ready()
     protected = normalize_tech_symbols(text)
     return " ".join(part.strip() for part in jieba.cut_for_search(protected) if part.strip())
 
 
 def query_terms(text: str, stopwords: Iterable[str] = ()) -> List[str]:
     """Extract deduplicated, stopword-filtered query tokens preserving technical symbols."""
+    _ensure_jieba_ready()
     stops = BASE_STOPWORDS | {word.strip().lower() for word in stopwords if word and word.strip()}
     protected = normalize_tech_symbols(text or "")
     terms: List[str] = []
@@ -273,6 +318,7 @@ def select_weighted_query_terms(
     raw_tokens: List[str] = []
     token_pos_flags: Dict[str, str] = {}
 
+    _ensure_jieba_ready()
     if is_focus_mode:
         for pair in pseg.cut(protected):
             token = pair.word.strip().lower()

@@ -120,6 +120,18 @@ def get_cpu_threads() -> int:
         return 0
 
 
+def get_idle_unload_seconds() -> int:
+    """Return idle threshold in seconds before unloading the reranker to reclaim RAM/VRAM (0 = disabled)."""
+    raw = os.getenv("SEMANTIX_IDLE_UNLOAD_SECONDS", "0").strip()
+    if not raw:
+        return 0
+    try:
+        value = int(raw)
+        return max(0, value)
+    except ValueError:
+        return 0
+
+
 def resolve_model_profile(preferred_device: str = "cpu") -> ModelProfile:
     requested = get_requested_profile_name()
     if requested == "gpu_m3":

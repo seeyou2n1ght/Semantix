@@ -77,6 +77,9 @@ async function fireTimer(delay) {
     assert.equal(spawned.options.shell, false);
     assert.equal(spawned.options.windowsHide, true);
     assert.equal(spawned.options.env.SEMANTIX_MODEL_PROFILE, 'auto', 'auto profile must explicitly override inherited SEMANTIX_MODEL_PROFILE');
+    assert.equal(manager.isActivating(), true, 'newly spawned process is activating before healthy');
+    manager.onHealthyStable();
+    assert.equal(manager.isActivating(), false, 'stable running process must not report activating on 30s heartbeats');
     manager.stop();
     plugin.settings.modelProfile = 'cpu_light';
     await manager.start();
@@ -130,7 +133,7 @@ async function fireTimer(delay) {
         await manager.start({ force: true });
         assert.equal(spawned, null);
         assert.equal(savedUrl, undefined);
-        assert.ok(statuses.some(message => message.includes('启动失败')));
+        assert.ok(statuses.some(message => message.includes('SERVICE_START_FAILED')));
     }
     spawned = null;
     const commandCount = commands.length;

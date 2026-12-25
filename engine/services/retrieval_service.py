@@ -19,6 +19,11 @@ logger = logging.getLogger("semantix")
 _RECALL_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="semantix-recall")
 
 
+def shutdown_executors() -> None:
+    """Release module-level recall thread pool during graceful engine shutdown."""
+    _RECALL_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+
+
 class RetrievalCandidate:
     """内部候选实体，承载粗排聚合后的完整上下文与特征"""
     def __init__(

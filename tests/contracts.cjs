@@ -29,13 +29,30 @@ function collectPythonFiles(dir) {
     return out;
 }
 
-// 1. i18n locale key parity check (en.ts <-> zh-cn.ts)
+// 1. i18n locale key parity & dead-key check (en.ts <-> zh-cn.ts <-> src/**)
 const enKeys = loadLocaleKeys('src/i18n/locales/en.ts');
 const zhKeys = loadLocaleKeys('src/i18n/locales/zh-cn.ts');
 const missingInZh = [...enKeys].filter(k => !zhKeys.has(k));
 const missingInEn = [...zhKeys].filter(k => !enKeys.has(k));
 assert.deepEqual(missingInZh, [], `Keys in en.ts missing from zh-cn.ts: ${missingInZh.join(', ')}`);
 assert.deepEqual(missingInEn, [], `Keys in zh-cn.ts missing from en.ts: ${missingInEn.join(', ')}`);
+
+function collectTsFiles(dir) {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+            if (entry.name === 'locales') continue;
+            out.push(...collectTsFiles(full));
+        } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+            out.push(full);
+        }
+    }
+    return out;
+}
+const tsCorpus = collectTsFiles(path.join(ROOT, 'src')).map(f => fs.readFileSync(f, 'utf8')).join('\n');
+const unusedKeys = [...enKeys].filter(k => !tsCorpus.includes(k));
+assert.deepEqual(unusedKeys, [], `Unused dead i18n keys in locales: ${unusedKeys.join(', ')}`);
 
 // 2. Runtime SEMANTIX_* env var documentation drift check (engine/ -> README.md)
 const INTERNAL_ENV_VARS = new Set(['SEMANTIX_TESTING']);

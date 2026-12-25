@@ -33,6 +33,10 @@ from services.embedding_service import embedding_service
 from services.reranker_service import reranker_service, SearchPreemptedError
 from services.device_service import device_manager
 from services.database_service import storage, index_service, radar_pipeline
+from services.lexical import warmup_lexical
+from services.radar_service import shutdown_executors as shutdown_radar_executors
+from services.retrieval_service import shutdown_executors as shutdown_retrieval_executors
+from config.model_config import get_idle_unload_seconds
 
 _search_gen_lock = threading.Lock()
 _vault_search_gen: Dict[str, int] = {}
@@ -77,11 +81,33 @@ METRICS = {
 _pending_clear_requests: Dict[str, Dict] = {}
 _pending_recreate_requests: Dict[str, Dict] = {}
 
-# --- Watchdog Configuration ---
+
+def _prune_expired_tokens(store: Dict[str, Dict]) -> None:
+    now = datetime.now()
+    expired = [tok for tok, info in store.items() if now > info.get("expires_at", now)]
+    for tok in expired:
+        store.pop(tok, None)
+
+
+# --- Watchdog & Graceful Shutdown Configuration ---
 LAST_ACTIVITY = time.time()
 PARENT_PID = int(os.getenv("SEMANTIX_PARENT_PID", "0"))
 WATCHDOG_INTERVAL = 10  # Parent/heartbeat check interval in seconds
 ACTIVITY_TIMEOUT = int(os.getenv("SEMANTIX_WATCHDOG_TIMEOUT", "600"))  # Idle shutdown timeout in seconds (<=0 disables)
+_shutdown_event = threading.Event()
+
+
+def _request_graceful_shutdown() -> None:
+    """Trigger graceful server shutdown without bypassing FastAPI lifespan on Windows."""
+    _shutdown_event.set()
+    if os.name == "nt":
+        # On Windows, os.kill(pid, SIGTERM) calls TerminateProcess and skips lifespan cleanup.
+        try:
+            signal.raise_signal(signal.SIGINT)
+            return
+        except Exception:
+            pass
+    os.kill(os.getpid(), signal.SIGTERM)
 
 def is_process_running(pid: int) -> bool:
     """Cross-platform check for whether a parent PID is still alive."""
@@ -111,51 +137,74 @@ def is_process_running(pid: int) -> bool:
             return False
 
 def watchdog():
-    """Background monitor: shuts down sidecar when parent exits or heartbeat times out."""
+    """Background monitor: shuts down sidecar when parent exits or heartbeat times out (sleep-resilient)."""
     global LAST_ACTIVITY
     logger.info("Watchdog monitoring started (Interval: %ds, Timeout: %ds, Parent PID: %d)", WATCHDOG_INTERVAL, ACTIVITY_TIMEOUT, PARENT_PID)
 
-    while True:
-        time.sleep(WATCHDOG_INTERVAL)
+    last_mono = time.monotonic()
+    while not _shutdown_event.wait(WATCHDOG_INTERVAL):
+        curr_mono = time.monotonic()
+        elapsed_mono = curr_mono - last_mono
+        last_mono = curr_mono
         now = time.time()
+
+        # Detect OS sleep/hibernation wakeups (monotonic jump >> interval) and grant a fresh grace window.
+        if elapsed_mono > WATCHDOG_INTERVAL * 3:
+            logger.info(
+                "System sleep/suspend wakeup detected (gap=%.1fs); extending watchdog activity grace window.",
+                elapsed_mono,
+            )
+            LAST_ACTIVITY = now
+            continue
 
         if PARENT_PID > 0:
             if not is_process_running(PARENT_PID):
                 logger.warning("Parent process (PID %d) terminated. Sidecar initiating graceful self-shutdown...", PARENT_PID)
-                os.kill(os.getpid(), signal.SIGTERM)
+                _request_graceful_shutdown()
                 break
 
         if ACTIVITY_TIMEOUT > 0 and (now - LAST_ACTIVITY > ACTIVITY_TIMEOUT):
-            logger.warning("Heartbeat timeout (%ds). Sidecar initiating self-shutdown...", ACTIVITY_TIMEOUT)
-            os.kill(os.getpid(), signal.SIGTERM)
+            logger.warning("Heartbeat timeout (%ds). Sidecar initiating graceful self-shutdown...", ACTIVITY_TIMEOUT)
+            _request_graceful_shutdown()
             break
+
+        idle_unload_seconds = get_idle_unload_seconds()
+        if idle_unload_seconds > 0:
+            try:
+                reranker_service.unload_if_idle(idle_unload_seconds)
+            except Exception as e:
+                logger.debug("Idle reranker unload check failed: %s", e)
 
 def verify_token(x_semantix_token: str | None = Header(default=None)):
     if API_TOKEN and x_semantix_token != API_TOKEN:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-ENGINE_VERSION = "0.17.1"
+ENGINE_VERSION = "0.18.0"
 API_VERSION = "1"
 INDEX_VERSION = "1"
 
 def maintenance_worker() -> None:
-    """Periodic 24h storage optimization worker; defers first run so startup avoids I/O contention."""
+    """Periodic 24h storage optimization worker using persisted timestamps so short sessions still maintain DB."""
     logger.info("Maintenance worker started.")
-    last_run = time.time()
+    # Defer initial check by 5 minutes to avoid cold-start I/O contention.
+    if _shutdown_event.wait(300):
+        return
     while True:
-        time.sleep(1800)
         try:
             now = time.time()
-            if now - last_run > 86400:
+            last_run = storage.get_last_maintenance_timestamp()
+            has_rows = storage.table is not None and storage.table.count_rows() > 0
+            if has_rows and (now - last_run > 86400):
                 retention = int(METRICS.get("current_retention_days", 7))
                 storage.optimize_database(retention_days=retention)
                 storage.ensure_query_indices()
                 METRICS["last_maintenance_at"] = datetime.now().isoformat()
                 METRICS["db_size_bytes"] = storage.get_storage_metrics()
-                last_run = now
         except Exception as e:
             logger.error("Error in maintenance worker: %s", e)
+        if _shutdown_event.wait(1800):
+            break
 
 
 @asynccontextmanager
@@ -163,15 +212,21 @@ async def lifespan(app_instance: FastAPI):
     """应用全局生命周期管理器 (替代已废弃的 on_event)"""
     is_testing = os.getenv("SEMANTIX_TESTING", "").lower() in ("1", "true") or "pytest" in sys.modules
     if not is_testing:
+        _shutdown_event.clear()
         thread = threading.Thread(target=watchdog, daemon=True)
         thread.start()
         mt_thread = threading.Thread(target=maintenance_worker, daemon=True)
         mt_thread.start()
+        threading.Thread(target=warmup_lexical, daemon=True).start()
         reranker_service.start_loading_if_cached()
         logger.info("Semantix backend service started. Parent PID: %d", PARENT_PID)
     yield
     if not is_testing:
         logger.info("Semantix backend service is shutting down...")
+        _shutdown_event.set()
+        index_service.close()
+        shutdown_radar_executors()
+        shutdown_retrieval_executors()
         storage.close()
 
 
@@ -427,6 +482,7 @@ def request_clear_index(vault_id: Optional[str] = None):
         )
 
     clean_vault_id = vault_id.strip()
+    _prune_expired_tokens(_pending_clear_requests)
     token = secrets.token_urlsafe(16)
     _pending_clear_requests[token] = {
         "vault_id": clean_vault_id,
@@ -507,6 +563,7 @@ def request_recreate_schema():
             detail="Index schema is already compatible; schema recreation is not permitted.",
         )
 
+    _prune_expired_tokens(_pending_recreate_requests)
     token = secrets.token_urlsafe(16)
     affected_vaults = storage.get_all_vault_ids()
     _pending_recreate_requests[token] = {
@@ -642,6 +699,7 @@ def radar_search_stream(request: RadarSearchRequest):
     cancel_check = lambda: _is_search_preempted(request.vault_id, my_gen)
 
     def _event_gen():
+        start = time.perf_counter()
         if not query_text:
             payload = {
                 "stage": "final",
@@ -676,8 +734,20 @@ def radar_search_stream(request: RadarSearchRequest):
             ):
                 payload = {"context_id": request.context_id, **event}
                 yield json.dumps(payload, ensure_ascii=False) + "\n"
+            duration_ms = (time.perf_counter() - start) * 1000
+            METRICS["total_searches"] += 1
+            METRICS["last_search_at"] = datetime.now().isoformat()
+            METRICS["last_search_ms"] = duration_ms
         except SearchPreemptedError:
             return
+        except Exception as e:
+            logger.error("Radar stream search failed: %s", e)
+            err_payload = {
+                "stage": "error",
+                "context_id": request.context_id,
+                "error": str(e),
+            }
+            yield json.dumps(err_payload, ensure_ascii=False) + "\n"
 
     return StreamingResponse(_event_gen(), media_type="application/x-ndjson")
 
@@ -694,21 +764,37 @@ def note_scan_search(request: NoteScanRequest):
             query_terms=[],
             query_mode="focus",
         )
+    my_gen = _next_search_generation(request.vault_id)
+    cancel_check = lambda: _is_search_preempted(request.vault_id, my_gen)
+    scan_kwargs = dict(
+        vault_id=request.vault_id,
+        parts=request.parts,
+        current_path=request.path,
+        title=request.title,
+        current_tags=request.tags,
+        current_links=request.links,
+        exclude_paths=request.exclude_paths,
+        top_k_related=request.top_k_related or 4,
+        top_k_discover=request.top_k_discover or 4,
+        ranking_mode=request.ranking_mode or "balanced",
+        mmr_lambda=request.mmr_lambda if request.mmr_lambda is not None else 0.65,
+        custom_stopwords=request.custom_stopwords,
+        suppressed_display_terms=request.suppressed_display_terms,
+    )
     try:
-        scan_result = radar_pipeline.execute_note_scan(
-            vault_id=request.vault_id,
-            parts=request.parts,
-            current_path=request.path,
-            title=request.title,
-            current_tags=request.tags,
-            current_links=request.links,
-            exclude_paths=request.exclude_paths,
-            top_k_related=request.top_k_related or 4,
-            top_k_discover=request.top_k_discover or 4,
-            ranking_mode=request.ranking_mode or "balanced",
-            mmr_lambda=request.mmr_lambda if request.mmr_lambda is not None else 0.65,
-            custom_stopwords=request.custom_stopwords,
-            suppressed_display_terms=request.suppressed_display_terms,
+        try:
+            scan_result = radar_pipeline.execute_note_scan(**scan_kwargs, cancel_check=cancel_check)
+        except TypeError:
+            scan_result = radar_pipeline.execute_note_scan(**scan_kwargs)
+    except SearchPreemptedError:
+        logger.debug("Note scan [%s] preempted by newer request.", request.context_id)
+        return RadarSearchResponse(
+            context_id=request.context_id,
+            related=[],
+            discover=[],
+            query_terms=[],
+            query_mode="focus",
+            warnings=["search_preempted"],
         )
     except Exception as e:
         logger.error("Note scan search failed: %s", e)
