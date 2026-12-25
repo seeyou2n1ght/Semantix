@@ -1,5 +1,5 @@
-import { ItemView, WorkspaceLeaf, TFile, MarkdownView, Notice, HoverParent, HoverPopover, Keymap, Platform, setIcon } from 'obsidian';
-import SemantixPlugin, { IndexingState } from '../main';
+import { ItemView, WorkspaceLeaf, TFile, MarkdownView, HoverParent, HoverPopover, Keymap, Platform, setIcon } from 'obsidian';
+import SemantixPlugin, { EnginePhase, IndexingState } from '../main';
 import { RadarCardItem } from '../api/types';
 import { t } from '../i18n/helpers';
 import { PopoverPreview } from './popover-preview';
@@ -7,6 +7,13 @@ import { findFocusedSourceLines } from '../utils/source-location';
 import { renderHighlightedText } from './highlight';
 
 const DISCOVER_COLLAPSED_STORAGE_KEY = 'semantix-discover-collapsed';
+let radarViewInstanceSequence = 0;
+const CONTEXT_LABEL_KEYS = {
+    selection: 'CONTEXT_SELECTION',
+    line: 'CONTEXT_LINE',
+    paragraph: 'CONTEXT_PARAGRAPH',
+    note: 'CONTEXT_NOTE',
+} as const;
 
 export const WHISPERER_VIEW_TYPE = "semantix-whisperer-view";
 export const RADAR_VIEW_TYPE = WHISPERER_VIEW_TYPE;
@@ -39,17 +46,16 @@ export class RadarView extends ItemView implements HoverParent {
     private discoverSectionEl!: HTMLElement;
     private discoverToggleBtnEl!: HTMLButtonElement;
     private discoverContainerEl!: HTMLElement;
+    private readonly discoverResultsId: string;
     private isDiscoverCollapsed = false;
     private popoverPreview: PopoverPreview;
 
     constructor(leaf: WorkspaceLeaf, plugin: SemantixPlugin) {
         super(leaf);
         this.plugin = plugin;
+        this.discoverResultsId = `semantix-discover-results-${++radarViewInstanceSequence}`;
         this.popoverPreview = new PopoverPreview();
-        this.popoverPreview.setCallbacks(
-            (item) => this.handleInsertLink(item),
-            (item, event) => { void this.handleJumpToNote(item, event); }
-        );
+        this.popoverPreview.setCallbacks((item, event) => { void this.handleJumpToNote(item, event); });
     }
 
     getViewType() {
@@ -194,11 +200,12 @@ export class RadarView extends ItemView implements HoverParent {
         });
         this.discoverToggleBtnEl = discoverHeaderRow.createEl("button", {
             cls: "semantix-section-toggle",
-            text: this.isDiscoverCollapsed ? "▸" : "▾",
+            text: '',
             attr: {
                 type: "button",
                 "aria-label": t('DISCOVER_TOGGLE_COLLAPSE'),
                 "aria-expanded": String(!this.isDiscoverCollapsed),
+                "aria-controls": this.discoverResultsId,
             }
         });
         this.discoverToggleBtnEl.addEventListener("click", () => {
@@ -206,7 +213,10 @@ export class RadarView extends ItemView implements HoverParent {
             this.saveDiscoverCollapsedState(this.isDiscoverCollapsed);
             this.applyDiscoverCollapseState();
         });
-        this.discoverContainerEl = this.discoverSectionEl.createDiv({ cls: "semantix-card-list" });
+        this.discoverContainerEl = this.discoverSectionEl.createDiv({
+            cls: "semantix-card-list",
+            attr: { id: this.discoverResultsId }
+        });
         this.discoverContainerEl.createEl("p", {
             text: t('DISCOVER_INITIAL'),
             cls: "semantix-empty-text"
@@ -245,9 +255,19 @@ export class RadarView extends ItemView implements HoverParent {
     private applyDiscoverCollapseState(): void {
         this.discoverContainerEl?.toggleClass('is-hidden', this.isDiscoverCollapsed);
         if (this.discoverToggleBtnEl) {
-            this.discoverToggleBtnEl.setText(this.isDiscoverCollapsed ? '▸' : '▾');
+            this.discoverToggleBtnEl.setText(this.isDiscoverCollapsed ? '\u25B8' : '\u25BE');
             this.discoverToggleBtnEl.setAttribute('aria-expanded', String(!this.isDiscoverCollapsed));
+            this.discoverToggleBtnEl.setAttribute('data-state', this.isDiscoverCollapsed ? 'collapsed' : 'expanded');
         }
+    }
+
+    private updateDiscoverVisibility(hasResults: boolean): void {
+        if (!hasResults) {
+            this.discoverSectionEl?.addClass('is-hidden');
+            return;
+        }
+        this.discoverSectionEl?.removeClass('is-hidden');
+        this.applyDiscoverCollapseState();
     }
 
     public setSearchInputValue(value: string): void {
@@ -304,7 +324,7 @@ export class RadarView extends ItemView implements HoverParent {
         sourceKind?: 'selection' | 'line' | 'paragraph' | 'note', excerpt?: string) {
         if (!this.contextSourceEl) return;
         const baseName = filePath ? (filePath.split('/').pop() || filePath).replace(/\.md$/i, '') : '';
-        const kind = sourceKind ? t(`CONTEXT_${sourceKind.toUpperCase()}` as 'CONTEXT_SELECTION') : '';
+        const kind = sourceKind ? t(CONTEXT_LABEL_KEYS[sourceKind]) : '';
         const visibleText = baseName ? `${baseName}${kind ? ` · ${kind}` : ''}` : '';
         const fullSource = filePath ? [filePath, heading].filter(Boolean).join(' › ') : '';
         const fullAria = fullSource ? `${t('CONTEXT_SOURCE')}: ${fullSource}${kind ? ` · ${kind}` : ''}` : '';
@@ -363,8 +383,10 @@ export class RadarView extends ItemView implements HoverParent {
                     : t('STREAM_DISCOVER_EMPTY');
                 container.createEl("p", { text: emptyText, cls: "semantix-empty-text" });
                 if (container === this.discoverContainerEl) {
-                    this.discoverSectionEl?.addClass('is-hidden');
+                    this.updateDiscoverVisibility(false);
                 }
+            } else if (container === this.discoverContainerEl) {
+                this.updateDiscoverVisibility(true);
             }
         }
     }
@@ -414,8 +436,8 @@ export class RadarView extends ItemView implements HoverParent {
             this.relatedHeaderEl?.setText(t('STREAM_RELATED_TITLE'));
             this.renderCardList(this.relatedContainerEl, related, t('STREAM_RELATED_EMPTY'));
             // Focus 模式下 Discover 为空时自动折叠，避免占据半屏空白
-            this.discoverSectionEl?.toggleClass('is-hidden', discover.length === 0);
             this.renderCardList(this.discoverContainerEl, discover, t('STREAM_DISCOVER_EMPTY'));
+            this.updateDiscoverVisibility(discover.length > 0);
         }
     }
 
@@ -681,11 +703,7 @@ export class RadarView extends ItemView implements HoverParent {
                 editor.scrollIntoView({ from: { line: location.start, ch: 0 },
                     to: { line: location.end, ch: editor.getLine(location.end).length } }, true);
             } else {
-                if (typeof this.plugin.notify === 'function') {
-                    this.plugin.notify('action', t('MATCH_POSITION_UNAVAILABLE'), { timeoutMs: 2500 });
-                } else {
-                    new Notice(t('MATCH_POSITION_UNAVAILABLE'), 2500);
-                }
+                this.plugin.notify('action', t('MATCH_POSITION_UNAVAILABLE'), { timeoutMs: 2500 });
             }
         }
     }
@@ -709,11 +727,7 @@ export class RadarView extends ItemView implements HoverParent {
     private handleInsertLink(item: RadarCardItem) {
         const view = this.findTargetMarkdownView();
         if (!view) {
-            if (typeof this.plugin.notify === 'function') {
-                this.plugin.notify('action', t('CARD_INSERT_LINK_NO_EDITOR'), { timeoutMs: 2500 });
-            } else {
-                new Notice(t('CARD_INSERT_LINK_NO_EDITOR'), 2500);
-            }
+            this.plugin.notify('action', t('CARD_INSERT_LINK_NO_EDITOR'), { timeoutMs: 2500 });
             return;
         }
         const editor = view.editor;
@@ -727,11 +741,7 @@ export class RadarView extends ItemView implements HoverParent {
         editor.setCursor({ line: cursor.line, ch: cursor.ch + link.length });
         editor.focus();
         const linkMsg = `${t('CARD_INSERT_LINK_NOTICE')}${link}`;
-        if (typeof this.plugin.notify === 'function') {
-            this.plugin.notify('action', linkMsg, { timeoutMs: 1500 });
-        } else {
-            new Notice(linkMsg, 1500);
-        }
+        this.plugin.notify('action', linkMsg, { timeoutMs: 1500 });
     }
 
     public showLoading() {
@@ -781,11 +791,16 @@ export class RadarView extends ItemView implements HoverParent {
 
     public updateStatus(status: 'connected' | 'disconnected' | 'syncing' | 'disabled') {
         const indexingActive = Boolean(this.plugin.getIndexingState?.().active);
-        const engineConnected = status === 'connected'
-            || (status === 'syncing' && indexingActive && this.plugin.getConnectionStatus?.() === 'connected');
-        const requiresRebuild = engineConnected
-            && Boolean(this.plugin.apiClient?.lastHealthResponse?.requires_rebuild);
-        const phase = this.plugin.getEnginePhase?.();
+        const phase = this.plugin.getEnginePhase?.() ?? (status === 'connected'
+            ? (this.plugin.apiClient?.lastHealthResponse?.requires_rebuild ? 'rebuild_required' : 'ready')
+            : status === 'syncing' ? (indexingActive ? 'indexing' : 'starting') : status);
+        const engineConnected = phase === 'ready' || phase === 'ready_degraded'
+            || phase === 'rebuild_required' || phase === 'indexing';
+        const requiresRebuild = phase === 'rebuild_required';
+        const visualStatus = phase === 'ready' || phase === 'ready_degraded' || phase === 'rebuild_required'
+            ? 'connected'
+            : phase === 'indexing' || phase === 'starting' || phase === 'loading_models'
+                ? 'syncing' : phase === 'disabled' ? 'disabled' : 'disconnected';
 
         if (this.indicatorEl && this.statusTextEl) {
             if (!(this.isSearching && engineConnected && !requiresRebuild)) {
@@ -794,34 +809,29 @@ export class RadarView extends ItemView implements HoverParent {
                     this.indicatorEl.classList.add('status-warning');
                     this.statusTextEl.setText(t('STATUS_REBUILD_NEEDED'));
                 } else {
-                    this.indicatorEl.classList.add(`status-${status}`);
-                    let text = t('STATUS_DISABLED');
-                    if (status === 'connected') text = t('STATUS_CONNECTED');
-                    else if (status === 'disconnected') {
-                        if (phase === 'conflict') text = t('STATUS_CONFLICT');
-                        else if (phase === 'auth_error') text = t('STATUS_AUTH_ERROR');
-                        else if (phase === 'error') text = t('STATUS_ERROR');
-                        else text = t('STATUS_DISCONNECTED');
-                    } else if (status === 'syncing') {
-                        text = indexingActive
-                            ? t('STATUS_INDEXING')
-                            : (phase === 'loading_models' ? t('STATUS_LOADING') : t('STATUS_SYNCING'));
-                    }
+                    this.indicatorEl.classList.add(phase === 'ready_degraded' ? 'status-warning' : `status-${visualStatus}`);
+                    let text = t('STATUS_DISCONNECTED');
+                    if (phase === 'ready') text = t('STATUS_CONNECTED');
+                    else if (phase === 'ready_degraded') text = t('STATUS_RERANKER_DEGRADED');
+                    else if (phase === 'disabled') text = t('STATUS_DISABLED');
+                    else if (phase === 'conflict') text = t('STATUS_CONFLICT');
+                    else if (phase === 'auth_error') text = t('STATUS_AUTH_ERROR');
+                    else if (phase === 'error') text = t('STATUS_ERROR');
+                    else if (phase === 'indexing') text = t('STATUS_INDEXING');
+                    else if (phase === 'starting' || phase === 'loading_models') text = t('STATUS_LOADING');
                     this.statusTextEl.setText(text);
                 }
             }
         }
-        this.refreshStateBanner(status, requiresRebuild);
-        this.syncControlsAvailability(status, requiresRebuild, indexingActive, engineConnected);
+        this.refreshStateBanner(visualStatus);
+        this.syncControlsAvailability(phase, indexingActive);
     }
 
     private syncControlsAvailability(
-        status: 'connected' | 'disconnected' | 'syncing' | 'disabled',
-        requiresRebuild: boolean,
-        indexingActive: boolean = false,
-        engineConnected: boolean = status === 'connected'
+        phase: EnginePhase,
+        indexingActive: boolean = false
     ) {
-        const usable = engineConnected && !requiresRebuild;
+        const usable = phase === 'ready' || phase === 'ready_degraded' || phase === 'indexing';
         if (this.scanNoteBtnEl && !this.isScanningNote) {
             this.scanNoteBtnEl.disabled = !usable;
         }
@@ -846,16 +856,32 @@ export class RadarView extends ItemView implements HoverParent {
                 cls: 'semantix-empty-text'
             });
         }
-        const hideEmptyStreams = (status === 'disconnected' || requiresRebuild) && !hasRenderedCards;
+        const hideEmptyStreams = (phase !== 'ready' && phase !== 'ready_degraded' && phase !== 'indexing') && !hasRenderedCards;
         this.contentAreaEl?.toggleClass('is-hidden', hideEmptyStreams);
     }
 
-    public refreshStateBanner(
-        status: 'connected' | 'disconnected' | 'syncing' | 'disabled' = this.plugin.getConnectionStatus(),
-        requiresRebuild: boolean = status === 'connected' && Boolean(this.plugin.apiClient?.lastHealthResponse?.requires_rebuild)
-    ) {
+    private async startLocalEngine(button: HTMLButtonElement): Promise<void> {
+        button.disabled = true;
+        try {
+            this.plugin.serviceManager.setUserIntentStopped(false);
+            this.plugin.serviceManager.resetHealing();
+            await this.plugin.serviceManager.start({ force: true });
+        } catch (error) {
+            console.error('Semantix: Could not start the local engine.', error);
+        } finally {
+            button.disabled = false;
+            this.updateStatus(this.plugin.getConnectionStatus());
+        }
+    }
+
+    public refreshStateBanner(statusOverride?: 'connected' | 'disconnected' | 'syncing' | 'disabled') {
         if (!this.stateBannerEl) return;
         const indexingActive = Boolean(this.plugin.getIndexingState?.().active);
+        const status = statusOverride ?? this.plugin.getConnectionStatus?.() ?? 'disconnected';
+        const phase = this.plugin.getEnginePhase?.() ?? (status === 'connected'
+            ? (this.plugin.apiClient?.lastHealthResponse?.requires_rebuild ? 'rebuild_required' : 'ready')
+            : status === 'syncing' ? (indexingActive ? 'indexing' : 'starting') : status);
+        const requiresRebuild = phase === 'rebuild_required';
 
         if (requiresRebuild && !indexingActive) {
             this.stateBannerEl.empty();
@@ -868,7 +894,7 @@ export class RadarView extends ItemView implements HoverParent {
             return;
         }
 
-        if (status === 'disabled') {
+        if (phase === 'disabled') {
             this.stateBannerEl.empty();
             this.stateBannerEl.removeClass('is-hidden', 'is-warning');
             this.stateBannerEl.addClass('is-info');
@@ -880,9 +906,7 @@ export class RadarView extends ItemView implements HoverParent {
             if (canStartLocal) {
                 const startBtn = actions.createEl('button', { cls: 'mod-cta', text: t('SIDEBAR_BTN_START_ENGINE') });
                 startBtn.addEventListener('click', () => {
-                    this.plugin.serviceManager.setUserIntentStopped(false);
-                    this.plugin.serviceManager.resetHealing();
-                    void this.plugin.serviceManager.start({ force: true });
+                    void this.startLocalEngine(startBtn);
                 });
             }
             const settingsBtn = actions.createEl('button', { text: t('SIDEBAR_BTN_OPEN_SETTINGS') });
@@ -890,8 +914,15 @@ export class RadarView extends ItemView implements HoverParent {
             return;
         }
 
-        if (status === 'disconnected') {
-            const phase = this.plugin.getEnginePhase?.();
+        if (phase === 'starting' || phase === 'loading_models') {
+            this.stateBannerEl.empty();
+            this.stateBannerEl.removeClass('is-hidden', 'is-warning');
+            this.stateBannerEl.addClass('is-info');
+            this.stateBannerEl.createSpan({ cls: 'semantix-state-banner-text', text: t('STATUS_BANNER_LOADING') });
+            return;
+        }
+
+        if (phase === 'disconnected' || phase === 'conflict' || phase === 'auth_error' || phase === 'error') {
             this.stateBannerEl.empty();
             this.stateBannerEl.removeClass('is-hidden', 'is-warning', 'is-info');
             const isWarningPhase = phase === 'conflict' || phase === 'auth_error' || phase === 'error';
@@ -909,9 +940,7 @@ export class RadarView extends ItemView implements HoverParent {
             if (canStartLocal) {
                 const startBtn = actions.createEl('button', { cls: 'mod-cta', text: t('SIDEBAR_BTN_START_ENGINE') });
                 startBtn.addEventListener('click', () => {
-                    this.plugin.serviceManager.setUserIntentStopped(false);
-                    this.plugin.serviceManager.resetHealing();
-                    void this.plugin.serviceManager.start({ force: true });
+                    void this.startLocalEngine(startBtn);
                 });
             }
             const settingsBtn = actions.createEl('button', {
@@ -923,7 +952,7 @@ export class RadarView extends ItemView implements HoverParent {
         }
 
         const indexedCount = this.plugin.getIndexedDocCount?.();
-        if (status === 'connected' && !indexingActive && indexedCount === 0) {
+        if ((phase === 'ready' || phase === 'ready_degraded') && !indexingActive && indexedCount === 0) {
             this.stateBannerEl.empty();
             this.stateBannerEl.removeClass('is-hidden', 'is-warning');
             this.stateBannerEl.addClass('is-info');

@@ -126,6 +126,38 @@ def test_storage_lexical_snapshot_cache_invalidation(tmp_path):
     storage.close()
 
 
+def test_retrieval_lexical_plan_cache_reuses_and_invalidates_snapshot(tmp_path, monkeypatch):
+    import services.retrieval_service as retrieval_mod
+
+    storage = LanceDBStorage(str(tmp_path / "lexical-plan"), dim=2)
+    storage.set_vault_lexical_stats("v1", {"alpha": 2.0}, [], total_docs=1)
+    service = RetrievalService(storage)
+    calls = []
+    original = retrieval_mod.select_weighted_query_terms
+
+    def tracked(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval_mod, "select_weighted_query_terms", tracked)
+    def get_plan():
+        idf, stats, headings, structural = service._get_lexical_context("v1")
+        return service._select_query_terms_cached(
+            "alpha", idf, stats, set(), None, None, headings,
+            "focus", structural, None,
+        )
+
+    first = get_plan()
+    second = get_plan()
+    assert first == second
+    assert len(calls) == 1
+
+    storage.set_vault_lexical_stats("v1", {"beta": 3.0}, [], total_docs=1)
+    get_plan()
+    assert len(calls) == 2
+    storage.close()
+
+
 def test_reranker_pair_lru_cache_and_invalidation():
     service = RerankerService()
     calls = []

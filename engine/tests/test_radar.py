@@ -377,6 +377,14 @@ def test_bm25_floor_focus_rerank_floor_fast_cross_lingual_and_stream_single_reca
     assert res_fast == []
     assert f_fast.relevance_score == pytest.approx(0.85 * 0.45)
 
+    # Focus fast mode rejects weak semantic-only noise after the calibrated floor.
+    c_weak = RetrievalCandidate("weak.md", "Weak", "中文片段", [0.0, 1.0], 0.70, 0.0, 0, [], [], "weak.md")
+    f_weak = CandidateFeatures(c_weak, semantic_norm=0.70, rerank_norm=0.0, lexical_norm=0.0, is_direct_link=False, tag_overlap=0)
+    assert RelatedRanker.rank(
+        [f_weak], top_k=4, is_reranked=False,
+        min_relevance=ranking_config.RELATED_FAST_MIN_RELEVANCE,
+    ) == []
+
     # 4. Shortlist exempts 2-hop unresolved wikilink bridge from DISCOVER_EXTRA_MIN_SEMANTIC
     pool = [
         RetrievalCandidate(f"doc{i}.md", f"Doc{i}", "txt", [1.0, 0.0], 0.60, 0.0, 0, [], [], f"doc{i}.md")

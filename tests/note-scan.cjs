@@ -17,6 +17,10 @@ assert(queries.length > 2);
 assert(queries.every(query => query.length <= 240));
 assert(queries.some(query => query.includes('quantum tail')));
 assert.equal(exported.splitNoteQueries(('Repeated paragraph. '.repeat(8) + '\n\n').repeat(20)).length, 1);
+const grouped = exported.groupNoteQueries(Array.from({ length: 41 }, (_, index) => `part-${index}`));
+assert.deepEqual(Array.from(grouped, batch => batch.length), [20, 20, 1]);
+assert.deepEqual(Array.from(grouped.flat()), Array.from({ length: 41 }, (_, index) => `part-${index}`));
+assert.throws(() => exported.groupNoteQueries(['part'], 0), /positive integer/);
 
 const card = (path, score) => ({ id: path, path, score });
 const merged = exported.mergeNoteResults([

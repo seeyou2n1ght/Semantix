@@ -344,6 +344,7 @@ export class SemantixSettingTab extends PluginSettingTab {
         // 第 1 层：顶部统一状态与索引概览卡
         this.statusBannerSlotEl = containerEl.createDiv({ cls: 'semantix-status-slot' });
         this.renderStatusHeader(this.statusBannerSlotEl);
+        this.renderEngineCard(containerEl);
 
         // 第 2 层：日常设置（默认展开）
         this.renderDailySettingsCard(containerEl);
@@ -362,12 +363,14 @@ export class SemantixSettingTab extends PluginSettingTab {
         const bannerEl = containerEl.createDiv({ cls: 'semantix-status-banner' });
         const infoEl = bannerEl.createDiv({ cls: 'semantix-status-info' });
 
-        const status = this.plugin.getConnectionStatus();
+        const phase = this.plugin.getEnginePhase();
+        const isEngineUsable = phase === 'ready' || phase === 'ready_degraded'
+            || phase === 'indexing' || phase === 'rebuild_required';
         const isIndexing = this.plugin.isFullIndexingActive();
         const indexingState = this.plugin.getIndexingState();
         const health = this.plugin.apiClient.lastHealthResponse;
         const isLocal = this.plugin.settings.backendMode === 'local';
-        const requiresRebuild = status === 'connected' && Boolean(health?.requires_rebuild);
+        const requiresRebuild = phase === 'rebuild_required';
 
         const titleRow = infoEl.createDiv({ cls: 'semantix-status-title-row' });
         const dotEl = titleRow.createSpan({ cls: 'semantix-status-dot' });
@@ -387,7 +390,7 @@ export class SemantixSettingTab extends PluginSettingTab {
                 : 0;
             titleTextEl.setText(`${t('STATUS_BANNER_INDEXING')} ${pct}% (${indexingState.current}/${indexingState.total})`);
             descEl.setText(t('PROGRESS_LABEL_SYNC'));
-        } else if (status === 'connected') {
+        } else if (isEngineUsable) {
             if (requiresRebuild) {
                 dotEl.addClass('dot-indexing');
                 titleTextEl.setText(`Semantix · ${t('STATUS_REBUILD_NEEDED')}`);
@@ -427,13 +430,13 @@ export class SemantixSettingTab extends PluginSettingTab {
 
             const parts = [
                 `${modelName}${profileTag}`,
+                phase === 'ready_degraded' ? t('STATUS_RERANKER_DEGRADED') : '',
                 indexSummary,
                 relativeTime ? t('INDEX_LAST_UPDATED', { time: relativeTime }) : '',
                 sizeStr
             ].filter(Boolean);
             descEl.setText(parts.join(' · '));
         } else {
-            const phase = this.plugin.getEnginePhase?.() ?? 'disconnected';
             if (phase === 'starting' || phase === 'loading_models') {
                 dotEl.addClass('dot-indexing');
                 titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_LOADING')}`);
@@ -503,7 +506,7 @@ export class SemantixSettingTab extends PluginSettingTab {
         const rebuildLabel = requiresRebuild ? t('ARM_ACTION_RECREATE_REBUILD') : t('ARM_ACTION_REBUILD');
         const rebuildBtnComp = new ButtonComponent(actionsEl)
             .setButtonText(rebuildLabel)
-            .setDisabled(status !== 'connected');
+            .setDisabled(!isEngineUsable);
         if (requiresRebuild) {
             rebuildBtnComp.setCta();
         }
@@ -631,7 +634,6 @@ export class SemantixSettingTab extends PluginSettingTab {
         details.createEl('summary', { cls: 'semantix-advanced-summary', text: t('SEC_ADVANCED_GROUP') });
         const content = details.createDiv({ cls: 'semantix-advanced-content' });
 
-        this.renderEngineCard(content);
         this.renderTuningCard(content);
         this.renderMaintenanceCard(content);
     }
@@ -647,19 +649,6 @@ export class SemantixSettingTab extends PluginSettingTab {
         const modeSetting = new Setting(card)
             .setName(t('BACKEND_MODE_NAME'))
             .setDesc(t('BACKEND_MODE_DESC'));
-
-        new Setting(card)
-            .setName(t('MODEL_PROFILE_NAME'))
-            .setDesc(t('MODEL_PROFILE_DESC'))
-            .addDropdown(drop => drop
-                .addOption('auto', t('MODEL_PROFILE_AUTO'))
-                .addOption('gpu_m3', t('MODEL_PROFILE_GPU_M3'))
-                .addOption('cpu_light', t('MODEL_PROFILE_CPU_LIGHT'))
-                .setValue(this.plugin.settings.modelProfile || 'auto')
-                .onChange(async (val) => {
-                    this.plugin.settings.modelProfile = val as 'auto' | 'gpu_m3' | 'cpu_light';
-                    await this.plugin.saveSettings('local');
-                }));
 
         const branchSlotEl = card.createDiv({ cls: 'semantix-engine-branch-slot' });
 
@@ -706,11 +695,14 @@ export class SemantixSettingTab extends PluginSettingTab {
                 .setCta()
                 .onClick(async () => {
                     btn.setDisabled(true);
-                    this.plugin.notify('action', t('NOTICE_ENGINE_STARTED'), { timeoutMs: 2500 });
-                    this.plugin.serviceManager.setUserIntentStopped(false);
-                    this.plugin.serviceManager.resetHealing();
-                    await this.plugin.serviceManager.start({ force: true });
-                    this.refreshStatusDisplay();
+                    try {
+                        this.plugin.serviceManager.setUserIntentStopped(false);
+                        this.plugin.serviceManager.resetHealing();
+                        await this.plugin.serviceManager.start({ force: true });
+                    } finally {
+                        btn.setDisabled(false);
+                        this.refreshStatusDisplay();
+                    }
                 }));
         }
 
@@ -734,6 +726,19 @@ export class SemantixSettingTab extends PluginSettingTab {
 
         if (isLocal) {
             if (Platform.isDesktop) {
+                new Setting(slotEl)
+                    .setName(t('MODEL_PROFILE_NAME'))
+                    .setDesc(t('MODEL_PROFILE_DESC'))
+                    .addDropdown(drop => drop
+                        .addOption('auto', t('MODEL_PROFILE_AUTO'))
+                        .addOption('gpu_m3', t('MODEL_PROFILE_GPU_M3'))
+                        .addOption('cpu_light', t('MODEL_PROFILE_CPU_LIGHT'))
+                        .setValue(this.plugin.settings.modelProfile || 'auto')
+                        .onChange(async (val) => {
+                            this.plugin.settings.modelProfile = val as 'auto' | 'gpu_m3' | 'cpu_light';
+                            await this.plugin.saveSettings('local');
+                        }));
+
                 new Setting(slotEl)
                     .setName(t('AUTO_START_ENGINE_NAME'))
                     .setDesc(t('AUTO_START_ENGINE_DESC'))
@@ -817,15 +822,24 @@ export class SemantixSettingTab extends PluginSettingTab {
         new Setting(card)
             .setName(t('SYNC_INTERVAL_SEC_NAME'))
             .setDesc(t('SYNC_INTERVAL_SEC_DESC'))
-            .addText(text => text
-                .setValue(this.plugin.settings.syncBatchInterval.toString())
-                .onChange(async (val) => {
-                    const parsed = parseInt(val, 10);
-                    if (!isNaN(parsed) && parsed >= 5 && parsed <= 600) {
+            .addText(text => {
+                text.inputEl.type = 'number';
+                text.inputEl.min = '5';
+                text.inputEl.max = '600';
+                text.inputEl.step = '1';
+                text.setValue(this.plugin.settings.syncBatchInterval.toString())
+                    .onChange(async (val) => {
+                        const parsed = Number(val);
+                        if (!Number.isInteger(parsed) || parsed < 5 || parsed > 600) {
+                            text.inputEl.setCustomValidity(t('SYNC_INTERVAL_INVALID'));
+                            text.inputEl.reportValidity();
+                            return;
+                        }
+                        text.inputEl.setCustomValidity('');
                         this.plugin.settings.syncBatchInterval = parsed;
                         await this.plugin.saveSettings('synced');
-                    }
-                }));
+                    });
+            });
 
         new Setting(card)
             .setName(t('CUSTOM_STOPWORDS_NAME'))
@@ -953,8 +967,13 @@ export class SemantixSettingTab extends PluginSettingTab {
                             apiToken: this.plugin.settings.apiToken,
                         })
                         : diagText;
-                    await navigator.clipboard.writeText(report);
-                    this.plugin.notify('action', t('DIAGNOSTIC_REPORT_COPIED'), { timeoutMs: 2500 });
+                    try {
+                        await navigator.clipboard.writeText(report);
+                        this.plugin.notify('action', t('DIAGNOSTIC_REPORT_COPIED'), { timeoutMs: 2500 });
+                    } catch (error) {
+                        console.error('Semantix: Could not copy diagnostic report.', error);
+                        this.plugin.notify('action', t('DIAGNOSTIC_REPORT_COPY_FAILED'), { timeoutMs: 4000 });
+                    }
                 }));
 
         // 危险操作区

@@ -97,21 +97,17 @@ const { PopoverPreview } = load('src/ui/popover-preview.ts', {
 }, { document, window });
 const preview = new PopoverPreview();
 let previewOpened;
-let previewInserted;
-preview.setCallbacks((it) => { previewInserted = it; }, (_item, event) => { previewOpened = event; });
+preview.setCallbacks((_item, event) => { previewOpened = event; });
 preview.show(card, item);
 const popover = document.body.find('semantix-popover-preview is-hidden');
-assert.equal(popover.find('semantix-popover-path').attributes.title, undefined);
+assert.equal(popover.find('semantix-popover-path').attributes.title, item.path);
 const previewScore = popover.find('semantix-card-score mod-high semantix-popover-score-badge');
 if (previewScore) assert.equal(previewScore.attributes.title, undefined);
 assert.equal(popover.find('semantix-popover-footer-hint').text, en.POPOVER_CLICK_HINT);
 assert.equal(popover.onclick, undefined, 'popover body must remain selectable without triggering open');
 popover.find('semantix-popover-title-row').listeners.click({ shiftKey: true });
 assert.equal(previewOpened.shiftKey, true);
-const footerActions = popover.find('semantix-popover-footer-actions');
-assert.equal(footerActions.children.length, 2);
-footerActions.children[0].listeners.click({ stopPropagation() {} });
-assert.equal(previewInserted.path, item.path);
+assert.equal(popover.find('semantix-popover-footer-actions'), null);
 // Root-level notes omit the redundant folder/path row
 preview.show(card, { title: 'DB-WorkLog-2026.md', path: 'DB-WorkLog-2026.md', snippet: 'snippet', score: 0.8 });
 assert.equal(popover.find('semantix-popover-meta'), null, 'root-level note omits redundant filename meta row');

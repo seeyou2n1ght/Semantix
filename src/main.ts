@@ -101,13 +101,13 @@ export default class SemantixPlugin extends Plugin {
     public writeCoordinationState: 'idle' | 'full_rebuild' | 'reconciliation' | 'clear' = 'idle';
 
     async onload() {
+        this.noticeCenter = new NoticeCenter();
         // 1. 加载配置
         this.vaultId = this.computeVaultId();
         await this.loadSettings();
 
         // 2. 初始化 Logger, NoticeCenter, API Client & Engines
         this.logger = new PluginLogger({ debugEnabled: Boolean(this.settings.debugLogging) });
-        this.noticeCenter = new NoticeCenter();
         this.apiClient = new ApiClient(this.settings, this.vaultId);
         this.syncManager = new SyncManager(this);
         this.radar = new RadarEngine(this);
@@ -489,13 +489,13 @@ export default class SemantixPlugin extends Plugin {
      * 单一状态源：汇总当前引擎所处阶段，供侧栏、状态栏与设置页统一消费。
      */
     public getEnginePhase(): EnginePhase {
-        if (this.indexingState?.active) return 'indexing';
         if (this.lastConnectionStatus === 'disabled' && (this.serviceManager?.isUserStopped?.() || this.lastHealthStatus === null)) {
             return 'disabled';
         }
         if (this.lastConnectionStatus === 'connected') {
             const health = this.apiClient?.lastHealthResponse;
             if (health?.requires_rebuild) return 'rebuild_required';
+            if (this.indexingState?.active) return 'indexing';
             if (health?.reranker_status === 'error') return 'ready_degraded';
             return 'ready';
         }

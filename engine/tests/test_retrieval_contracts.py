@@ -105,6 +105,19 @@ def test_refill_has_a_fixed_work_bound():
     assert warnings == ['vector_refill_incomplete']
 
 
+def test_small_recall_uses_bounded_overfetch():
+    storage = SimpleNamespace(_escape_sql_string=lambda s: s.replace("'", "''"))
+    service = RetrievalService(storage)
+    limits = []
+
+    def fetch(_scoped_filter, limit):
+        limits.append(limit)
+        return []
+
+    service._recall_documents(fetch, "vault_id = 'a'", 20)
+    assert limits == [20 * ranking_config.MAX_CHUNKS_PER_DOC_RECALL]
+
+
 def test_unscored_candidates_cannot_bypass_reranker(monkeypatch):
     from services.radar_service import RadarPipeline
     import services.radar_service as radar

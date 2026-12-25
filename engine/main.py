@@ -180,7 +180,7 @@ def verify_token(x_semantix_token: str | None = Header(default=None)):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-ENGINE_VERSION = "0.18.0"
+ENGINE_VERSION = "0.19.0"
 API_VERSION = "1"
 INDEX_VERSION = "1"
 

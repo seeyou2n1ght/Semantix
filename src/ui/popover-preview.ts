@@ -8,7 +8,6 @@ export class PopoverPreview {
     private popoverEl: HTMLElement | null = null;
     private hideTimer: number | null = null;
     private showTimer: number | null = null;
-    private onInsertLinkCallback?: (item: RadarCardItem) => void;
     private onOpenNoteCallback?: (item: RadarCardItem, event?: MouseEvent) => void;
     private readonly onWindowResize = () => this.hide();
     private resizeBound = false;
@@ -34,10 +33,8 @@ export class PopoverPreview {
     }
 
     public setCallbacks(
-        onInsertLink: (item: RadarCardItem) => void,
         onOpenNote: (item: RadarCardItem, event?: MouseEvent) => void
     ) {
-        this.onInsertLinkCallback = onInsertLink;
         this.onOpenNoteCallback = onOpenNote;
     }
 
@@ -111,11 +108,13 @@ export class PopoverPreview {
 
         // 1. 顶部标题栏与定位层级（点击标题行打开，正文支持自由划词复制）
         const header = this.popoverEl.createDiv({ cls: "semantix-popover-header" });
-        const titleRow = header.createDiv({ cls: "semantix-popover-title-row" });
         const cleanTitle = item.title
             ? item.title.replace(/\.md$/i, '')
             : item.path.split('/').pop()?.replace(/\.md$/i, '') || '';
-
+        const titleRow = header.createDiv({
+            cls: "semantix-popover-title-row",
+            attr: { role: "button", tabindex: "0", "aria-label": cleanTitle }
+        });
         const titleLeft = titleRow.createDiv({ cls: "semantix-popover-title-group" });
         const docIconEl = titleLeft.createSpan({ cls: "semantix-popover-icon" });
         if (typeof setIcon === 'function') setIcon(docIconEl, 'file-text');
@@ -132,6 +131,13 @@ export class PopoverPreview {
                 this.onOpenNoteCallback?.(item, e);
             }
         });
+        titleRow.addEventListener("keydown", (e: KeyboardEvent) => {
+            if (e.key === "Enter" || e.key === " " ) {
+                e.preventDefault();
+                this.hide();
+                this.onOpenNoteCallback?.(item);
+            }
+        });
 
         // 子目录笔记才显示路径行，根目录笔记不再重复显示文件名.md
         const slashIdx = item.path ? item.path.lastIndexOf('/') : -1;
@@ -139,11 +145,23 @@ export class PopoverPreview {
             const metaBar = header.createDiv({ cls: "semantix-popover-meta" });
             const folderIconEl = metaBar.createSpan({ cls: "semantix-popover-meta-icon" });
             if (typeof setIcon === 'function') setIcon(folderIconEl, 'folder');
-            const pathEl = metaBar.createSpan({ cls: "semantix-popover-path", text: item.path });
+            const folderPath = item.path.slice(0, slashIdx);
+            const pathEl = metaBar.createSpan({
+                cls: "semantix-popover-path",
+                text: folderPath,
+                attr: { title: item.path, "aria-label": item.path, role: "button", tabindex: "0" }
+            });
             bindModHover(pathEl);
             pathEl.addEventListener("click", (e: MouseEvent) => {
                 this.hide();
                 this.onOpenNoteCallback?.(item, e);
+            });
+            pathEl.addEventListener("keydown", (e: KeyboardEvent) => {
+                if (e.key === "Enter" || e.key === " " ) {
+                    e.preventDefault();
+                    this.hide();
+                    this.onOpenNoteCallback?.(item);
+                }
             });
         }
 
@@ -200,27 +218,6 @@ export class PopoverPreview {
         footer.createSpan({
             cls: "semantix-popover-footer-hint",
             text: t('POPOVER_CLICK_HINT')
-        });
-        const footerActions = footer.createDiv({ cls: "semantix-popover-footer-actions" });
-        const insertBtn = footerActions.createEl("button", {
-            cls: "semantix-popover-action-btn",
-            text: t('POPOVER_INSERT_LINK'),
-            attr: { type: "button" }
-        });
-        insertBtn.addEventListener("click", (e: MouseEvent) => {
-            e.stopPropagation();
-            this.hide();
-            this.onInsertLinkCallback?.(item);
-        });
-        const openBtn = footerActions.createEl("button", {
-            cls: "semantix-popover-action-btn",
-            text: t('POPOVER_OPEN_NOTE'),
-            attr: { type: "button" }
-        });
-        openBtn.addEventListener("click", (e: MouseEvent) => {
-            e.stopPropagation();
-            this.hide();
-            this.onOpenNoteCallback?.(item, e);
         });
 
         // 4. 先显示再按实际渲染宽高定位，避免裁切越界

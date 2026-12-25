@@ -9,6 +9,7 @@ import {
     IndexPathsResponse,
     RadarSearchRequest,
     RadarSearchResponse,
+    RadarStreamEvent,
     NoteScanRequest,
     HealthResponse,
     ClearIndexRequestResponse,
@@ -38,6 +39,12 @@ export class ApiClient {
 
     supportsNoteScanBatch(): boolean {
         return this.lastHealthResponse?.capabilities?.includes('note_scan_batch') === true;
+    }
+
+    supportsRadarStream(): boolean {
+        return this.lastHealthResponse?.capabilities?.includes('radar_stream') === true
+            && typeof window !== 'undefined'
+            && typeof window.fetch === 'function';
     }
 
     supportsSchemaRecreate(): boolean {
@@ -258,6 +265,68 @@ export class ApiClient {
             { ...request, vault_id: this.vaultId },
             { errorLabel: 'Radar search failed', ignoreAbort: true, timeoutMs: 15000 }
         );
+    }
+
+    async radarSearchStream(
+        request: RadarSearchRequest,
+        onRecall: (response: RadarSearchResponse) => void
+    ): Promise<RadarSearchResponse | null> {
+        if (!request.context.text || request.context.text.trim() === '') {
+            return { context_id: request.context_id, related: [], discover: [] };
+        }
+        if (!this.supportsRadarStream()) return null;
+
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 30000);
+        try {
+            const response = await window.fetch(`${this.baseUrl}/search/radar/stream`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...this.getAuthHeaders() },
+                body: JSON.stringify({ ...request, vault_id: this.vaultId }),
+                signal: controller.signal
+            });
+            if (!response.ok || !response.body) return null;
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let finalResult: RadarSearchResponse | null = null;
+            const consumeLine = (line: string): boolean => {
+                if (!line.trim()) return true;
+                let event: RadarStreamEvent;
+                try {
+                    event = JSON.parse(line) as RadarStreamEvent;
+                } catch {
+                    return false;
+                }
+                if (event.context_id !== request.context_id) return true;
+                if (event.stage === 'error') return false;
+                if (event.stage === 'recall') {
+                    onRecall(event);
+                } else if (event.stage === 'final') {
+                    finalResult = event;
+                }
+                return true;
+            };
+
+            while (true) {
+                const { done, value } = await reader.read();
+                buffer += decoder.decode(value, { stream: !done });
+                const lines = buffer.split('\n');
+                buffer = lines.pop() || '';
+                for (const line of lines) {
+                    if (!consumeLine(line)) return null;
+                }
+                if (done) break;
+            }
+            if (buffer && !consumeLine(buffer)) return null;
+            return finalResult;
+        } catch (error) {
+            console.error('Semantix: Radar stream failed.', error);
+            return null;
+        } finally {
+            window.clearTimeout(timeoutId);
+        }
     }
 
     /**

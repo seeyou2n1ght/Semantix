@@ -168,6 +168,7 @@
 .semantix-context-chips.is-hidden,
 .semantix-content-area.is-hidden,
 .semantix-section.is-hidden,
+.semantix-card-list.is-hidden,
 .semantix-search-error.is-hidden,
 .semantix-state-banner.is-hidden,
 .semantix-search-info.is-hidden,
@@ -375,7 +376,9 @@
 /* --- Card Streams --- */
 .semantix-content-area {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
+    scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
     gap: var(--size-4-3);
@@ -402,9 +405,14 @@
     border: none;
     box-shadow: none;
     color: var(--text-muted);
-    font-size: 11px;
+    font-size: 14px;
     line-height: 1;
-    padding: 2px 5px;
+    padding: 4px 8px;
+    min-width: 28px;
+    min-height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border-radius: var(--radius-s);
     cursor: pointer;
 }
@@ -416,12 +424,12 @@
 }
 
 .semantix-section-header {
-    font-size: 11px;
+    font-size: var(--font-ui-smaller);
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.06em;
     color: var(--text-muted);
-    opacity: 0.8;
+    opacity: 0.9;
     padding: 0 2px;
     cursor: help;
 }
@@ -434,7 +442,7 @@
 
 .semantix-radar-card {
     position: relative;
-    padding: 8px 10px;
+    padding: 10px 11px;
     border-radius: var(--radius-s);
     background-color: var(--background-secondary);
     border: 1px solid var(--background-modifier-border);
@@ -443,7 +451,7 @@
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
     overflow: hidden;
 }
 
@@ -488,7 +496,7 @@
 .semantix-card-folder {
     font-size: 11px;
     color: var(--text-muted);
-    opacity: 0.72;
+    opacity: 0.8;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -552,7 +560,7 @@
 .semantix-card-snippet {
     font-size: var(--font-ui-smaller);
     color: var(--text-muted);
-    line-height: 1.4;
+    line-height: 1.45;
     margin: 0;
     overflow: hidden;
     display: -webkit-box;
@@ -827,37 +835,6 @@
     min-width: 0;
 }
 
-.semantix-popover-footer-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-}
-
-.semantix-popover-action-btn {
-    appearance: none;
-    -webkit-appearance: none;
-    box-shadow: none;
-    font-size: 11px;
-    font-weight: 500;
-    line-height: 1.25;
-    height: auto;
-    min-height: 0;
-    padding: 3px 7px;
-    margin: 0;
-    border-radius: var(--radius-s);
-    border: 1px solid var(--background-modifier-border);
-    background: var(--background-secondary);
-    color: var(--text-muted);
-    cursor: pointer;
-    transition: background-color 0.12s ease, color 0.12s ease;
-}
-
-.semantix-popover-action-btn:hover {
-    background: var(--background-modifier-hover);
-    color: var(--text-normal);
-    box-shadow: none;
-}
 
 /* ========================================================================= */
 /* Settings Panel                                                            */

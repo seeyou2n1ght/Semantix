@@ -107,6 +107,7 @@ const radarExports = loadTs('src/core/radar.ts', {
             autoTrigger: true
         },
         saveSettings: async scope => { savedScopes.push(scope); },
+        notify: (_category, message) => notices.push(message),
         getExcludedPathsForQuery: () => [],
         getExclusionMatcher: () => ({ isExcluded: () => false }),
         vaultId: 'v',
@@ -154,6 +155,29 @@ const radarExports = loadTs('src/core/radar.ts', {
     assert.equal(view.lastRender.queryMode, 'search');
     assert.deepEqual(Array.from(view.lastRender.queryTerms), ['Rust', '内存安全']);
 
+    const streamedSearches = [];
+    let failNextStream = false;
+    plugin.apiClient.lastHealthResponse = { hardware: { acceleration: 'none' } };
+    plugin.apiClient.supportsRadarStream = () => true;
+    plugin.apiClient.radarSearchStream = async (req, onRecall) => {
+        streamedSearches.push(req);
+        if (failNextStream) { failNextStream = false; return null; }
+        onRecall({ context_id: req.context_id, related: [{ id: 'fast.md', path: 'fast.md', score: 0.7 }], discover: [] });
+        return { context_id: req.context_id, related: [{ id: 'final.md', path: 'final.md', score: 0.9 }], discover: [] };
+    };
+    const jsonSearchCount = searchRequests.length;
+    await radar.triggerActiveSearch('streamed query');
+    assert.equal(streamedSearches.length, 1);
+    assert.equal(searchRequests.length, jsonSearchCount, 'streaming performs one request instead of separate fast and reranked requests');
+    assert.equal(view.lastRender.related[0].path, 'final.md');
+    failNextStream = true;
+    const fallbackRequestCount = searchRequests.length;
+    await radar.triggerActiveSearch('stream fallback query');
+    assert.equal(searchRequests.length, fallbackRequestCount + 1, 'failed streaming falls back to the regular search endpoint');
+    assert.equal(view.lastRender.related[0].path, 'a.md');
+    plugin.apiClient.supportsRadarStream = () => false;
+    plugin.apiClient.lastHealthResponse = null;
+
     // 2. File open & cursor activity do NOT overwrite active search results
     const countBefore = searchRequests.length;
     radar.onFileOpen({ path: 'other.md', extension: 'md' });
@@ -183,6 +207,22 @@ const radarExports = loadTs('src/core/radar.ts', {
     await radar.triggerNoteScan();
     assert.equal(noteScanRequests.length, 1);
     assert.ok(noteScanRequests[0].parts.length > 1);
+    assert.equal(view.lastRender.related[0].path, 'b.md');
+
+    const longNoteText = Array.from({ length: 21 }, (_, index) => `segment-${index} ${'x'.repeat(220)}`).join('\n\n');
+    radar.contextEngine.captureNoteSnapshot = () => ({
+        contextId: 'note:long',
+        context: { path: 'current.md', scope: 'note', text: longNoteText },
+        cleanedText: longNoteText,
+        isTooShort: false,
+        transitionType: 'NEW_FILE',
+        sourceKind: 'note'
+    });
+    const noteScanRequestCount = noteScanRequests.length;
+    await radar.triggerNoteScan();
+    const longScanRequests = noteScanRequests.slice(noteScanRequestCount);
+    assert.deepEqual(Array.from(longScanRequests, req => req.parts.length), [20, 1]);
+    assert.deepEqual(Array.from(longScanRequests.flatMap(req => req.parts)), longNoteText.split('\n\n'));
     assert.equal(view.lastRender.related[0].path, 'b.md');
 
     // 7. Focus chip dismissal feedback loop:

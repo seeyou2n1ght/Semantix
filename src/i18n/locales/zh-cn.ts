@@ -6,13 +6,15 @@ export default {
     STATUS_UNKNOWN: "未知",
     STATUS_CONNECTED: "已连接",
     STATUS_DISCONNECTED: "未连接",
-    STATUS_SYNCING: "连接中",
     STATUS_INDEXING: "索引中",
     STATUS_SCANNING: "检索中...",
     STATUS_DISABLED: "已禁用",
     STATUS_REBUILD_NEEDED: "需重建索引",
     CONTEXT_SOURCE: "来源",
     CONTEXT_SELECTION: "选区",
+    CONTEXT_LINE: "行",
+    CONTEXT_PARAGRAPH: "段落",
+    CONTEXT_NOTE: "笔记",
 
     // 相对时间
     TIME_JUST_NOW: "刚刚",
@@ -47,6 +49,7 @@ export default {
 
     // 顶部状态看板
     STATUS_BANNER_READY: "已就绪",
+    STATUS_RERANKER_DEGRADED: "检索可用，重排质量已降级",
     CONNECTION_CHECK_FAILED: "连接检查失败，请查看引擎状态后重试",
     STATUS_BANNER_INDEXING: "正在构建索引",
     STATUS_BANNER_DISCONNECTED: "引擎未连接",
@@ -99,7 +102,6 @@ export default {
     BTN_STOP_ENGINE: "停止服务",
     BTN_RESTART_PORT_CLEAN: "清理端口并重启",
     NOTICE_ENGINE_STOPPED: "Semantix: 已停止本地引擎服务。",
-    NOTICE_ENGINE_STARTED: "Semantix: 正在手动唤醒本地引擎...",
     MODEL_PROFILE_NAME: "模型档位 (Model Profile)",
     MODEL_PROFILE_DESC: "自动按硬件选择（GPU 默认 Dual-M3 FP16，纯 CPU 默认轻量中文模型）。修改后需重启引擎并重建索引。",
     MODEL_PROFILE_AUTO: "自动检测（推荐）",
@@ -112,6 +114,7 @@ export default {
     // 调优与存储维护
     SYNC_INTERVAL_SEC_NAME: "增量保存同步缓冲 (秒)",
     SYNC_INTERVAL_SEC_DESC: "笔记修改保存后，批量提交切片更新的缓冲秒数。",
+    SYNC_INTERVAL_INVALID: "请输入 5 到 600 之间的整数秒数。",
     CUSTOM_STOPWORDS_NAME: "自定义停用词",
     CUSTOM_STOPWORDS_PLACEHOLDER: "输入词汇，例如：笔记, 归档, 项目代号",
     CONTINUOUS_IDF_DESC: "引擎已自动按全库词频计算连续 IDF 权重，无需手动维护高频停用词；下方仅需填写希望彻底忽略的自定义噪音词。",
@@ -209,8 +212,6 @@ export default {
     SIDEBAR_BTN_START_ENGINE: "启动引擎",
     SIDEBAR_BTN_BUILD_INDEX: "建立索引",
     POPOVER_CLICK_HINT: "Shift+点击新标签页 · Mod+悬停预览",
-    POPOVER_OPEN_NOTE: "打开",
-    POPOVER_INSERT_LINK: "插入双链",
     POPOVER_EXPAND_CONTEXT: "展开上下文",
     POPOVER_COLLAPSE_CONTEXT: "收起上下文",
     DISCOVER_TOGGLE_COLLAPSE: "折叠或展开跨界发现区域",
@@ -270,4 +271,5 @@ export default {
     DEBUG_LOGGING_DESC: "在内存缓冲与开发者控制台记录详细插件与引擎调试日志，便于排查问题。",
     BTN_COPY_DIAGNOSTIC_REPORT: "复制诊断报告",
     DIAGNOSTIC_REPORT_COPIED: "诊断报告已复制至剪贴板（已自动脱敏令牌）。",
+    DIAGNOSTIC_REPORT_COPY_FAILED: "无法复制诊断报告，请检查剪贴板权限后重试。",
 };

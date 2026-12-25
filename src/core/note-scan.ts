@@ -1,5 +1,18 @@
 import type { RadarCardItem, RadarSearchResponse } from '../api/types';
 
+export const NOTE_SCAN_PARTS_PER_BATCH = 20;
+
+export function groupNoteQueries(queries: string[], batchSize = NOTE_SCAN_PARTS_PER_BATCH): string[][] {
+    if (!Number.isInteger(batchSize) || batchSize < 1) {
+        throw new RangeError('Note scan batch size must be a positive integer');
+    }
+    const batches: string[][] = [];
+    for (let offset = 0; offset < queries.length; offset += batchSize) {
+        batches.push(queries.slice(offset, offset + batchSize));
+    }
+    return batches;
+}
+
 export function splitNoteQueries(text: string, maxLength = 240): string[] {
     const queries: string[] = [];
     let pending = '';

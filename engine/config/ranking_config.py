@@ -52,7 +52,7 @@ class RankingConfig:
     RELATED_DIRECT_LINK_THRESHOLD: float = 0.25
     RELATED_NEAR_DUPLICATE_THRESHOLD: float = 0.90
     # fast / 降级无精排模式独立余弦门控（抑制 Bi-Encoder 余弦底噪误召回）
-    RELATED_FAST_MIN_RELEVANCE: float = 0.56
+    RELATED_FAST_MIN_RELEVANCE: float = 0.60
     RELATED_FAST_DIRECT_LINK_THRESHOLD: float = 0.45
 
     # Active Search (query_mode="search") 独立门控（主动搜索容忍度高于 Focus 后台防打扰）

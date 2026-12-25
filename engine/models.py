@@ -63,7 +63,7 @@ class NoteScanRequest(BaseModel):
     context_id: str = Field(..., description="Frontend generated stable context id")
     path: Optional[str] = Field(None, description="Current note path")
     title: Optional[str] = Field(None, description="Current note title")
-    parts: List[str] = Field(default_factory=list, description="Bounded note text segments")
+    parts: List[str] = Field(default_factory=list, max_length=20, description="Up to 20 note text segments per scan batch")
     tags: Optional[List[str]] = Field(default_factory=list)
     links: Optional[List[str]] = Field(default_factory=list)
     exclude_paths: Optional[List[str]] = Field(default_factory=list)

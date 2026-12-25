@@ -1,4 +1,4 @@
-import { Notice, Platform } from 'obsidian';
+import { Platform } from 'obsidian';
 import SemantixPlugin from '../main';
 import { HealthStatus } from '../api/client';
 import { getElectronNodeModule, getElectronProcess } from '../utils/node-adapter';
@@ -154,14 +154,10 @@ export class ServiceManager {
         if (this.healAttempts >= this.maxHealAttempts) {
             this.healingSuspended = true;
             this.reportStatus(t('SERVICE_HEALING_SUSPENDED'), { isFinal: true, level: 'error' });
-            if (this.plugin.noticeCenter) {
-                this.plugin.noticeCenter.show('connection', t('SERVICE_HEALING_SUSPENDED'), {
-                    timeoutMs: 6000,
-                    dedupeMs: 30000,
-                });
-            } else {
-                new Notice(t('SERVICE_HEALING_SUSPENDED'));
-            }
+            this.plugin.notify('connection', t('SERVICE_HEALING_SUSPENDED'), {
+                timeoutMs: 6000,
+                dedupeMs: 30000,
+            });
             return;
         }
 
@@ -248,8 +244,6 @@ export class ServiceManager {
             if (force) {
                 if (typeof this.plugin.notify === 'function') {
                     this.plugin.notify('action', t('SERVICE_MISSING_BACKEND_PATH'), { timeoutMs: 4000 });
-                } else {
-                    new Notice(t('SERVICE_MISSING_BACKEND_PATH'));
                 }
             }
             return;
@@ -282,8 +276,6 @@ export class ServiceManager {
                 if (force) {
                     if (typeof this.plugin.notify === 'function') {
                         this.plugin.notify('connection', message, { timeoutMs: 5000 });
-                    } else {
-                        new Notice(message);
                     }
                 }
                 this.isStarting = false;

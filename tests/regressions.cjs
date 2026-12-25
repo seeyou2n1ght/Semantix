@@ -273,6 +273,7 @@ class MockEl {
         const mdView = new MarkdownView(fakeEditor, activeFile);
 
         view.plugin = {
+            notify: (_category, message) => notices.push(message),
             app: {
                 workspace: {
                     getActiveViewOfType: () => null, // sidebar has focus!

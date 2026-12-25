@@ -7,7 +7,7 @@ Semantix runs beside your editor and surfaces two streams from your own vault—
 - **Related**: Notes most directly relevant to what you are writing or searching right now.
 - **Discover**: Unlinked, semantically distinct notes and 2-hop concept bridges (directory-structure agnostic) to spark unexpected connections.
 
-> Version: `v0.18.0` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
+> Version: `v0.19.0` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
 
 ---
 
@@ -19,7 +19,7 @@ Semantix runs beside your editor and surfaces two streams from your own vault—
 - **Hardware-Adaptive Local Models**:
   - **NVIDIA GPU (`gpu_m3`, auto on CUDA)**: `BAAI/bge-m3` (1024-dim, FP16) + `BAAI/bge-reranker-v2-m3` (FP16) for strong bilingual (Chinese/English), code, and long-context retrieval.
   - **CPU (`cpu_light`, auto on CPU-only machines)**: `BAAI/bge-small-zh-v1.5` (512-dim, FP32) + `BAAI/bge-reranker-base` (FFN dynamic INT8 on CPU by default, toggleable to FP32 via `SEMANTIX_CPU_INT8=0`) for lower memory usage and faster CPU reranking.
-  - Switch profiles anytime in **Settings → Advanced & Maintenance → Model profile**.
+  - Switch profiles anytime in the **Semantix service and connection card** in Settings.
 - **Vault Isolation & Safe Storage Reclaim**: Multiple vaults safely share one engine (every query and write is strictly vault-scoped). Manual **Optimize storage** reclaims old snapshots older than a safe 60-second active-reader window without risking concurrent reads.
 - **Multi-Device Sync Safe**: Retrieval preferences (ranking quality, exclusions, stopwords, etc.) stay in `.obsidian/plugins/semantix/data.json` so they sync cleanly across devices, while machine-specific engine settings (mode, URL, API token, backend path, auto-start, model profile) and incremental index signatures are stored locally per device (Obsidian local storage + IndexedDB) and never overwrite other machines.
 
@@ -60,7 +60,7 @@ uv run python main.py
 ### 3. Connect & Index
 
 1. Open **Settings → Semantix**.
-2. To let Obsidian auto-start and stop the engine, open **Advanced & Maintenance → Service Engine & Connectivity** and set **Backend project path** to your local `engine/` folder.
+2. To let Obsidian auto-start and stop the engine, use the **Service Engine & Connectivity** card in Semantix Settings and set **Backend project path** to your local `engine/` folder.
 3. Once status turns **Ready**, Semantix reconciles and indexes your vault automatically in the background (or click **Rebuild Index** anytime).
 
 ---

@@ -59,6 +59,17 @@ const Radar=load('src/core/radar.ts',{obsidian,'@codemirror/view':{},'../ui/rada
  assert.equal(actual.scanNoteBtnEl.disabled,false);
  assert.equal(actual.searchInputEl.disabled,false);
  assert.ok(!actual.contentAreaEl.classes.has('is-hidden'),'content area restored when connected');
+ // Discover collapse remains applied when results become visible again after a refresh.
+ actual.discoverSectionEl=makeEl();actual.discoverContainerEl=makeEl();actual.discoverToggleBtnEl=makeEl();actual.isDiscoverCollapsed=true;
+ actual.applyDiscoverCollapseState();
+ assert.ok(actual.discoverContainerEl.classes.has('is-hidden'),'collapsed Discover results remain hidden');
+ actual.updateDiscoverVisibility(true);
+ assert.ok(!actual.discoverSectionEl.classes.has('is-hidden'),'Discover section returns when results exist');
+ assert.ok(actual.discoverContainerEl.classes.has('is-hidden'),'visibility refresh preserves collapsed state');
+ actual.isDiscoverCollapsed=false;actual.updateDiscoverVisibility(true);
+ assert.ok(!actual.discoverContainerEl.classes.has('is-hidden'),'expanded Discover results become visible');
+ assert.match(fs.readFileSync('src/styles.css','utf8'), /\.semantix-card-list\.is-hidden[\s\S]*display:\s*none/,'collapsed Discover list has a hiding rule');
+ assert.match(fs.readFileSync('src/styles.css','utf8'), /\.semantix-content-area[\s\S]*scrollbar-gutter:\s*stable/,'result area reserves scrollbar width');
  // Syncing during active indexing shows STATUS_INDEXING (not Connecting), keeps controls usable when connected, and replaces empty hint
  actual.plugin.getConnectionStatus=()=>'connected';
  actual.plugin.getIndexingState=()=>({active:true,current:10,total:50,label:'sync'});

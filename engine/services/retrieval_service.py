@@ -1,6 +1,8 @@
 from concurrent.futures import Future, ThreadPoolExecutor
+from collections import OrderedDict
 import logging
 import os
+from threading import Lock
 from typing import List, Dict, Any, Optional, Callable, Tuple
 import numpy as np
 from services.lexical import (
@@ -91,6 +93,62 @@ class RetrievalService:
 
     def __init__(self, storage: LanceDBStorage):
         self.storage = storage
+        # Query term extraction includes jieba POS segmentation and IDF weighting.
+        # Keep a small vault-local plan cache because note scans and repeated
+        # searches often reuse the same context while the lexical snapshot is stable.
+        self._lexical_plan_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._lexical_plan_cache_lock = Lock()
+        self._lexical_plan_cache_max = 128
+
+    def _select_query_terms_cached(
+        self,
+        query_text: str,
+        vault_idf: Dict[str, float],
+        idf_stats: Optional[Tuple[float, float]],
+        stopwords: set[str],
+        title: Optional[str],
+        heading: Optional[str],
+        boilerplate_headings: Any,
+        query_mode: str,
+        vault_structural_terms: Any,
+        suppressed_display_terms: Optional[List[str]],
+    ) -> Tuple[List[str], List[str]]:
+        # The IDF mapping is replaced atomically when lexical stats are refreshed,
+        # so its identity is a cheap revision token for this in-process cache.
+        key = (
+            id(vault_idf),
+            query_text or "",
+            tuple(sorted(stopwords)),
+            title or "",
+            heading or "",
+            query_mode,
+            tuple(suppressed_display_terms or ()),
+        )
+        with self._lexical_plan_cache_lock:
+            cached = self._lexical_plan_cache.get(key)
+            if cached is not None and cached[2] is vault_idf:
+                self._lexical_plan_cache.move_to_end(key)
+                return list(cached[0]), list(cached[1])
+
+        terms, display_terms = select_weighted_query_terms(
+            query_text or "",
+            vault_idf=vault_idf,
+            stopwords=stopwords,
+            title=title,
+            heading=heading,
+            boilerplate_headings=boilerplate_headings,
+            query_mode=query_mode,
+            vault_structural_terms=vault_structural_terms,
+            suppressed_display_terms=suppressed_display_terms,
+            idf_stats=idf_stats,
+        )
+        value = (tuple(terms), tuple(display_terms), vault_idf)
+        with self._lexical_plan_cache_lock:
+            self._lexical_plan_cache[key] = value
+            self._lexical_plan_cache.move_to_end(key)
+            while len(self._lexical_plan_cache) > self._lexical_plan_cache_max:
+                self._lexical_plan_cache.popitem(last=False)
+        return list(value[0]), list(value[1])
 
     def _create_snippet(self, parent_text: str, child_text: str) -> str:
         target = child_text.strip() if child_text and child_text.strip() else parent_text
@@ -125,7 +183,14 @@ class RetrievalService:
     ) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         seen_paths: set[str] = set()
-        fetch_limit = max(candidate_limit, ranking_config.RECALL_OVERFETCH_LIMIT)
+        # Short note-scan recalls do not need the full global overfetch budget.
+        # Two chunks per document is the diversity bound, so 2x the requested
+        # document count keeps enough refill headroom while avoiding oversized
+        # Arrow reads for small candidate pools.
+        fetch_limit = min(
+            ranking_config.RECALL_OVERFETCH_LIMIT,
+            max(candidate_limit, candidate_limit * ranking_config.MAX_CHUNKS_PER_DOC_RECALL),
+        )
         for _ in range(ranking_config.RECALL_MAX_ROUNDS):
             scoped_filter = filter_expr
             if seen_paths:
@@ -228,17 +293,10 @@ class RetrievalService:
 
         def _task():
             vault_idf, idf_stats, boilerplate_headings, vault_structural_terms = self._get_lexical_context(vault_id)
-            terms, display_terms = select_weighted_query_terms(
-                query_text or "",
-                vault_idf=vault_idf,
-                stopwords=stops,
-                title=title,
-                heading=heading,
-                boilerplate_headings=boilerplate_headings,
-                query_mode=query_mode,
-                vault_structural_terms=vault_structural_terms,
-                suppressed_display_terms=suppressed_display_terms,
-                idf_stats=idf_stats,
+            terms, display_terms = self._select_query_terms_cached(
+                query_text, vault_idf, idf_stats, stops, title, heading,
+                boilerplate_headings, query_mode, vault_structural_terms,
+                suppressed_display_terms,
             )
             fts_rows, fts_succeeded, fts_warnings = self._execute_fts_channel(
                 terms, filter_expr, candidate_limit
@@ -311,17 +369,10 @@ class RetrievalService:
             else:
                 stops = set(custom_stopwords or [])
                 vault_idf, idf_stats, boilerplate_headings, vault_structural_terms = self._get_lexical_context(vault_id)
-                terms, display_terms = select_weighted_query_terms(
-                    query_text or "",
-                    vault_idf=vault_idf,
-                    stopwords=stops,
-                    title=title,
-                    heading=heading,
-                    boilerplate_headings=boilerplate_headings,
-                    query_mode=query_mode,
-                    vault_structural_terms=vault_structural_terms,
-                    suppressed_display_terms=suppressed_display_terms,
-                    idf_stats=idf_stats,
+                terms, display_terms = self._select_query_terms_cached(
+                    query_text, vault_idf, idf_stats, stops, title, heading,
+                    boilerplate_headings, query_mode, vault_structural_terms,
+                    suppressed_display_terms,
                 )
                 if meta_out is not None:
                     meta_out["query_terms"] = display_terms

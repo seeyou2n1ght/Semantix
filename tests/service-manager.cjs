@@ -66,6 +66,7 @@ async function fireTimer(delay) {
         settings: { backendMode: 'local', autoStartServer: true, backendPath: engine,
             backendUrl: 'http://localhost:8000', pythonPath: 'uv' },
         apiClient: { async checkFullHealth() { return 'none'; } },
+        notify: (_category, message) => notices.push(message),
         resetStartupNotice() {}, updateAllViewStatus() {}, checkConnection() {}
     };
     const manager = new serviceExports.ServiceManager(plugin);

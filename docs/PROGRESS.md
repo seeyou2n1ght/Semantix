@@ -58,6 +58,6 @@ Obsidian review compliance & on-demand model download patch on top of `v0.15.0`:
 
 ## Open / Unverified Gaps
 
-- **Live Obsidian desktop visual pass** of the focused `PopoverPreview` (single-paragraph focus, keyword highlight, on-demand surrounding context toggle), remembered Discover collapse toggle, `v0.15.0` chip feedback loop, clickable status bar states, and one-click diagnostic report copy across default/custom themes.
+- **Live Obsidian desktop visual pass** of the focused `PopoverPreview` (single-paragraph focus, keyword highlight, on-demand surrounding context toggle), `v0.15.0` chip feedback loop, clickable status bar states, and one-click diagnostic report copy across default/custom themes. Remembered Discover collapse is covered by automated tests, while cross-theme visual validation remains open.
 - **Host runtime validation** of OS sleep/suspend Watchdog wakeup resilience and `SEMANTIX_IDLE_UNLOAD_SECONDS` VRAM reclamation on a live CUDA desktop.
 - **Real-Vault human relevance labeling** (`benchmarks/eval_retrieval.py --export-template`) beyond the synthetic `eval_corpus_v2.json` benchmark (needed before tuning `DISCOVER_MIN_RERANK_NORM` or deciding further dual-stream changes).

@@ -20,7 +20,7 @@ def test_health_endpoint():
     assert data["status"] in ["ok", "loading"]
     assert data["api_version"] == "1"
     assert data["index_version"] == "1"
-    assert data["engine_version"] == "0.18.0"
+    assert data["engine_version"] == "0.19.0"
     assert "continuous_idf" in data["capabilities"]
     assert "query_mode" in data["capabilities"]
     assert "note_scan_batch" in data["capabilities"]
@@ -33,6 +33,14 @@ def test_ping_endpoint():
     response = client.get("/ping")
     assert response.status_code == 200
     assert "timestamp" in response.json()
+
+
+def test_note_scan_rejects_oversized_single_batch():
+    response = client.post(
+        "/search/note-scan",
+        json={"vault_id": "test-vault", "context_id": "note:test", "parts": ["part"] * 21},
+    )
+    assert response.status_code == 422
 
 
 def test_permanent_embedding_load_failure_is_not_loading(monkeypatch):

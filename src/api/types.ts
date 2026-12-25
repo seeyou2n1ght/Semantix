@@ -130,6 +130,11 @@ export interface RadarSearchResponse {
     query_mode?: 'focus' | 'search';
 }
 
+export interface RadarStreamEvent extends RadarSearchResponse {
+    stage: 'recall' | 'final' | 'error';
+    error?: string;
+}
+
 export interface HealthResponse {
     status: 'ok' | 'loading' | 'error';
     message: string;

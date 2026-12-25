@@ -6,6 +6,7 @@ const ts = require('typescript');
 
 let body = { status: 'ok' };
 let delayedRequest = null;
+let fetchImpl = null;
 const source = fs.readFileSync(path.join(__dirname, '../src/api/client.ts'), 'utf8');
 const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
 const apiExports = {};
@@ -15,7 +16,10 @@ vm.runInNewContext(code, {
         if (name === 'obsidian') return { requestUrl: async () => delayedRequest || ({ status: 200, json: body }) };
         return {};
     },
-    window: { setTimeout() {} }
+    fetch: (...args) => fetchImpl(...args),
+    AbortController,
+    TextDecoder,
+    window: { fetch: (...args) => fetchImpl(...args), setTimeout: () => 1, clearTimeout() {} }
 });
 
 (async () => {
@@ -74,6 +78,26 @@ vm.runInNewContext(code, {
     assert.equal(await client.getIndexedPaths(), null, 'non-string paths are rejected');
     body = { vault_id: 'vault', paths: ['a.md', 'a.md'] };
     assert.deepEqual(Array.from(await client.getIndexedPaths()), ['a.md']);
+    client.lastHealthResponse = { status: 'ok', message: '', capabilities: ['radar_stream'] };
+    let streamRequest;
+    const streamedEvents = [
+        { stage: 'recall', context_id: 'ctx', related: [{ path: 'fast.md' }], discover: [], query_terms: ['fast'] },
+        { stage: 'final', context_id: 'ctx', related: [{ path: 'final.md' }], discover: [], query_terms: ['final'] }
+    ];
+    fetchImpl = async (url, options) => {
+        streamRequest = { url, options };
+        const bytes = new TextEncoder().encode(streamedEvents.map(event => JSON.stringify(event)).join('\n') + '\n');
+        return { ok: true, body: new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } }) };
+    };
+    const recallEvents = [];
+    const streamResult = await client.radarSearchStream({
+        vault_id: 'vault', context_id: 'ctx', context: { text: 'query' }, ranking_mode: 'balanced'
+    }, event => recallEvents.push(event));
+    assert.equal(streamRequest.url, 'http://127.0.0.1:8002/search/radar/stream');
+    assert.equal(streamRequest.options.method, 'POST');
+    assert.equal(recallEvents.length, 1);
+    assert.equal(recallEvents[0].related[0].path, 'fast.md');
+    assert.equal(streamResult.related[0].path, 'final.md');
     let resolveInventory;
     delayedRequest = new Promise(resolve => { resolveInventory = resolve; });
     const oldInventory = client.getIndexedPaths();

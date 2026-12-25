@@ -6,13 +6,15 @@ export default {
     STATUS_UNKNOWN: "Unknown",
     STATUS_CONNECTED: "Connected",
     STATUS_DISCONNECTED: "Disconnected",
-    STATUS_SYNCING: "Connecting",
     STATUS_INDEXING: "Indexing",
     STATUS_SCANNING: "Scanning...",
     STATUS_DISABLED: "Disabled",
     STATUS_REBUILD_NEEDED: "Rebuild needed",
     CONTEXT_SOURCE: "From",
     CONTEXT_SELECTION: "selection",
+    CONTEXT_LINE: "line",
+    CONTEXT_PARAGRAPH: "paragraph",
+    CONTEXT_NOTE: "note",
 
     // Relative time
     TIME_JUST_NOW: "just now",
@@ -47,6 +49,7 @@ export default {
 
     // Status Banner
     STATUS_BANNER_READY: "Ready",
+    STATUS_RERANKER_DEGRADED: "Search is available with reduced reranking quality",
     CONNECTION_CHECK_FAILED: "Connection check failed. Check the engine status and retry.",
     STATUS_BANNER_INDEXING: "Indexing in progress",
     STATUS_BANNER_DISCONNECTED: "Engine unavailable",
@@ -99,7 +102,6 @@ export default {
     BTN_STOP_ENGINE: "Stop Engine",
     BTN_RESTART_PORT_CLEAN: "Clean Port & Restart",
     NOTICE_ENGINE_STOPPED: "Semantix: Local engine service stopped.",
-    NOTICE_ENGINE_STARTED: "Semantix: Manually launching local engine...",
     MODEL_PROFILE_NAME: "Model profile",
     MODEL_PROFILE_DESC: "Auto-selects Dual-M3 FP16 on GPU or lightweight models on CPU. Changing profile requires restarting the engine and rebuilding the index.",
     MODEL_PROFILE_AUTO: "Auto-detect (Recommended)",
@@ -112,6 +114,7 @@ export default {
     // Tuning & Maintenance
     SYNC_INTERVAL_SEC_NAME: "Background sync interval (s)",
     SYNC_INTERVAL_SEC_DESC: "Seconds to buffer incremental document changes before updating index.",
+    SYNC_INTERVAL_INVALID: "Enter a whole number from 5 to 600 seconds.",
     CUSTOM_STOPWORDS_NAME: "Custom Stopwords",
     CUSTOM_STOPWORDS_PLACEHOLDER: "Enter words, e.g.: note, archive, project_code",
     CONTINUOUS_IDF_DESC: "Continuous Vault IDF weighting is always active automatically. Add only extra terms you want completely excluded from lexical matching and highlights.",
@@ -209,8 +212,6 @@ export default {
     SIDEBAR_BTN_START_ENGINE: "Start Engine",
     SIDEBAR_BTN_BUILD_INDEX: "Build Index",
     POPOVER_CLICK_HINT: "Shift+Click new tab · Mod+Hover preview",
-    POPOVER_OPEN_NOTE: "Open",
-    POPOVER_INSERT_LINK: "Insert link",
     POPOVER_EXPAND_CONTEXT: "Show surrounding context",
     POPOVER_COLLAPSE_CONTEXT: "Hide surrounding context",
     DISCOVER_TOGGLE_COLLAPSE: "Collapse or expand Discover section",
@@ -270,4 +271,5 @@ export default {
     DEBUG_LOGGING_DESC: "Record verbose plugin and engine debug logs in memory and DevTools console for troubleshooting.",
     BTN_COPY_DIAGNOSTIC_REPORT: "Copy diagnostic report",
     DIAGNOSTIC_REPORT_COPIED: "Diagnostic report copied to clipboard (token redacted).",
+    DIAGNOSTIC_REPORT_COPY_FAILED: "Could not copy the diagnostic report. Check clipboard access and try again.",
 };
