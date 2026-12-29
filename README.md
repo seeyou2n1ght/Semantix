@@ -1,122 +1,99 @@
 # Semantix
 
-**Local-first semantic retrieval and inspiration discovery for Obsidian.**
+Semantix finds notes related to the text you are writing in Obsidian. The Python engine processes your notes and queries locally by default. If you configure a private remote engine, the plugin sends text to that server for indexing and search.
 
-Semantix runs beside your editor and surfaces two streams from your own vault—powered entirely by local models on your machine:
+> Version: `v0.19.0` · Obsidian desktop 1.8.7 or later · [中文使用指南](README.zh-CN.md)
 
-- **Related**: Notes most directly relevant to what you are writing or searching right now.
-- **Discover**: Unlinked, semantically distinct notes and 2-hop concept bridges (directory-structure agnostic) to spark unexpected connections.
+## Find notes
 
-> Version: `v0.19.0` · Desktop Obsidian `1.8.7+` (`isDesktopOnly: true`) · [中文使用指南 (README.zh-CN.md)](README.zh-CN.md)
+- **Focus** uses your selection or the paragraph near the cursor. **Related** lists direct matches. **Discover** suggests notes without a direct link using shared references, uncommon tags and semantic similarity. Folder location does not affect the score.
+- **Search** in the sidebar accepts keywords or a phrase. All search results appear in Related. Clear the field or press `Esc` to resume Focus.
+- **Scan Note** combines matches across the note. The plugin sends up to 20 parts per request and shows progress for longer notes. Cancelling leaves the results already received.
+- Click a keyword to search for it. Click `×` to dismiss it. Dismiss twice or use `Shift+Click ×` to hide it in Focus until restored in Settings. Search still accepts the term.
 
----
+## Install and connect
 
-## Core Capabilities
+### 1. Prepare the engine
 
-- **Paragraph Focus & Whole-Note Scan**: Follows the paragraph around your cursor (or text selection) while you write, or click **Scan Note** to analyze an entire note in a single pass.
-- **Active Semantic Search**: Type any concept or half-remembered idea in the sidebar search box; press `Esc` or clear to return to live writing focus.
-- **Interactive Context Chips & Feedback Loop**: See the top keywords driving current results—click a chip to narrow your search, click `×` to hide a noisy term for the session, or dismiss twice / `Shift+Click ×` to permanently suppress it in Focus suggestions (editable in Settings, without blocking active search).
-- **Hardware-Adaptive Local Models**:
-  - **NVIDIA GPU (`gpu_m3`, auto on CUDA)**: `BAAI/bge-m3` (1024-dim, FP16) + `BAAI/bge-reranker-v2-m3` (FP16) for strong bilingual (Chinese/English), code, and long-context retrieval.
-  - **CPU (`cpu_light`, auto on CPU-only machines)**: `BAAI/bge-small-zh-v1.5` (512-dim, FP32) + `BAAI/bge-reranker-base` (FFN dynamic INT8 on CPU by default, toggleable to FP32 via `SEMANTIX_CPU_INT8=0`) for lower memory usage and faster CPU reranking.
-  - Switch profiles anytime in the **Semantix service and connection card** in Settings.
-- **Vault Isolation & Safe Storage Reclaim**: Multiple vaults safely share one engine (every query and write is strictly vault-scoped). Manual **Optimize storage** reclaims old snapshots older than a safe 60-second active-reader window without risking concurrent reads.
-- **Multi-Device Sync Safe**: Retrieval preferences (ranking quality, exclusions, stopwords, etc.) stay in `.obsidian/plugins/semantix/data.json` so they sync cleanly across devices, while machine-specific engine settings (mode, URL, API token, backend path, auto-start, model profile) and incremental index signatures are stored locally per device (Obsidian local storage + IndexedDB) and never overwrite other machines.
-
----
-
-## Quick Start
-
-### 1. Set Up the Companion Engine
-
-Requires **Python 3.11+** and **[uv](https://docs.astral.sh/uv/)**.
+Local use requires Python 3.11 or later, [uv](https://docs.astral.sh/uv/) and the `engine/` folder from this repository. Start in the repository root.
 
 ```bash
 cd engine
 uv sync --locked
 ```
 
-*(Optional, recommended for first run or offline use)* Pre-download local model weights for your active profile (at runtime, missing reranker models are only downloaded on demand when using `Balanced` or `High quality`, never in `Fast` mode):
+For a compatible NVIDIA GPU, use `uv sync --locked --extra gpu` to install the configured CUDA build of PyTorch. The engine checks device availability at runtime. Selecting a model profile alone does not enable CUDA.
+
+The engine needs embedding weights on first use. It preloads the reranker only if cached locally. Balanced and High quality can download a missing reranker on demand. Fast does not require that download.
+
+To download weights in advance, run the following command in `engine/`. The download script uses `hf-mirror.com` by default. Add `--no-mirror` to disable it.
 
 ```bash
-uv run python scripts/download_models.py                  # auto-matches current hardware via hf-mirror.com
-uv run python scripts/download_models.py --profile cpu_light --skip-reranker  # CPU Fast mode only
-uv run python scripts/download_models.py --no-mirror
+uv run --no-sync python scripts/download_models.py
 ```
 
-To run the engine manually (listens on `http://127.0.0.1:8000` by default):
+For CPU Fast mode alone, add `--profile cpu_light --skip-reranker`. To start manually, run `uv run --no-sync python main.py`. The default address is `http://127.0.0.1:8000`.
 
-```bash
-uv run python main.py
-```
+### 2. Install the desktop plugin
 
-### 2. Install the Obsidian Plugin
+Plugin packages contain only the Obsidian files. If you use a private remote engine, skip the local engine installation.
 
-- **From Obsidian Community Plugins (Recommended)**: Open Obsidian **Settings → Community plugins → Browse**, search for **Semantix**, then click **Install** and **Enable**.
-  > Note: Obsidian Community Plugins only installs the plugin assets (`main.js`, `manifest.json`, `styles.css`). You still need the local `engine/` folder (via `git clone` or downloading the repository archive) or a private remote engine URL.
-- **From Releases**: Download `main.js`, `manifest.json`, and `styles.css` from [GitHub Releases](https://github.com/seeyou2n1ght/Semantix/releases) into `<YourVault>/.obsidian/plugins/semantix/`, then enable **Semantix** in Obsidian Community Plugins.
-- **From Source**: Run `npm ci && npm run build`, then copy `main.js`, `manifest.json`, and `styles.css` into your vault's plugin folder.
+- Search for Semantix under **Settings → Community plugins → Browse**. Install and enable it if listed.
+- For manual installation, copy `main.js`, `manifest.json` and `styles.css` from [GitHub Releases](https://github.com/seeyou2n1ght/Semantix/releases) into `<vault>/.obsidian/plugins/semantix/` and enable Semantix.
+- To build from source, run `npm ci` and `npm run build` in the repository root, then copy the same three files.
 
-### 3. Connect & Index
+### 3. Connect a vault
 
-1. Open **Settings → Semantix**.
-2. To let Obsidian auto-start and stop the engine, use the **Service Engine & Connectivity** card in Semantix Settings and set **Backend project path** to your local `engine/` folder.
-3. Once status turns **Ready**, Semantix reconciles and indexes your vault automatically in the background (or click **Rebuild Index** anytime).
+Open **Settings → Semantix**. For a plugin-managed engine, enter the full path to `engine/` and enable automatic startup. For a remote engine, enter the address and token. Once the engine is ready, the plugin checks the existing index and updates it in the background.
 
----
+## Models and storage
+
+| Automatic selection | Profile | Embedding model | Reranker |
+| --- | --- | --- | --- |
+| CUDA available | `gpu_m3` | `BAAI/bge-m3`, 1024 dimensions | `BAAI/bge-reranker-v2-m3` |
+| Other devices | `cpu_light` | `BAAI/bge-small-zh-v1.5`, 512 dimensions | `BAAI/bge-reranker-base` |
+
+- CUDA defaults to FP16. Compatible BGE-M3 models cache up to eight query graphs. Building each graph adds initial latency and uses GPU memory. CPU inference prefers ONNX FP32 embedding. On supported CPUs, tracing the padded INT8 reranker adds work at load time. The switches below disable these options independently.
+- Exact cosine search is scoped to the current vault. Existing approximate indexes remain on disk and are bypassed. This needs no rebuild and can take longer on large vaults.
+- **Check which vaults share the database before switching dimensions.** An ordinary rebuild updates one vault. Confirming schema recreation after a dimension change removes old vectors for every vault in the database. Reindex each affected vault. Markdown files are unchanged.
+- Retrieval preferences can sync through the plugin's `data.json`. Connection details, model profile and debug logging stay on the device. Incremental indexing signatures live in local IndexedDB.
 
 ## Engine Environment Variables
 
-Daily options live in Obsidian Settings. For custom deployments or remote engines, the Python sidecar supports:
+Set these variables in the environment of the engine process. For a plugin-managed engine, the plugin passes the selected model profile at startup.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `SEMANTIX_MODEL_PROFILE` | `auto` | Model profile: `auto`, `gpu_m3`, or `cpu_light`. |
+| `SEMANTIX_MODEL_PROFILE` | `auto` | Choose `auto`, `gpu_m3`, or `cpu_light`. |
 | `SEMANTIX_EMBEDDING_MODEL` | *(from profile)* | Override the embedding model ID (e.g. `BAAI/bge-m3`). |
 | `SEMANTIX_RERANKER_MODEL` | *(from profile)* | Override the reranker model ID (e.g. `BAAI/bge-reranker-v2-m3`). |
-| `SEMANTIX_USE_FP16` | `auto` | Set `1` or `0` to force/disable FP16 on CUDA. |
-| `SEMANTIX_INFERENCE_BACKEND` | `auto` | Inference backend: `auto` (ONNX Runtime fused FP32 embedding on CPU + fastest reranker per hardware), `onnx`, or `torch`. |
-| `SEMANTIX_CPU_INT8` | `1` | Set `1` or `0` to enable/disable selective FFN-only dynamic INT8 quantization for CPU rerankers (`int8_ffn` vs `fp32`). |
+| `SEMANTIX_CPU_TRACE` | `1` | Trace padded BGE reranker-base batches on oneDNN with FFN INT8. Adds startup work. Set to 0 to use eager PyTorch. |
+| `SEMANTIX_CUDA_GRAPHS` | `1` | Replay frequent padded single-query lengths on compatible CUDA FP16 BGE-M3 models. Up to eight graphs, one-time capture cost per length. Set to 0 to disable. |
+| `SEMANTIX_USE_FP16` | `1` | Allow FP16 when the profile supports it. Set `0` to disable. |
+| `SEMANTIX_INFERENCE_BACKEND` | `auto` | Choose `auto`, `onnx` or `torch`. On CPU, `auto` prefers ONNX embedding and PyTorch reranking unless CoreML is available. |
+| `SEMANTIX_CPU_INT8` | `1` | Set `1` or `0` to enable/disable CPU reranker INT8 quantization. PyTorch quantizes feed-forward layers only. |
 | `SEMANTIX_CPU_THREADS` | `0` *(auto)* | Explicit PyTorch CPU intra-op thread count (`0` auto-tunes up to 16 logical CPUs when `OMP_NUM_THREADS`/`MKL_NUM_THREADS` are unset). |
 | `SEMANTIX_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` only on a trusted LAN with a token). |
 | `SEMANTIX_PORT` | `8000` | HTTP server port. |
 | `SEMANTIX_DB_PATH` | `engine/semantix_lance` | Directory for the LanceDB index and lexical stats. |
 | `SEMANTIX_MODELS_DIR` | `engine/models` | Directory for local HuggingFace model weights (`hub/`) and fused ONNX graphs (`onnx/`). |
 | `SEMANTIX_API_TOKEN` | *(empty)* | Shared secret required in `X-Semantix-Token` on all requests (recommended for remote engines). |
-| `SEMANTIX_ALLOWED_ORIGINS` | `app://obsidian.md,capacitor://localhost,http://localhost` | Comma-separated CORS origins. |
+| `SEMANTIX_ALLOWED_ORIGINS` | `http://localhost,http://127.0.0.1,app://obsidian.md,capacitor://localhost` | Comma-separated CORS origins. |
 | `SEMANTIX_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `SEMANTIX_PARENT_PID` | *(unset)* | Set automatically by the plugin so the sidecar exits cleanly with Obsidian. |
 | `SEMANTIX_WATCHDOG_TIMEOUT` | `600` | Idle watchdog timeout in seconds when managed as a sidecar (`<=0` disables). |
-| `SEMANTIX_IDLE_UNLOAD_SECONDS` | `0` | Optional idle threshold in seconds before unloading the reranker to reclaim RAM/VRAM (`0` disables; reloads automatically on next reranked search). |
-
----
-
-## Boundaries & Non-Goals
-
-- **Desktop Obsidian only**: Mobile Obsidian is not supported (local model inference requires the desktop Python sidecar).
-- **No cloud service**: All notes, embeddings, and indexes remain strictly local unless you configure your own private remote engine.
-- **Not a general-purpose vector DB or knowledge graph**: Built solely around Obsidian Markdown writing and retrieval workflows.
-- **Model dimension changes require rebuilding the index**: Switching between 512-dim (`cpu_light`) and 1024-dim (`gpu_m3`) models changes vector dimensions. Semantix never silently deletes your database—it displays a clear warning and requires a two-step confirmation in Settings to recreate and rebuild safely.
-
----
+| `SEMANTIX_IDLE_UNLOAD_SECONDS` | `0` | Optional idle threshold in seconds before unloading the reranker to reclaim memory. Zero disables unloading. The next reranked search reloads it. |
 
 ## Troubleshooting
 
-- **First run seems slow**: Model weights are downloading to `engine/models/hub/` (overridable via `SEMANTIX_MODELS_DIR`). Run `cd engine && uv run python scripts/download_models.py` once to see progress directly.
-- **"Index rebuild required" banner**: Appears when upgrading from `0.13.x` to `0.14.0` on a GPU or switching model profiles. Follow the two-step rebuild prompt in **Settings → Semantix**.
-- **Disk usage grew after rebuilds or bulk edits**: Open **Settings → Semantix → Advanced & Maintenance → Storage Maintenance** and click **Optimize storage** to safely prune old snapshots and report the reclaimed space.
-- **Debugging connection or startup issues**: Open **Settings → Semantix → Advanced & Maintenance → Storage & Diagnostics**, optionally toggle **Debug logging (this device)**, and click **Copy diagnostic report** (automatically redacts API tokens and includes recent plugin & engine logs).
+- For slow initial startup, use the download script to see progress. Model files default to `engine/models/`.
+- For connection issues, enable local debug logging under **Advanced & Maintenance** and copy the diagnostic report. The plugin redacts API tokens. Review paths and messages before sharing.
+- If the index grows after bulk edits, use **Optimize storage** to reclaim old versions. The engine retains at least the last 60 seconds of history. Reclaimed space depends on which versions are eligible.
 
----
+## Project docs
 
-## Project Docs
-
-- Agent execution guide: [AGENTS.md](AGENTS.md)
-- Architecture & HTTP/storage contracts: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Design decisions (ADRs): [docs/DECISION.md](docs/DECISION.md)
-- Retrieval benchmarks: [benchmarks/README.md](benchmarks/README.md)
-- Current status & open gaps: [docs/PROGRESS.md](docs/PROGRESS.md)
+[Architecture](docs/ARCHITECTURE.md) · [Decisions](docs/DECISION.md) · [Benchmarks](benchmarks/README.md) · [Project status](docs/PROGRESS.md) · [Development checks](AGENTS.md) · [Release guide](docs/RELEASE.md)
 
 ## License
 
-MIT
+[MIT](LICENSE)

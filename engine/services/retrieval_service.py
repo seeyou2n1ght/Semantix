@@ -33,7 +33,7 @@ class RetrievalCandidate:
         path: str,
         title: str,
         snippet: str,
-        vector: List[float],
+        vector: List[float] | np.ndarray,
         semantic_score: float,
         lexical_score: float,
         matched_chunk_index: int,
@@ -259,7 +259,8 @@ class RetrievalService:
                     self.storage.table.search(fts_search_str, query_type="fts")
                     .limit(limit)
                     .where(scoped_filter)
-                    .to_arrow()
+                    .to_arrow(),
+                    vector_views=True,
                 )
 
             rows = self._recall_documents(fetch_fts, filter_expr, candidate_limit, local_warnings, "lexical")
@@ -305,6 +306,37 @@ class RetrievalService:
 
         return _RECALL_EXECUTOR.submit(_task)
 
+    def _recall_bridge_rows(
+        self, filter_expr: str, query_vector: List[float], paths: List[str], warnings: List[str],
+    ) -> List[Dict[str, Any]]:
+        """Keep each bridge's closest chunk. A long note cannot consume another note's quota."""
+        remaining = dict.fromkeys(paths)
+        best = {}
+        # Each successful round removes at least one path, usually all of them.
+        while remaining:
+            escaped = ", ".join(f"'{self.storage._escape_sql_string(p)}'" for p in remaining)
+            try:
+                rows = recall_rows(
+                    self.storage.table.search(query_vector).metric("cosine").bypass_vector_index()
+                    .where(f"{filter_expr} AND path IN ({escaped})")
+                    .limit(len(remaining) * ranking_config.MAX_CHUNKS_PER_DOC_RECALL).to_arrow(),
+                    vector_views=True,
+                )
+            except Exception as exc:
+                logger.warning("Graph bridge lookup failed (%s)", type(exc).__name__)
+                break
+            previous = len(remaining)
+            for row in rows:
+                path = row["path"]
+                if path in remaining:
+                    best[path] = row
+                    del remaining[path]
+            if len(remaining) == previous:
+                break
+        if remaining:
+            warnings.append("graph_refill_incomplete")
+        return [best[path] for path in paths if path in best]
+
     def retrieve_candidates(
         self,
         vault_id: str,
@@ -345,10 +377,15 @@ class RetrievalService:
                 local_warnings: List[str] = []
                 try:
                     def fetch_vector(scoped_filter: str, limit: int) -> List[Dict[str, Any]]:
-                        vec_query = self.storage.table.search(query_vector).metric("cosine").limit(limit)
+                        # Existing vaults may have an IVF_HNSW_SQ index. Always request exact
+                        # distances, including refills, without dropping or rewriting that index.
+                        vec_query = (
+                            self.storage.table.search(query_vector).metric("cosine")
+                            .bypass_vector_index().limit(limit)
+                        )
                         if min_similarity > 0:
                             vec_query = vec_query.distance_range(upper_bound=1.0 - min_similarity)
-                        return recall_rows(vec_query.where(scoped_filter).to_arrow())
+                        return recall_rows(vec_query.where(scoped_filter).to_arrow(), vector_views=True)
 
                     rows = self._recall_documents(fetch_vector, filter_expr, candidate_limit, local_warnings, "vector")
                     return rows, False, local_warnings
@@ -413,37 +450,17 @@ class RetrievalService:
                     current_tags=current_tags,
                     exclude_paths=exclude_paths,
                     already_recalled=existing_paths,
-                    limit=6,
+                    limit=ranking_config.DISCOVER_EXTRA_RERANK_BUDGET,
                 )
                 if bridge_hits:
-                    bridge_paths = [p for p, _ in bridge_hits]
                     bridge_scores = dict(bridge_hits)
-                    try:
-                        escaped_paths = ", ".join(
-                            f"'{self.storage._escape_sql_string(p)}'" for p in bridge_paths
-                        )
-                        bridge_filter = f"{filter_expr} AND path IN ({escaped_paths})"
-                        bridge_rows = recall_rows(
-                            self.storage.table.search()
-                            .where(bridge_filter)
-                            .limit(len(bridge_paths) * 3)
-                            .to_arrow()
-                        )
-                        if bridge_rows:
-                            bridge_cands = self._fuse_and_aggregate(
-                                vector_rows=[],
-                                fts_rows=bridge_rows,
-                                min_similarity=0.0,
-                                query_vector=query_vector,
-                            )
-                            for bc in bridge_cands:
-                                bc.lexical_score = 0.0
-                                # Modest RRF floor so graph bridges never hijack high-relevance Related slots
-                                # while remaining eligible for Discover overflow & reranking.
-                                bc.rrf_score = min(0.010, 0.002 * bridge_scores.get(bc.path, 1.0))
-                                candidates.append(bc)
-                    except Exception as graph_err:
-                        logger.debug("Graph bridge recall fetch skipped: %s", graph_err)
+                    bridge_rows = self._recall_bridge_rows(
+                        filter_expr, query_vector, list(bridge_scores), warnings,
+                    )
+                    for bc in self._fuse_and_aggregate(bridge_rows, [], query_vector=query_vector):
+                        # Graph matches stay eligible for Discover without dominating Related.
+                        bc.rrf_score = min(0.010, 0.002 * bridge_scores[bc.path])
+                        candidates.append(bc)
             max_idf = idf_stats[1] if idf_stats is not None else None
             coverage_spec = precompute_idf_coverage_spec(terms, vault_idf, max_idf=max_idf)
             for candidate in candidates:
@@ -536,7 +553,7 @@ class RetrievalService:
                 similarity = max(0.0, 1.0 - float(row["_distance"]))
             elif key in fallback_sims:
                 similarity = fallback_sims[key]
-            elif query_vec_unit is not None and row.get("vector"):
+            elif query_vec_unit is not None and row.get("vector") is not None and len(row["vector"]):
                 rv = np.asarray(row["vector"], dtype=np.float32)
                 r_norm = float(np.linalg.norm(rv))
                 similarity = max(0.0, float(np.dot(query_vec_unit, rv) / r_norm)) if r_norm > 0.0 else 0.0

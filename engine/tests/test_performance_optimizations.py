@@ -1,13 +1,9 @@
 """Regression tests for CPU/GPU inference acceleration, caching, and lexical/recall fast paths."""
-import os
-import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config.model_config import cpu_int8_enabled, get_cpu_threads
 from services.lexical import (
@@ -158,7 +154,7 @@ def test_retrieval_lexical_plan_cache_reuses_and_invalidates_snapshot(tmp_path, 
     storage.close()
 
 
-def test_reranker_pair_lru_cache_and_invalidation():
+def test_reranker_batch_lru_cache_and_invalidation():
     service = RerankerService()
     calls = []
 
@@ -176,14 +172,14 @@ def test_reranker_pair_lru_cache_and_invalidation():
     assert len(calls) == 1
     assert len(calls[0]) == 2
 
-    # Partial cache hit computes only the unseen pair ("q1", "p3")
+    # A changed batch must recompute both scores, even on a partial match.
     s2 = service.predict_pair_scores([["q1", "p1"], ["q1", "p3"]])
     assert s2 == [4.0, 4.0]
     assert len(calls) == 2
-    assert calls[1] == [["q1", "p3"]]
+    assert calls[1] == [["q1", "p1"], ["q1", "p3"]]
 
     # Full cache hit performs zero model invocations
-    s3 = service.predict_pair_scores([["q1", "p2"], ["q1", "p1"]])
+    s3 = service.predict_pair_scores([["q1", "p1"], ["q1", "p2"]])
     assert s3 == [4.0, 4.0]
     assert len(calls) == 2
 
@@ -191,6 +187,33 @@ def test_reranker_pair_lru_cache_and_invalidation():
     service._model = SimpleNamespace(predict=lambda pairs, activation_fn: [99.0 for _ in pairs])
     s4 = service.predict_pair_scores([["q1", "p1"]])
     assert s4 == [99.0]
+
+
+def test_batch_dependent_logits_match_cold_across_modes_and_vaults(monkeypatch):
+    from services import reranker_service as module
+
+    service = RerankerService()
+    service._model = SimpleNamespace()
+    service.active_device = 'cpu'
+    calls = []
+
+    def score(batch):
+        calls.append(len(batch))
+        return [float(len(batch) + j) for j in range(len(batch))]
+
+    monkeypatch.setattr(service, '_score_batch', score)
+    monkeypatch.setattr(module, 'RERANK_PAIR_CACHE_MAX', 20)
+    texts = [str(i).zfill(2) for i in range(12)]
+    service.predict_scores('q', texts[:10], vault_id='a')
+    warm = service.predict_scores('q', texts, vault_id='a')
+    assert calls == [8, 2, 4]  # Only the unchanged leading batch was reused.
+    assert service.predict_scores('q', texts, vault_id='b') == warm
+    assert calls == [8, 2, 4, 8, 4]
+    assert service._cached_pairs <= 20
+    service.clear_score_cache()
+    assert service.predict_scores('q', texts, vault_id='a') == warm
+    service.predict_scores('q', texts[::-1], vault_id='a')
+    assert calls[-4:] == [8, 4, 8, 4]
 
 
 def test_reranker_length_bucketing_and_ffn_int8_safety(monkeypatch):
@@ -262,18 +285,12 @@ def test_prestarted_fts_overlap_and_parallel_note_scan_determinism(tmp_path, mon
         lambda texts: [[1.0, 0.0, 0.0, 0.0] for _ in texts],
     )
 
-    # Prestarted FTS overlap produces identical results to non-overlapped precomputed_query_vector path
+    # Run the same query with and without starting full-text search during embedding.
     res_overlap = pipeline.execute("v1", "分布式 幂等性", ranking_mode="fast", query_mode="focus")
-    res_direct = pipeline.execute(
-        "v1",
-        "分布式 幂等性",
-        ranking_mode="fast",
-        query_mode="focus",
-        precomputed_query_vector=[1.0, 0.0, 0.0, 0.0],
-    )
-    assert res_overlap["related"] == res_direct["related"]
-    assert res_overlap["discover"] == res_direct["discover"]
-    assert res_overlap["query_terms"] == res_direct["query_terms"]
+    with monkeypatch.context() as direct:
+        direct.setattr(ret_svc, "start_fts_recall", lambda **kwargs: None)
+        res_direct = pipeline.execute("v1", "分布式 幂等性", ranking_mode="fast", query_mode="focus")
+    assert res_overlap == res_direct
 
     # Parallel multi-part note_scan returns deterministic merged results & lazy matched_terms
     scan1 = pipeline.execute_note_scan(
@@ -396,3 +413,140 @@ def test_vault_graph_bridge_recall_isolation_and_contextual_chunking(tmp_path):
     assert "Physics/Current.md" not in bridge_paths
     storage.close()
 
+
+
+def test_preempted_requests_skip_queued_inference_and_cancel_fts(monkeypatch):
+    from services import radar_service as radar
+    from services.reranker_service import SearchPreemptedError
+    from concurrent.futures import Future
+
+    service = MagicMock(spec=RetrievalService)
+    pipeline = RadarPipeline(service)
+    encode = MagicMock(return_value=[1., 0.])
+    many = MagicMock(return_value=[[1., 0.]] * 20)
+    monkeypatch.setattr(radar.embedding_service, "encode_query", encode)
+    monkeypatch.setattr(radar.embedding_service, "encode_queries", many)
+    with pytest.raises(SearchPreemptedError):
+        pipeline.execute("v", "q", cancel_check=lambda: True)
+    with pytest.raises(SearchPreemptedError):
+        list(pipeline.execute_stream("v", "q", cancel_check=lambda: True))
+    with pytest.raises(SearchPreemptedError):
+        pipeline.execute_note_scan("v", ["p"] * 20, cancel_check=lambda: True)
+    encode.assert_not_called()
+    many.assert_not_called()
+    service.start_fts_recall.assert_not_called()
+
+    pending = Future()
+    service.start_fts_recall.return_value = pending
+    with pytest.raises(SearchPreemptedError):
+        pipeline.execute("v", "q", cancel_check=lambda: encode.called)
+    assert pending.cancelled()
+    service.retrieve_candidates.assert_not_called()
+
+    queued = [Future() for _ in range(20)]
+    service.start_fts_recall.side_effect = queued
+    from threading import Event
+    stopped = Event()
+
+    def recall(**kwargs):
+        stopped.set()
+        return []
+
+    service.retrieve_candidates.side_effect = recall
+    with pytest.raises(SearchPreemptedError):
+        pipeline.execute_note_scan("v", ["p"] * 20, cancel_check=stopped.is_set)
+    assert service.retrieve_candidates.call_count == 1
+    assert all(f.cancelled() for f in queued)
+
+
+def test_cuda_graph_admission_and_failure_keep_eager_path(monkeypatch):
+    from services.cuda_query_graph import QueryGraphs
+
+    graphs = QueryGraphs()
+    capture = MagicMock(side_effect=RuntimeError("controlled capture failure"))
+    monkeypatch.setattr(graphs, "_warm", MagicMock(return_value=(object(), [[1.0]])))
+    monkeypatch.setattr(graphs, "_capture", capture)
+    mask = torch.tensor([[1, 1, 0]])
+    for invalid in (torch.ones_like(mask), mask.repeat(2, 1), mask.repeat(1, 90)):
+        assert graphs.try_encode(None, {"attention_mask": invalid}, "cuda") is None
+    assert not graphs.seen
+    enc = {"attention_mask": mask}
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (0, 2**32))
+    for _ in range(graphs.MIN_REQUESTS - 1):
+        assert graphs.try_encode(None, enc, "cuda") is None
+    assert not graphs.seen and not graphs.samples
+    capture.assert_not_called()
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (2**31, 2**32))
+    for _ in range(graphs.MIN_REQUESTS - 2):
+        assert graphs.try_encode(None, enc, "cuda") is None
+    assert graphs.try_encode(None, enc, "cuda") == [[1.0]]
+    capture.assert_not_called()
+    for _ in range(2):
+        assert graphs.try_encode(None, enc, "cuda") is None
+    capture.assert_called_once()
+    assert graphs.disabled and not graphs.entries and not graphs.samples
+
+
+def test_cuda_replay_refreshes_both_tokens_and_padding_and_clears_on_error(monkeypatch):
+    from services.cuda_query_graph import QueryGraphs
+
+    graphs = QueryGraphs()
+    graph = MagicMock()
+    inputs = {"input_ids": torch.tensor([[5, 7, 0]]), "attention_mask": torch.tensor([[1, 1, 0]])}
+    sample = object()
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (2**31, 2**32))
+    monkeypatch.setattr(graphs, "_warm", MagicMock(return_value=(sample, [[1.0]])))
+    capture = MagicMock(return_value=(graph, inputs, torch.tensor([[0.5]])))
+    monkeypatch.setattr(graphs, "_capture", capture)
+    for _ in range(graphs.MIN_REQUESTS - 2):
+        assert graphs.try_encode(None, inputs, "cuda") is None
+    assert graphs.try_encode(None, inputs, "cuda") == [[1.0]]
+    capture.assert_not_called()
+    updated = {"input_ids": torch.tensor([[9, 0, 0]]), "attention_mask": torch.tensor([[1, 0, 0]])}
+    assert graphs.try_encode(None, updated, "cuda") == [[0.5]]
+    capture.assert_called_once_with(None, sample)
+    assert not graphs.samples
+    graph.replay.assert_called_once()
+    assert all(torch.equal(inputs[k], v) for k, v in updated.items())
+    graph.replay.side_effect = RuntimeError("controlled replay failure")
+    assert graphs.try_encode(None, updated, "cuda") is None
+    assert graphs.disabled and not graphs.entries
+
+
+def test_cpu_trace_skips_unpadded_batches_and_retries_eagerly_on_failure(monkeypatch):
+    from services import reranker_service as module
+
+    class Eager(torch.nn.Module):
+        def forward(self, **kwargs):
+            return SimpleNamespace(logits=kwargs["input_ids"][:, :1].float())
+
+    service = RerankerService()
+    service.active_device = "cpu"
+    service._cpu_trace = object()
+    ids = torch.tensor([[5, 6], [7, 8]])
+    enc = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+    service._model = SimpleNamespace(model=Eager(), tokenizer=lambda *a, **kw: enc)
+    pairs = [["a", "b"], ["a", "c"]]
+    replay = MagicMock(side_effect=RuntimeError("controlled trace failure"))
+    monkeypatch.setattr(module, "run_trace", replay)
+    assert service._score_batch(pairs) == [5., 7.]
+    replay.assert_not_called()
+    enc["attention_mask"][1, 1] = 0
+    assert service._score_batch(pairs) == [5., 7.]
+    replay.assert_called_once()
+    assert service._cpu_trace is None
+    assert service.is_ready
+
+
+def test_cpu_trace_rejects_wrong_logits(monkeypatch):
+    from services import cpu_rerank
+
+    model = MagicMock()
+    model.config = SimpleNamespace(is_decoder=False, model_type="xlm-roberta",
+                                   _attn_implementation="sdpa", pad_token_id=1)
+    model.return_value.logits = torch.zeros(2, 1)
+    monkeypatch.setattr(cpu_rerank, "_PaddedEncoder", MagicMock())
+    monkeypatch.setattr(torch.backends, "quantized", SimpleNamespace(engine="onednn"))
+    monkeypatch.setattr(torch.jit, "trace", MagicMock(return_value=lambda *args: torch.ones(2, 1)))
+    assert cpu_rerank.build_trace(model) is None
+    model.assert_called_once()

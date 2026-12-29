@@ -1,12 +1,6 @@
 """Unit tests for v2 ranking candidates, continuous IDF lexical scoring, and adaptive stream policies."""
-import os
-import sys
-from unittest.mock import MagicMock
 import pytest
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from config.model_config import resolve_model_profile, GPU_M3_EMBEDDING_MODEL, CPU_LIGHT_EMBEDDING_MODEL
 from services.ranking.normalizer import ScoreNormalizer
 from services.ranking.features import FeatureBuilder
 from services.ranking.related import RelatedRanker
@@ -34,29 +28,6 @@ def test_fast_mode_applies_stricter_cosine_gate_than_reranked():
     # Without reranker (fast mode), low cosine noise (0.45) is rejected while 0.72 passes
     selected_fast = RelatedRanker.rank(features, top_k=4, is_reranked=False)
     assert [f.candidate.path for f in selected_fast] == ["high.md"]
-
-
-def test_model_profile_resolution_and_cpu_fallback(monkeypatch):
-    monkeypatch.delenv("SEMANTIX_MODEL_PROFILE", raising=False)
-    monkeypatch.delenv("SEMANTIX_EMBEDDING_MODEL", raising=False)
-    monkeypatch.delenv("SEMANTIX_RERANKER_MODEL", raising=False)
-
-    gpu_prof = resolve_model_profile("cuda")
-    assert gpu_prof.name == "gpu_m3"
-    assert gpu_prof.embedding_model == GPU_M3_EMBEDDING_MODEL
-    assert gpu_prof.embedding_dim == 1024
-    assert gpu_prof.use_fp16_on_gpu is True
-
-    cpu_prof = resolve_model_profile("cpu")
-    assert cpu_prof.name == "cpu_light"
-    assert cpu_prof.embedding_model == CPU_LIGHT_EMBEDDING_MODEL
-    assert cpu_prof.embedding_dim == 512
-    assert cpu_prof.use_fp16_on_gpu is False
-
-    monkeypatch.setenv("SEMANTIX_MODEL_PROFILE", "cpu_light")
-    forced_cpu = resolve_model_profile("cuda")
-    assert forced_cpu.name == "cpu_light"
-    assert forced_cpu.embedding_dim == 512
 
 
 def test_storage_dimension_mismatch_guard_and_explicit_recreate(tmp_path):

@@ -3,8 +3,8 @@
 import pyarrow as pa
 
 
-def recall_rows(table: pa.Table) -> list[dict]:
-    """Preserve Arrow's Python row contract, bulk-converting dense float32 vectors."""
+def recall_rows(table: pa.Table, *, vector_views: bool = False) -> list[dict]:
+    """Keep dense float32 vectors as read-only views for ranking, or lists for export."""
     if "vector" not in table.column_names:
         return table.to_pylist()
     vectors = table.column("vector")
@@ -21,7 +21,8 @@ def recall_rows(table: pa.Table) -> list[dict]:
         if chunk.null_count or values.null_count:
             converted.extend(chunk.to_pylist())
         else:
-            converted.extend(values.to_numpy().reshape(len(chunk), width).tolist())
+            matrix = values.to_numpy().reshape(len(chunk), width)
+            converted.extend(matrix if vector_views else matrix.tolist())
     rows = table.drop(["vector"]).to_pylist()
     for row, vector in zip(rows, converted):
         row["vector"] = vector

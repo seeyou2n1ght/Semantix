@@ -1,11 +1,6 @@
 import pytest
 from fastapi.testclient import TestClient
-import os
-import sys
 from unittest.mock import MagicMock
-
-# Add root to sys.path
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from main import app
 
@@ -96,22 +91,30 @@ def test_ready_endpoint():
     assert response.json()["status"] in ["ok", "loading"]
 
 
+@pytest.mark.parametrize(("endpoint", "method", "payload"), [
+    ("radar", "execute", {"context": {"text": "alpha"}}),
+    ("note-scan", "execute_note_scan", {"parts": ["alpha"]}),
+])
+def test_search_type_error_does_not_repeat_work(monkeypatch, endpoint, method, payload):
+    import main
+
+    execute = MagicMock(side_effect=TypeError("internal error"))
+    monkeypatch.setattr(main.radar_pipeline, method, execute)
+    response = client.post(f"/search/{endpoint}", json={"vault_id": "v", "context_id": "ctx", **payload})
+    assert response.status_code == 500
+    execute.assert_called_once()
+    assert callable(execute.call_args.kwargs["cancel_check"])
+
+
 def test_auth_behavior(monkeypatch):
     """测试当环境变量设置 TOKEN 时的鉴权校验"""
     import main
     monkeypatch.setattr(main, "API_TOKEN", "secret-token")
 
-    # 未带 token 访问受保护接口应返回 401
-    unauth_resp = client.post("/search/radar", json={"query": "test", "vault_id": "test"})
-    assert unauth_resp.status_code == 401
-
-    # 带正确 token 访问通过鉴权层 (可能因无数据返回 200 或业务状态)
-    auth_resp = client.post(
-        "/search/radar",
-        headers={"X-Semantix-Token": "secret-token"},
-        json={"query": "test", "vault_id": "test"}
-    )
-    assert auth_resp.status_code in [200, 422, 500]
+    assert client.get("/ping").status_code == 401
+    response = client.get("/ping", headers={"X-Semantix-Token": "secret-token"})
+    assert response.status_code == 200
+    assert response.json()["status"] == "alive"
 
 
 def test_clear_index_vault_isolation(monkeypatch):
@@ -152,7 +155,3 @@ def test_clear_index_vault_isolation(monkeypatch):
     )
     assert resp_confirm.status_code == 200
     clear_mock.assert_called_once_with("vault-a")
-
-
-if __name__ == "__main__":
-    pytest.main([__file__])

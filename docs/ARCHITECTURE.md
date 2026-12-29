@@ -1,50 +1,37 @@
-# Semantix Architecture Contracts
+# Semantix architecture
 
-Cross-boundary contracts between the Obsidian plugin (root) and the Python sidecar (`engine/`). For implementation details, inspect the codebase directly; for design rationale, see [DECISION.md](DECISION.md).
+The desktop plugin owns editor context, exclusions and presentation. It rejects stale results using a search sequence number and `context_id`. The Python engine owns models, indexing, retrieval, ranking and persistence. The default endpoint is `http://127.0.0.1:8000`.
 
-## 1. System Topology & Release Boundary
+## HTTP interface
 
-```text
-Obsidian plugin (TypeScript, desktop-only)
-  editor / search input -> freshness gate -> REST client (127.0.0.1:8000) -> Related / Discover UI
-                                                   |
-                                                   v
-FastAPI sidecar (Python, engine/)
-  routes -> RadarPipeline -> RetrievalService (Vector || FTS) -> Ranking & MMR
-                  |                 |
-                  v                 v
-      Embedding / Reranker    LanceDB + FTS + Vault IDF
-```
+The plugin and engine use API version `1` and index version `1`. The storage module's internal `INDEX_SCHEMA_VERSION` is separate. The request and response types live in [engine/models.py](../engine/models.py) and [src/api/types.ts](../src/api/types.ts). See [engine/main.py](../engine/main.py) for routes. When `SEMANTIX_API_TOKEN` is set, send `X-Semantix-Token` on each request.
 
-- **Ownership**: The plugin owns editor context, exclusions, UI state, and response freshness (`context_id` + monotonic search ID). The engine owns chunking, indexing, retrieval, ranking, model lifecycle, and physical storage.
-- **Release boundary**: `esbuild` outputs ignored `main.js` and `styles.css` at the repo root. GitHub Releases publish `main.js`, `manifest.json`, and `styles.css` on numeric tags matching `manifest.json` (e.g. `0.14.0`).
-
-## 2. HTTP Contracts (`API_VERSION = "1"`, `INDEX_VERSION = "1"`)
-
-`engine/models.py`, `engine/main.py`, and `src/api/types.ts` are authoritative. When `SEMANTIX_API_TOKEN` is configured, every route requires `X-Semantix-Token`.
-
-| Method | Route | Contract |
+| Method | Route | Behavior |
 | --- | --- | --- |
-| `GET` | `/health`, `/ready`, `/ping` | Reports `ok \| loading \| error`, active `model_profile`, `embedding_dim`, `requires_rebuild`, `schema_error`, and `capabilities`: `["vault_indexed_paths", "continuous_idf", "query_mode", "note_scan_batch", "schema_recreate", "radar_stream"]`. |
-| `GET` | `/index/status`, `/metrics` | Vault-scoped indexed counts + engine-wide storage/timing metrics. |
-| `GET` | `/index/paths` | Distinct indexed paths for `vault_id`; storage failure returns HTTP error, never an empty list. |
-| `POST` | `/index/batch`, `/index/delete` | Vault-scoped document replacement (preserving prior valid chunks on failure) and path deletion. |
-| `POST` | `/index/clear/request`, `/index/clear/confirm` | Two-step Vault-scoped destructive clear. |
-| `POST` | `/index/recreate-schema/request`, `/index/recreate-schema/confirm` | Two-step schema recreation for dimension mismatches (returns HTTP `409` if already healthy). |
-| `POST` | `/index/compute-stopwords`, `/index/rebuild-fts` | Recompute Vault lexical stats (`vault_lexical_stats.json`: smoothed IDF, domain terms, boilerplate headings, structural terms) and rebuild FTS index. |
-| `POST` | `/search/radar`, `/search/radar/stream` | Focus or Active Search query (`query_mode: "focus" \| "search"`), supporting optional `custom_stopwords`, Focus-only soft `suppressed_display_terms`, per-vault cooperative rerank preemption, and progressive NDJSON streaming (`/search/radar/stream`), echoing `context_id` and returning `query_terms`, `related`, `discover`, and optional `warnings`. |
-| `POST` | `/search/note-scan` | Multi-part whole-note scan accepting at most 20 parts per request. The plugin sends larger scans in sequential batches and merges each batch's results while reporting overall progress. Each request applies cross-part consensus, Focus-only soft `suppressed_display_terms`, per-vault cooperative preemption, one unified rerank pass, and global MMR within that batch. |
-| `POST` | `/maintenance/run` | Physical maintenance: scheduled runs honor `retention_days >= 1` (default `7`); manual `reclaim_now: true` uses safe `grace_seconds >= 60` (`delete_unverified=False`). |
+| GET | `/health`, `/ready` | Return model loading status, devices, precision, versions, capabilities, embedding dimension and schema compatibility. Check `requires_rebuild` and reranker status separately even when `status` is `ok`. |
+| GET | `/ping` | Return a heartbeat and timestamp. This does not check model readiness. |
+| GET | `/index/status`, `/metrics` | Report vault indexing status and engine-wide metrics respectively. |
+| GET | `/index/paths` | List distinct paths for one vault. Storage errors fail the request. |
+| POST | `/index/batch`, `/index/delete` | Replace successfully encoded documents or delete selected paths in the specified vault. |
+| POST | `/index/clear/request`, `/index/clear/confirm` | Require a single-use confirmation for one vault. |
+| POST | `/index/recreate-schema/request`, `/index/recreate-schema/confirm` | Only for incompatible dimensions. The request lists affected vaults. Confirmation recreates the shared table for all of them. Both routes reject a compatible schema with HTTP 409. |
+| POST | `/index/compute-stopwords`, `/index/rebuild-fts` | Recompute lexical statistics for a vault or rebuild the table's full-text index. |
+| POST | `/search/radar`, `/search/radar/stream` | Accept `focus` or `search`. Echo `context_id` and return query terms, Related, Discover and warnings. Streaming sends newline-delimited JSON. |
+| POST | `/search/note-scan` | Accept up to 20 parts and combine evidence within one batch. The plugin sends longer notes in sequential batches and merges their results. |
+| POST | `/maintenance/run` | Scheduled cleanup retains at least one day, seven by default. Immediate reclaim keeps at least 60 seconds of history and sets `delete_unverified=False`. |
 
-## 3. Core Data Flows & Isolation
+The engine advertises `vault_indexed_paths`, `continuous_idf`, `query_mode`, `note_scan_batch`, `schema_recreate` and `radar_stream`. The plugin uses `EnginePhase` for the sidebar, status bar and settings. An incompatible schema requires user action even if the model has loaded.
 
-- **Indexing & reconciliation**: Startup, reconnect, and exclusion changes reconcile local files against `GET /index/paths` using per-Vault/endpoint `(mtime, size)` signatures. Full rebuild replaces valid notes before deleting obsolete paths. Reconciliation, full rebuild, and clear are mutually exclusive within a plugin instance.
-- **Retrieval & ranking**: Hybrid Vector + FTS recall runs in parallel with bounded seen-document refill, RRF fusion, continuous Vault IDF weighting, and protected technical symbol tokens. CPU progressive search uses `/search/radar/stream` to reuse one recall pass for the initial fast results and final reranked results. If an older engine lacks that capability, the plugin falls back to separate fast and reranked requests. In Focus mode, `RelatedRanker` applies high-threshold near-duplicate deferral (`cos >= 0.90`), while `DiscoverRanker` hard-excludes direct links, filters ubiquitous 2-hop hub targets via `VaultGraphService`, and ranks directory-agnostically by semantic distance + bridge signals. Final cards run lightweight `<1ms` sub-paragraph focus selection (`focus_text`) while preserving full `source_text` as the unique jump/preview anchor. Unavailable reranking degrades explicitly via response `warnings`; loss of all eligible recall channels fails the request.
-- **Storage**: Default DB path is `engine/semantix_lance` (overridden by `SEMANTIX_DB_PATH`), and local model/ONNX caches live under `engine/models/` (`hub/` + `onnx/`, overridden by `SEMANTIX_MODELS_DIR`, git-ignored). Every row, query, and deletion filters by `vault_id`. JSON lexical/stopword/maintenance-metadata files (`vault_lexical_stats.json`, `custom_stopwords.json`, `maintenance_meta.json`) write atomically via temp file + `os.replace`.
+## Retrieval
 
-## 4. Open Product Decisions
+1. Encode the query while preparing lexical evidence and full-text search. Scope retrieval and refills to `vault_id` and apply path exclusions. Exact cosine search bypasses existing approximate indexes. A bounded refill retrieves more documents when many chunks come from one note.
+2. Combine vector and lexical ranks. Weight terms by vault document frequency and preserve technical symbols. Focus can also retrieve passages from notes that share references or uncommon tags. Fetch the nearest passage per selected path. Report `graph_refill_incomplete` if paths remain missing.
+3. Fast skips reranking. Other modes group passages by length and cache scores for complete ordered batches within a vault. Compatible CPU and CUDA models can reuse recorded computations after an output check. See [ADR-0019](DECISION.md) for the constraints.
+4. Focus defers near duplicates in Related. Discover excludes direct links and favors distinct notes. Active Search assigns both quotas to Related. Keep `source_text` for locating a passage and `focus_text` for the shorter preview. Suppressed Focus keywords affect display only.
+5. Progressive CPU search reuses the initial candidates for final reranking. Older engines without streaming use separate requests. A newer search can cancel work in the same vault. Missing reranking produces a warning. If every eligible recall channel fails, the request fails.
 
-| ID | Question | Impact |
-| --- | --- | --- |
-| Q1 | Should remote-engine mobile usage ever be officially supported? | Manifest flags and mobile test scope. |
-| Q2 | Must plugin and engine versions match strictly, or only `api_version` / `index_version`? | Cross-version upgrade policy. |
+## Storage and recovery
+
+The plugin compares indexed paths with local modification times and sizes at startup, on reconnect and after exclusion changes. Reconciliation, full rebuild and clear are mutually exclusive within one plugin instance. An ordinary rebuild replaces valid notes before removing obsolete paths. Failed replacements preserve the previous index.
+
+The database defaults to `engine/semantix_lance`. Row reads, writes and deletions use `vault_id`. Schema recreation is a separate database-wide operation. Lexical statistics, stopwords and maintenance timestamps use temporary files and atomic replacement. Model and ONNX caches default to `engine/models/`. See [environment variables](../README.md#engine-environment-variables) for path overrides.

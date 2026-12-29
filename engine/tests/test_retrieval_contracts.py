@@ -77,6 +77,7 @@ def test_document_refill_and_fts_semantics_on_real_storage(tmp_path):
     lexical = next(c for c in recalled if c.path == "other's.md")
     assert lexical.semantic_score == pytest.approx(0.8)
     assert lexical.lexical_score > 0
+    assert lexical.vector.tolist() == pytest.approx([0.8, 0.6])
     assert lexical in [f.candidate for f in RelatedRanker.rank(FeatureBuilder.build_features(recalled))]
 
 
@@ -103,6 +104,35 @@ def test_refill_has_a_fixed_work_bound():
     retained = service._recall_documents(fetch_partial, "vault_id = 'a'", 45, warnings, 'vector')
     assert len(retained) == 2
     assert warnings == ['vector_refill_incomplete']
+
+
+def test_graph_refill_covers_each_path_and_selects_best_chunk(tmp_path):
+    storage = LanceDBStorage(str(tmp_path / 'graph-refill'), dim=2)
+    service = RetrievalService(storage)
+    paths = ["long's.md"] + [f"bridge-{i}.md" for i in range(5)]
+
+    def row(path, chunk, vector, *, vault='graph', tags=('bridge',)):
+        return dict(vault_id=vault, path=path, chunk_index=chunk, vector=vector,
+                    text=vault, parent_text=vault, full_path=path, tags=list(tags), links=[], fts_tokens='test')
+
+    # Long note fills the first fetch. Its best passage is beyond the old global 18-row cap.
+    rows = [row(f'{i}.md', 0, [1., 0.], tags=()) for i in range(80)]
+    rows.extend(row(paths[0], i, [.8, .6]) for i in range(20))
+    rows.append(row(paths[0], 20, [.9, .3]))
+    rows.extend(row(path, 0, [0., 1.]) for path in paths[1:])
+    rows.append(row(paths[0], 21, [1., 0.], vault='foreign'))
+    rows.append(row('excluded.md', 0, [.9, .2]))
+    storage.table.add(rows)
+    warnings = []
+    found = service.retrieve_candidates('graph', [1., 0.], current_tags=['bridge'],
+                                        candidate_limit=45, exclude_paths=['excluded.md'], warnings=warnings)
+    assert not warnings
+    assert {c.path for c in found[45:]} == set(paths)
+    assert all(c.source_text == 'graph' and c.lexical_score == 0 for c in found)
+    assert next(c.matched_chunk_index for c in found if c.path == paths[0]) == 20
+    assert len(service._recall_bridge_rows("vault_id = 'graph'", [1., 0.], paths + ['missing'], warnings)) == 6
+    assert warnings == ['graph_refill_incomplete']
+    storage.close()
 
 
 def test_small_recall_uses_bounded_overfetch():
@@ -159,7 +189,7 @@ def test_misaligned_reranker_scores_degrade_the_whole_batch(monkeypatch, scores)
                                      0.8, 0., 0, [], [], '') for i in range(2)]
     retrieval = SimpleNamespace(retrieve_candidates=lambda **kwargs: candidates)
     monkeypatch.setattr(radar.embedding_service, 'encode_query', lambda text: [1., 0.])
-    monkeypatch.setattr(radar.reranker_service, 'predict_scores', lambda *args: scores)
+    monkeypatch.setattr(radar.reranker_service, 'predict_scores', lambda *args, **kwargs: scores)
     pipeline = RadarPipeline(retrieval)
 
     fallback = pipeline.execute('a', 'query')
@@ -176,6 +206,7 @@ def test_channel_failure_is_distinct_from_empty_results():
             raise RuntimeError('controlled FTS failure')
         builder = MagicMock()
         builder.metric.return_value = builder
+        builder.bypass_vector_index.return_value = builder
         builder.limit.return_value = builder
         builder.where.return_value = builder
         import pyarrow as pa

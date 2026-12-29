@@ -3,7 +3,6 @@ from services.retrieval_service import RetrievalCandidate
 from services.ranking.features import CandidateFeatures, FeatureBuilder
 from services.ranking.related import RelatedRanker
 from services.ranking.discover import DiscoverRanker
-from services.ranking.labels import LabelResolver
 from services.ranking.snippet_focus import select_focused_segment, split_display_segments
 
 

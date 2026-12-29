@@ -240,6 +240,7 @@ class RadarPipeline:
         pool: List[RetrievalCandidate],
         dual_passage_limit: Optional[int] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        vault_id: str = "",
     ) -> Tuple[Optional[List[float]], List[RetrievalCandidate]]:
         """
         对候选池执行 CrossEncoder 精排；对核心候选池内存在显著强词面块的文档执行按需双块精排并取高分块。
@@ -261,13 +262,9 @@ class RadarPipeline:
                 pairs_meta.append((idx, True))
                 texts.append(self._format_rerank_passage(alt))
 
-        if cancel_check is not None:
-            try:
-                raw_scores = reranker_service.predict_scores(rerank_query, texts, cancel_check=cancel_check)
-            except TypeError:
-                raw_scores = reranker_service.predict_scores(rerank_query, texts)
-        else:
-            raw_scores = reranker_service.predict_scores(rerank_query, texts)
+        raw_scores = reranker_service.predict_scores(
+            rerank_query, texts, cancel_check=cancel_check, vault_id=vault_id,
+        )
         if raw_scores is None:
             return None, pool
         if len(raw_scores) != len(texts):
@@ -308,7 +305,6 @@ class RadarPipeline:
         top_k_discover: int,
         ranking_mode: str,
         mmr_lambda: float,
-        vectors_out: Optional[Dict[str, List[float]]],
         cancel_check: Optional[Callable[[], bool]],
     ) -> Dict[str, Any]:
         local_warnings = list(warnings)
@@ -368,6 +364,7 @@ class RadarPipeline:
                     rerank_query,
                     pool_for_rerank,
                     dual_passage_limit=dual_passage_limit,
+                    vault_id=vault_id,
                     cancel_check=cancel_check,
                 )
                 if rerank_scores is not None:
@@ -438,11 +435,6 @@ class RadarPipeline:
         idf_map = self._get_vault_idf_map(vault_id)
         include_labels = normalized_mode != "search"
 
-        if vectors_out is not None:
-            for f in discover_selected:
-                if f.candidate.vector:
-                    vectors_out[f.candidate.path] = f.candidate.vector
-
         return {
             "related": [
                 self._build_card_dict(
@@ -486,7 +478,7 @@ class RadarPipeline:
         enable_adaptive_filtering: bool,
         custom_stopwords: Optional[List[str]],
         suppressed_display_terms: Optional[List[str]],
-        precomputed_query_vector: Optional[List[float]],
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Tuple[str, List[RetrievalCandidate], List[str], List[str], float, float, float]:
         warnings: List[str] = []
         started = time.perf_counter()
@@ -496,8 +488,10 @@ class RadarPipeline:
             else self._build_structured_query(query_text, title=title, heading=heading)
         )
 
+        if cancel_check is not None and cancel_check():
+            raise SearchPreemptedError("Search preempted before embedding")
         prestarted_fts = None
-        if precomputed_query_vector is None and isinstance(self.retrieval_svc, RetrievalService):
+        if isinstance(self.retrieval_svc, RetrievalService):
             prestarted_fts = self.retrieval_svc.start_fts_recall(
                 vault_id=vault_id,
                 query_text=query_text,
@@ -511,11 +505,9 @@ class RadarPipeline:
             )
 
         try:
-            query_vector = (
-                precomputed_query_vector
-                if precomputed_query_vector is not None
-                else embedding_service.encode_query(structured_query_text)
-            )
+            query_vector = embedding_service.encode_query(structured_query_text)
+            if cancel_check is not None and cancel_check():
+                raise SearchPreemptedError("Search preempted before vector recall")
         except Exception:
             if prestarted_fts is not None:
                 prestarted_fts.cancel()
@@ -545,6 +537,8 @@ class RadarPipeline:
             retrieve_kwargs["current_links"] = current_links
             retrieve_kwargs["current_tags"] = current_tags
         candidates = self.retrieval_svc.retrieve_candidates(**retrieve_kwargs)
+        if cancel_check is not None and cancel_check():
+            raise SearchPreemptedError("Search preempted after recall")
         recalled = time.perf_counter()
         display_query_terms = meta_out.get("query_terms", [])
         return structured_query_text, candidates, display_query_terms, warnings, started, embedded, recalled
@@ -567,8 +561,6 @@ class RadarPipeline:
         custom_stopwords: Optional[List[str]] = None,
         suppressed_display_terms: Optional[List[str]] = None,
         query_mode: str = "focus",
-        precomputed_query_vector: Optional[List[float]] = None,
-        vectors_out: Optional[Dict[str, List[float]]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         normalized_mode = "search" if query_mode == "search" else "focus"
@@ -589,7 +581,7 @@ class RadarPipeline:
                 enable_adaptive_filtering=enable_adaptive_filtering,
                 custom_stopwords=custom_stopwords,
                 suppressed_display_terms=suppressed_display_terms,
-                precomputed_query_vector=precomputed_query_vector,
+                cancel_check=cancel_check,
             )
         )
         return self._rank_recalled_candidates(
@@ -610,7 +602,6 @@ class RadarPipeline:
             top_k_discover=top_k_discover,
             ranking_mode=ranking_mode,
             mmr_lambda=mmr_lambda,
-            vectors_out=vectors_out,
             cancel_check=cancel_check,
         )
 
@@ -655,7 +646,7 @@ class RadarPipeline:
                 enable_adaptive_filtering=enable_adaptive_filtering,
                 custom_stopwords=custom_stopwords,
                 suppressed_display_terms=suppressed_display_terms,
-                precomputed_query_vector=None,
+                cancel_check=cancel_check,
             )
         )
 
@@ -677,7 +668,6 @@ class RadarPipeline:
             top_k_discover=top_k_discover,
             ranking_mode="fast",
             mmr_lambda=mmr_lambda,
-            vectors_out=None,
             cancel_check=None,
         )
         if ranking_mode == "fast" or not candidates:
@@ -706,7 +696,6 @@ class RadarPipeline:
             top_k_discover=top_k_discover,
             ranking_mode=ranking_mode,
             mmr_lambda=mmr_lambda,
-            vectors_out=None,
             cancel_check=cancel_check,
         )
         yield {"stage": "final", **stage2}
@@ -758,6 +747,8 @@ class RadarPipeline:
                 cancel_check=cancel_check,
             )
 
+        if cancel_check is not None and cancel_check():
+            raise SearchPreemptedError("Note scan preempted before embedding")
         all_warnings: List[str] = []
         term_counts: Counter = Counter()
         term_first_seen: Dict[str, int] = {}
@@ -785,10 +776,7 @@ class RadarPipeline:
                 for part in bounded_parts
             ]
         try:
-            if hasattr(embedding_service, "encode_queries"):
-                part_vectors: List[Optional[List[float]]] = list(embedding_service.encode_queries(structured_parts))
-            else:
-                part_vectors = [embedding_service.encode_query(sp) for sp in structured_parts]
+            part_vectors = embedding_service.encode_queries(structured_parts)
         except Exception:
             for fut in prestarted_fts_list:
                 if fut is not None:
@@ -811,6 +799,8 @@ class RadarPipeline:
         ]
 
         def _recall_one_part(item: Tuple[int, str, str, List[float], Any]):
+            if cancel_check is not None and cancel_check():
+                raise SearchPreemptedError("Note scan preempted during recall")
             part_idx, part_txt, structured_part_txt, p_vec, fts_fut = item
             p_warnings: List[str] = []
             m_out: Dict[str, Any] = {}
@@ -837,10 +827,15 @@ class RadarPipeline:
             p_cands = self.retrieval_svc.retrieve_candidates(**call_kwargs)
             return structured_part_txt, p_cands, p_warnings, m_out
 
-        if use_parallel_scan and len(valid_parts) > 1:
-            part_results = list(_NOTE_SCAN_EXECUTOR.map(_recall_one_part, valid_parts))
-        else:
-            part_results = [_recall_one_part(item) for item in valid_parts]
+        try:
+            if use_parallel_scan and len(valid_parts) > 1:
+                part_results = list(_NOTE_SCAN_EXECUTOR.map(_recall_one_part, valid_parts))
+            else:
+                part_results = [_recall_one_part(item) for item in valid_parts]
+        finally:
+            for fut in prestarted_fts_list:
+                if fut is not None and not fut.done():
+                    fut.cancel()
 
         merged_by_path: Dict[str, Dict[str, Any]] = {}
         for structured_part, part_candidates, part_warnings, meta_out in part_results:
@@ -932,64 +927,44 @@ class RadarPipeline:
                 else ranking_config.RERANK_DUAL_PASSAGE_LIMIT_BALANCED
             )
             try:
-                if hasattr(reranker_service, "predict_pair_scores"):
-                    pairs_meta: List[Tuple[int, bool]] = []
-                    pairs: List[List[str]] = []
-                    for idx, c in enumerate(pool_for_rerank):
-                        q_str = self._truncate_head_tail(
-                            best_query_by_path[c.path], ranking_config.RERANK_QUERY_MAX_CHARS
-                        )
-                        pairs_meta.append((idx, False))
-                        pairs.append([q_str, self._format_rerank_passage(c)])
-                        alt = c.alt_lexical_passage
-                        if (
-                            idx < dual_passage_limit
-                            and alt is not None
-                            and alt.lexical_score > 0
-                            and alt.lexical_score > c.lexical_score * 1.15
-                            and alt.snippet != c.snippet
-                        ):
-                            pairs_meta.append((idx, True))
-                            pairs.append([q_str, self._format_rerank_passage(alt)])
-                    try:
-                        raw_scores = reranker_service.predict_pair_scores(pairs, cancel_check=cancel_check)
-                    except TypeError:
-                        raw_scores = reranker_service.predict_pair_scores(pairs)
-                    if raw_scores is not None:
-                        if len(raw_scores) != len(pairs):
-                            raise ValueError("Reranker score count does not match note-scan candidate count")
-                        best_scores: List[Optional[float]] = [None] * len(pool_for_rerank)
-                        winning_pool = list(pool_for_rerank)
-                        for score, (pool_idx, is_alt) in zip(raw_scores, pairs_meta):
-                            prev = best_scores[pool_idx]
-                            if prev is None or score > prev:
-                                best_scores[pool_idx] = score
-                                if is_alt and pool_for_rerank[pool_idx].alt_lexical_passage is not None:
-                                    alt = pool_for_rerank[pool_idx].alt_lexical_passage
-                                    alt.rrf_score = pool_for_rerank[pool_idx].rrf_score
-                                    alt.hit_count = pool_for_rerank[pool_idx].hit_count
-                                    alt.semantic_score = max(alt.semantic_score, pool_for_rerank[pool_idx].semantic_score)
-                                    winning_pool[pool_idx] = alt
-                        rerank_scores = [float(s if s is not None else -10.0) for s in best_scores]
-                        candidates = winning_pool
-                else:
-                    fallback_query = self._truncate_head_tail(
-                        structured_parts[0], ranking_config.RERANK_QUERY_MAX_CHARS
+                pairs_meta: List[Tuple[int, bool]] = []
+                pairs: List[List[str]] = []
+                for idx, c in enumerate(pool_for_rerank):
+                    q_str = self._truncate_head_tail(
+                        best_query_by_path[c.path], ranking_config.RERANK_QUERY_MAX_CHARS
                     )
-                    try:
-                        rerank_scores = reranker_service.predict_scores(
-                            fallback_query,
-                            [self._format_rerank_passage(c) for c in pool_for_rerank],
-                            cancel_check=cancel_check,
-                        )
-                    except TypeError:
-                        rerank_scores = reranker_service.predict_scores(
-                            fallback_query, [self._format_rerank_passage(c) for c in pool_for_rerank]
-                        )
-                    if rerank_scores is not None:
-                        if len(rerank_scores) != len(pool_for_rerank):
-                            raise ValueError("Reranker score count does not match note-scan candidate count")
-                        candidates = pool_for_rerank
+                    pairs_meta.append((idx, False))
+                    pairs.append([q_str, self._format_rerank_passage(c)])
+                    alt = c.alt_lexical_passage
+                    if (
+                        idx < dual_passage_limit
+                        and alt is not None
+                        and alt.lexical_score > 0
+                        and alt.lexical_score > c.lexical_score * 1.15
+                        and alt.snippet != c.snippet
+                    ):
+                        pairs_meta.append((idx, True))
+                        pairs.append([q_str, self._format_rerank_passage(alt)])
+                raw_scores = reranker_service.predict_pair_scores(
+                    pairs, cancel_check=cancel_check, vault_id=vault_id,
+                )
+                if raw_scores is not None:
+                    if len(raw_scores) != len(pairs):
+                        raise ValueError("Reranker score count does not match note-scan candidate count")
+                    best_scores: List[Optional[float]] = [None] * len(pool_for_rerank)
+                    winning_pool = list(pool_for_rerank)
+                    for score, (pool_idx, is_alt) in zip(raw_scores, pairs_meta):
+                        prev = best_scores[pool_idx]
+                        if prev is None or score > prev:
+                            best_scores[pool_idx] = score
+                            if is_alt and pool_for_rerank[pool_idx].alt_lexical_passage is not None:
+                                alt = pool_for_rerank[pool_idx].alt_lexical_passage
+                                alt.rrf_score = pool_for_rerank[pool_idx].rrf_score
+                                alt.hit_count = pool_for_rerank[pool_idx].hit_count
+                                alt.semantic_score = max(alt.semantic_score, pool_for_rerank[pool_idx].semantic_score)
+                                winning_pool[pool_idx] = alt
+                    rerank_scores = [float(s if s is not None else -10.0) for s in best_scores]
+                    candidates = winning_pool
             except SearchPreemptedError:
                 raise
             except Exception as e:

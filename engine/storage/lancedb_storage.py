@@ -12,7 +12,6 @@ logger = logging.getLogger("semantix")
 
 COLLECTION_NAME = "semantix_notes"
 INDEX_SCHEMA_VERSION = 2
-VECTOR_INDEX_MIN_ROWS = 15000
 
 
 class LanceDBStorage:
@@ -443,11 +442,8 @@ class LanceDBStorage:
         return [vid for vid in pc.unique(arrow_tbl.column("vault_id")).to_pylist() if vid]
 
     def ensure_query_indices(self) -> None:
-        """Drop stale legacy text_idx FTS index and build ANN vector index for large vaults (>=15k chunks)."""
+        """Retire the legacy FTS index. Leave existing vector indices untouched."""
         if self.table is None:
-            return
-        total_rows = self.table.count_rows()
-        if total_rows == 0:
             return
         try:
             indices = self.table.list_indices() if hasattr(self.table, "list_indices") else []
@@ -455,23 +451,6 @@ class LanceDBStorage:
             if "fts_tokens_idx" in names and "text_idx" in names and hasattr(self.table, "drop_index"):
                 self.table.drop_index("text_idx")
                 logger.info("Dropped stale legacy FTS index 'text_idx'.")
-
-            has_vector_idx = any(
-                "vector" in str(getattr(idx, "name", "")).lower()
-                or "vector" in str(getattr(idx, "columns", "")).lower()
-                for idx in indices
-            )
-            if total_rows >= VECTOR_INDEX_MIN_ROWS and not has_vector_idx and hasattr(self.table, "create_index"):
-                try:
-                    self.table.create_index(
-                        metric="cosine",
-                        vector_column_name="vector",
-                        index_type="IVF_HNSW_SQ",
-                        replace=False,
-                    )
-                    logger.info("Created IVF_HNSW_SQ vector index for large table (%d rows).", total_rows)
-                except Exception as ann_err:
-                    logger.debug("IVF_HNSW_SQ creation skipped (%s); falling back to exact vector scan.", ann_err)
         except Exception as e:
             logger.warning("Optional query index maintenance skipped: %s", e)
 

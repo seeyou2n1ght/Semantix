@@ -1,6 +1,5 @@
 import numpy as np
 from typing import List, Callable, Any
-from utils.vectors import cosine_similarity
 
 
 def select_by_mmr(

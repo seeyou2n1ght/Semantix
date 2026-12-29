@@ -33,6 +33,10 @@ def test_dense_sliced_multichunk_vectors_match_arrow():
     table = pa.table({'vector': chunks, 'path': ['a', 'b', 'c', 'd']})
     assert recall_rows(table) == table.to_pylist()
     assert recall_rows(table.slice(1, 2)) == table.slice(1, 2).to_pylist()
+    rows = recall_rows(table.slice(1, 2), vector_views=True)
+    assert [r['vector'].tolist() for r in rows] == [[3., 4.], [6., 7.]]
+    assert all(not r['vector'].flags.writeable for r in rows)
+    assert recall_rows(table.slice(0, 0), vector_views=True) == []
 
 
 def test_no_vector_and_empty_schema_preserve_payload():

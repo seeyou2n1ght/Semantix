@@ -1,9 +1,5 @@
 """Retrieval quality tests for v2 dual-passage reranking, adaptive streams, and note scan."""
-import os
-import sys
 from unittest.mock import MagicMock
-
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from services.radar_service import RadarPipeline
 from services.retrieval_service import RetrievalCandidate
@@ -25,7 +21,7 @@ def test_dual_passage_reranking_promotes_lexical_hit_chunk(monkeypatch):
     retrieval.retrieve_candidates.return_value = [primary]
     monkeypatch.setattr(radar.embedding_service, "encode_query", lambda _: [1.0, 0.0])
     # Reranker scores primary low (-2.0) and alt high (+4.5)
-    monkeypatch.setattr(radar.reranker_service, "predict_scores", lambda q, texts: [-2.0, 4.5])
+    monkeypatch.setattr(radar.reranker_service, "predict_scores", lambda q, texts, **kwargs: [-2.0, 4.5])
 
     res = RadarPipeline(retrieval).execute("v", "C++ unique_ptr", query_mode="search")
     assert len(res["related"]) == 1
@@ -123,9 +119,9 @@ def test_note_scan_aggregates_consensus_and_runs_global_mmr(monkeypatch):
         return [a_part2, b_part2, d2]
 
     retrieval.retrieve_candidates.side_effect = fake_retrieve
-    monkeypatch.setattr(radar.embedding_service, "encode", lambda texts: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setattr(radar.embedding_service, "_encode_locked", lambda texts, **kwargs: [[1.0, 0.0] for _ in texts])
 
-    def fake_predict_pairs(pairs):
+    def fake_predict_pairs(pairs, **kwargs):
         calls["rerank"] += 1
         scores = []
         for _q, passage in pairs:

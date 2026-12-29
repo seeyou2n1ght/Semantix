@@ -199,7 +199,7 @@ class VaultGraphService:
 
         if not scores:
             return []
-        return scores.most_common(limit)
+        return sorted(scores.items(), key=lambda hit: (-hit[1], hit[0]))[:limit]
 
 
 vault_graph_service = VaultGraphService()

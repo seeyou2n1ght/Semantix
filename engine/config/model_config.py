@@ -174,10 +174,6 @@ def resolve_model_profile(preferred_device: str = "cpu") -> ModelProfile:
     )
 
 
-def get_embedding_model(preferred_device: str = "cpu") -> str:
-    return resolve_model_profile(preferred_device).embedding_model
-
-
 def get_reranker_model(preferred_device: Optional[str] = None) -> str:
     return resolve_model_profile(preferred_device or "cpu").reranker_model
 

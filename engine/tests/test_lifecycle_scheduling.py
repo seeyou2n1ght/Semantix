@@ -1,15 +1,11 @@
 """Unit tests for backend lifecycle management, trailing debounce scheduling, and fault handling."""
 import json
-import os
-import sys
 import threading
 import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
-
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import main as engine_main
 from services.index_service import IndexService
@@ -212,13 +208,15 @@ def test_embedding_high_priority_query_preempts_batch_microbatches():
 
     emb = EmbeddingService()
     emb._model = object()
+    emb.query_prefix = ""
     emb.active_device = "cpu"
     emb._loading = False
     order = []
     first_chunk_started = threading.Event()
     allow_first_chunk_finish = threading.Event()
 
-    def fake_encode_locked(texts):
+    def fake_encode_locked(texts, *, query=False):
+        assert query == (texts == ["q"])
         tag = "query" if texts == ["q"] else f"batch:{len(texts)}"
         order.append(tag)
         if tag.startswith("batch:") and not first_chunk_started.is_set():
@@ -236,7 +234,7 @@ def test_embedding_high_priority_query_preempts_batch_microbatches():
         batch_done.set()
 
     def run_query():
-        emb.encode(["q"], priority="high")
+        emb.encode_query("q")
         query_done.set()
 
     t_batch = threading.Thread(target=run_batch)

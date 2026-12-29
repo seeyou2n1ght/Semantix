@@ -1,8 +1,4 @@
-import os
-import sys
 from unittest.mock import MagicMock
-
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from services.lexical import (
     query_terms,

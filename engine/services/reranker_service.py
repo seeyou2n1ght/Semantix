@@ -10,12 +10,14 @@ import numpy as np
 import torch
 from sentence_transformers import CrossEncoder
 from services.device_service import device_manager
+from services.cpu_rerank import build_trace, run_trace
 from services.onnx_runtime import (
     get_available_ort_providers,
     load_or_build_reranker_onnx_session,
 )
 from config.model_config import (
     RERANKER_MAX_LENGTH,
+    LEGACY_RERANKER_MODEL,
     cpu_int8_enabled,
     get_cpu_threads,
     get_inference_backend,
@@ -53,7 +55,9 @@ class RerankerService:
         self._loading = False
         self._load_error: Optional[Exception] = None
         self._lock = threading.Lock()
-        self._pair_cache: OrderedDict[Tuple[str, str, str, str], float] = OrderedDict()
+        self._batch_cache: OrderedDict[tuple, Tuple[float, ...]] = OrderedDict()
+        self._cached_pairs = 0
+        self._cpu_trace = None
         self._cache_model_id: int = 0
         self._onnx_session: Optional[Any] = None
         self._tokenizer: Optional[Any] = None
@@ -161,90 +165,74 @@ class RerankerService:
             and isinstance(hf_model, torch.nn.Module)
         )
 
-    def _predict_onnx(
-        self,
-        pairs: List[List[str]],
-        cancel_check: Optional[Callable[[], bool]] = None,
-    ) -> List[float]:
-        """Direct length-bucketed ONNX Runtime CrossEncoder forward with cooperative preemption."""
-        tokenizer = self._tokenizer or getattr(self._model, "tokenizer", None)
-        max_length = self._max_length or getattr(self._model, "max_length", None) or RERANKER_MAX_LENGTH
-        lengths = [len(p[0]) + len(p[1]) for p in pairs]
-        batches = self._build_length_batches(lengths, max_batch_size=8)
+    def clear_score_cache(self) -> None:
+        """Called under the inference lock or while the service is quiescent."""
+        self._batch_cache.clear()
+        self._cached_pairs = 0
+
+    def _score_batch(self, pairs: List[List[str]]) -> List[float]:
+        """Score one already bucketed batch, preserving raw logits."""
+        if self._onnx_session is not None:
+            enc = self._tokenizer(
+                [q for q, _ in pairs], [t for _, t in pairs],
+                padding=True, truncation=True, max_length=self._max_length, return_tensors="np",
+            )
+            inputs = {k: np.asarray(enc[k], dtype=np.int64) for k in ("input_ids", "attention_mask")}
+            return self._onnx_session.run(None, inputs)[0].reshape(-1).tolist()
+
+        if self._can_use_direct_forward():
+            hf_model = self._model.model
+            dev = torch.device(self.active_device or "cpu")
+            with torch.inference_mode():
+                enc = self._model.tokenizer(
+                    [q for q, _ in pairs], [t for _, t in pairs],
+                    padding=True, pad_to_multiple_of=8 if dev.type == "cuda" else None,
+                    truncation=True, max_length=self._max_length, return_tensors="pt",
+                )
+                if dev.type != "cpu":
+                    enc = {k: v.to(dev, non_blocking=dev.type == "cuda") for k, v in enc.items()}
+                if (self._cpu_trace is not None and dev.type == "cpu"
+                        and enc.keys() == {"input_ids", "attention_mask"} and not bool(enc["attention_mask"].all())):
+                    try:
+                        logits = run_trace(self._cpu_trace, enc["input_ids"], enc["attention_mask"])
+                        return logits.float().reshape(-1).tolist()
+                    except Exception as exc:
+                        self._cpu_trace = None
+                        logger.warning("CPU rerank replay failed (%s), retrying eagerly", type(exc).__name__)
+                return hf_model(**enc).logits.float().reshape(-1).cpu().tolist()
+
+        # CrossEncoder's default sigmoid would apply the ranking normalizer twice.
+        raw = self._model.predict(pairs, activation_fn=torch.nn.Identity())
+        return [float(score) for score in raw]
+
+    def _score_batches(self, pairs, cancel_check, vault_id: str) -> List[float]:
+        # Dynamic quantization and FP16 kernels can depend on batch peers and padding.
+        # Plan first, then reuse only entire ordered batches. Never rebucket misses.
+        cuda = (self.active_device or "").startswith("cuda") and self._can_use_direct_forward()
+        batches = self._build_length_batches(
+            [len(q) + len(t) for q, t in pairs], max_batch_size=32 if cuda else 8,
+            max_pad_ratio=1.8 if cuda else 0.0,
+        )
         out = [0.0] * len(pairs)
-        for idxs in batches:
+        for indices in batches:
             if cancel_check is not None and cancel_check():
                 raise SearchPreemptedError("Rerank preempted by newer search request")
-            enc = tokenizer(
-                [pairs[i][0] for i in idxs],
-                [pairs[i][1] for i in idxs],
-                padding=True,
-                truncation=True,
-                max_length=max_length,
-                return_tensors="np",
-            )
-            logits = self._onnx_session.run(
-                None,
-                {
-                    "input_ids": enc["input_ids"].astype(np.int64),
-                    "attention_mask": enc["attention_mask"].astype(np.int64),
-                },
-            )[0].reshape(-1).tolist()
-            if isinstance(logits, float):
-                logits = [logits]
-            for orig_i, val in zip(idxs, logits):
-                out[orig_i] = float(val)
-        return out
-
-    def _predict_direct(
-        self,
-        pairs: List[List[str]],
-        cancel_check: Optional[Callable[[], bool]] = None,
-    ) -> List[float]:
-        """Direct length-bucketed CrossEncoder forward under torch.inference_mode."""
-        hf_model = self._model.model
-        tokenizer = self._model.tokenizer
-        max_length = getattr(self._model, "max_length", None) or RERANKER_MAX_LENGTH
-        try:
-            dev = next(hf_model.parameters()).device
-        except StopIteration:
-            dev = torch.device(self.active_device or "cpu")
-        is_cuda = dev.type == "cuda"
-
-        lengths = [len(p[0]) + len(p[1]) for p in pairs]
-        if is_cuda:
-            # Single-launch up to 32 pairs on GPU; split only on extreme length skew (>1.8x)
-            batches = self._build_length_batches(
-                lengths, max_batch_size=32, max_pad_ratio=1.8, min_split_batch=8
-            )
-            pad_mult: Optional[int] = 8
-        else:
-            batches = self._build_length_batches(lengths, max_batch_size=8)
-            pad_mult = None
-
-        out = [0.0] * len(pairs)
-        with torch.inference_mode():
-            for idxs in batches:
-                if cancel_check is not None and cancel_check():
-                    raise SearchPreemptedError("Rerank preempted by newer search request")
-                enc = tokenizer(
-                    [pairs[i][0] for i in idxs],
-                    [pairs[i][1] for i in idxs],
-                    padding=True,
-                    pad_to_multiple_of=pad_mult,
-                    truncation=True,
-                    max_length=max_length,
-                    return_tensors="pt",
-                )
-                if is_cuda:
-                    enc = {k: v.to(dev, non_blocking=True) for k, v in enc.items()}
-                elif dev.type != "cpu":
-                    enc = {k: v.to(dev) for k, v in enc.items()}
-                logits = hf_model(**enc).logits.squeeze(-1).float().cpu().tolist()
-                if isinstance(logits, float):
-                    logits = [logits]
-                for orig_i, val in zip(idxs, logits):
-                    out[orig_i] = float(val)
+            batch = [pairs[i] for i in indices]
+            key = (vault_id, self.model_name, self.precision, tuple((q, t) for q, t in batch))
+            scores = self._batch_cache.get(key)
+            if scores is None:
+                scores = tuple(self._score_batch(batch))
+                if len(scores) != len(batch):
+                    raise ValueError("Reranker returned a misaligned batch")
+                self._batch_cache[key] = scores
+                self._cached_pairs += len(scores)
+                while self._cached_pairs > RERANK_PAIR_CACHE_MAX:
+                    _, removed = self._batch_cache.popitem(last=False)
+                    self._cached_pairs -= len(removed)
+            else:
+                self._batch_cache.move_to_end(key)
+            for i, score in zip(indices, scores):
+                out[i] = score
         return out
 
     def start_loading_if_cached(self) -> bool:
@@ -351,6 +339,10 @@ class RerankerService:
                 if onnx_session is None and self._try_apply_cpu_ffn_int8(loaded_model):
                     precision = "int8_ffn"
 
+            self._cpu_trace = None
+            if (precision == "int8_ffn" and self.model_name == LEGACY_RERANKER_MODEL
+                    and os.getenv("SEMANTIX_CPU_TRACE", "1").strip().lower() not in {"0", "false", "no", "off"}):
+                self._cpu_trace = build_trace(hf_inner)
             tokenizer = getattr(loaded_model, "tokenizer", None)
             max_length = getattr(loaded_model, "max_length", None) or RERANKER_MAX_LENGTH
             self._tokenizer = tokenizer
@@ -368,7 +360,7 @@ class RerankerService:
                 self._cache_model_id = id(loaded_model)
             self.active_device = active_dev
             self.precision = precision
-            self._pair_cache.clear()
+            self.clear_score_cache()
             self._load_error = None
             self.last_used_at = time.time()
             logger.info(
@@ -379,6 +371,7 @@ class RerankerService:
             )
         except Exception as e:
             self._model = None
+            self._cpu_trace = None
             self.active_device = None
             self.precision = "fp32"
             self._load_error = e
@@ -412,12 +405,13 @@ class RerankerService:
             if self.last_used_at <= 0 or (time.time() - self.last_used_at) < idle_seconds:
                 return False
             prev_dev = self.active_device
+            self._cpu_trace = None
             self._model = None
             self._onnx_session = None
             self._tokenizer = None
             self.active_device = None
             self.precision = "fp32"
-            self._pair_cache.clear()
+            self.clear_score_cache()
             self._cache_model_id = 0
             gc.collect()
             if prev_dev and prev_dev.startswith("cuda") and torch.cuda.is_available():
@@ -435,16 +429,18 @@ class RerankerService:
         query: str,
         texts: List[str],
         cancel_check: Optional[Callable[[], bool]] = None,
+        *, vault_id: str = "",
     ) -> Optional[List[float]]:
         """批量预测相关性原始 logits。带运行时 OOM 与计算异常自动降级回退。"""
         if not texts:
             return []
-        return self.predict_pair_scores([[query, text] for text in texts], cancel_check=cancel_check)
+        return self.predict_pair_scores([[query, text] for text in texts], cancel_check=cancel_check, vault_id=vault_id)
 
     def predict_pair_scores(
         self,
         pairs: List[List[str]],
         cancel_check: Optional[Callable[[], bool]] = None,
+        *, vault_id: str = "",
     ) -> Optional[List[float]]:
         """批量预测任意 (query, passage) 对的相关性原始 logits。带运行时 OOM 与计算异常自动降级回退。"""
         if not pairs:
@@ -465,48 +461,12 @@ class RerankerService:
             active_handle = self._onnx_session if self._onnx_session is not None else self._model
             model_id = id(active_handle)
             if self._cache_model_id != model_id:
-                self._pair_cache.clear()
+                self._cpu_trace = None
+                self.clear_score_cache()
                 self._cache_model_id = model_id
 
-            results: List[Optional[float]] = [None] * len(pairs)
-            missing_indices: List[int] = []
-            missing_pairs: List[List[str]] = []
-            for idx, pair in enumerate(pairs):
-                key = (self.model_name, self.precision, pair[0], pair[1])
-                cached_score = self._pair_cache.get(key)
-                if cached_score is not None:
-                    self._pair_cache.move_to_end(key)
-                    results[idx] = cached_score
-                else:
-                    missing_indices.append(idx)
-                    missing_pairs.append(pair)
-
-            if not missing_pairs:
-                return [float(s) for s in results]  # type: ignore[arg-type]
-
-            use_direct = self._can_use_direct_forward()
-            batch_size = 8
-            computed: Optional[List[float]] = None
-            full_recompute = False
             try:
-                if self._onnx_session is not None and (self._tokenizer is not None or getattr(self._model, "tokenizer", None) is not None):
-                    computed = self._predict_onnx(missing_pairs, cancel_check=cancel_check)
-                elif use_direct:
-                    computed = self._predict_direct(missing_pairs, cancel_check=cancel_check)
-                else:
-                    # CrossEncoder defaults to Sigmoid for a single label. The ranking
-                    # normalizer owns that conversion, so both inference paths need logits.
-                    try:
-                        raw_scores = self._model.predict(
-                            missing_pairs,
-                            activation_fn=torch.nn.Identity(),
-                            batch_size=batch_size,
-                            show_progress_bar=False,
-                        )
-                    except TypeError:
-                        # Compatible with minimal test doubles implementing predict(pairs, activation_fn=...)
-                        raw_scores = self._model.predict(missing_pairs, activation_fn=torch.nn.Identity())
-                    computed = [float(s) for s in raw_scores]
+                return self._score_batches(pairs, cancel_check, vault_id)
             except SearchPreemptedError:
                 raise
             except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
@@ -525,52 +485,23 @@ class RerankerService:
                                 self._model.model = self._model.model.float()
                         self.active_device = "cpu"
                         self.precision = "fp32"
-                        self._pair_cache.clear()
+                        self.clear_score_cache()
                         device_manager.mark_fallback("reranker", f"Runtime inference failure: {e}")
-                        full_recompute = True
-                        if use_direct:
-                            computed = self._predict_direct(pairs, cancel_check=cancel_check)
-                        else:
-                            try:
-                                raw_scores = self._model.predict(
-                                    pairs,
-                                    activation_fn=torch.nn.Identity(),
-                                    batch_size=8,
-                                    show_progress_bar=False,
-                                )
-                            except TypeError:
-                                raw_scores = self._model.predict(pairs, activation_fn=torch.nn.Identity())
-                            computed = [float(s) for s in raw_scores]
+                        return self._score_batches(pairs, cancel_check, vault_id)
+                    except SearchPreemptedError:
+                        raise
                     except Exception as cpu_error:
                         e = cpu_error
-                        computed = None
-                else:
-                    computed = None
-
-                if computed is None:
-                    self._load_error = e
-                    self._model = None
-                    self.active_device = None
-                    self.precision = "fp32"
-                    self._pair_cache.clear()
-                    self._cache_model_id = 0
-                    logger.error("Reranker inference unavailable: %s", e)
-                    return None
-
-            target_indices = list(range(len(pairs))) if full_recompute else missing_indices
-            target_pairs = pairs if full_recompute else missing_pairs
-            if len(computed) != len(target_pairs):
-                return computed
-
-            for idx, pair, score in zip(target_indices, target_pairs, computed):
-                results[idx] = score
-                key = (self.model_name, self.precision, pair[0], pair[1])
-                self._pair_cache[key] = score
-                self._pair_cache.move_to_end(key)
-                while len(self._pair_cache) > RERANK_PAIR_CACHE_MAX:
-                    self._pair_cache.popitem(last=False)
-
-            return [float(s) for s in results]  # type: ignore[arg-type]
+                self._load_error = e
+                self._cpu_trace = None
+                self._model = None
+                self._onnx_session = None
+                self.active_device = None
+                self.precision = "fp32"
+                self.clear_score_cache()
+                self._cache_model_id = 0
+                logger.error("Reranker inference unavailable: %s", e)
+                return None
 
 
 # 默认单例

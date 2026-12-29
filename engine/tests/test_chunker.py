@@ -1,9 +1,4 @@
-import pytest
 import time
-import os
-import sys
-
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils.chunker import split_into_chunks
 
@@ -106,15 +101,10 @@ class StorageEngine:
 
     t0 = time.perf_counter()
     iterations = 50
-    total_chunks = 0
     for _ in range(iterations):
-        res = split_into_chunks(sample, max_child_length=400)
-        total_chunks += len(res)
-    duration = time.perf_counter() - t0
-
-    avg_ms = (duration / iterations) * 1000
-    print(f"\nChunker Benchmark: {iterations} iterations on 6000-char doc took {duration:.3f}s (avg: {avg_ms:.2f}ms/doc)")
-    # 验证平均单篇耗时小于 2.0ms（相比旧版 30ms 提升 15 倍以上）
+        chunks = split_into_chunks(sample, max_child_length=400)
+    avg_ms = (time.perf_counter() - t0) * 1000 / iterations
+    assert len(chunks) > 1
     assert avg_ms < 5.0
 
 
@@ -134,8 +124,3 @@ def test_chunker_sliding_window_snaps_to_line_or_sentence_boundary():
     joined = "\n".join(c for _, c, _, _ in chunks)
     assert "返工率" in joined
     assert "合规与一致性" in joined
-
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-s"])

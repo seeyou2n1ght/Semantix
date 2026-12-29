@@ -491,7 +491,7 @@ def request_clear_index(vault_id: Optional[str] = None):
     }
 
     scope = f"vault '{clean_vault_id}'"
-    logger.warning("Clear index requested for %s. Token: %s...", scope, token[:8])
+    logger.warning("Clear index requested for %s.", scope)
 
     return {
         "status": "confirmation_required",
@@ -537,9 +537,8 @@ def confirm_clear_index(request: ClearIndexConfirmRequest):
     scope = f"vault '{clean_vault_id}'"
 
     logger.warning(
-        "Index cleared: %s by token %s... at %s",
+        "Index cleared: %s at %s",
         scope,
-        confirmation_token[:8],
         datetime.now(),
     )
 
@@ -572,10 +571,9 @@ def request_recreate_schema():
         "expires_at": datetime.now() + timedelta(minutes=5),
     }
     logger.warning(
-        "Schema recreation requested (target_dim=%d, affected_vaults=%d). Token: %s...",
+        "Schema recreation requested (target_dim=%d, affected_vaults=%d).",
         embedding_service.configured_dim,
         len(affected_vaults),
-        token[:8],
     )
     return {
         "status": "confirmation_required",
@@ -609,9 +607,8 @@ def confirm_recreate_schema(request: RecreateSchemaConfirmRequest):
     storage.recreate_table_for_dim(target_dim)
     METRICS["db_size_bytes"] = storage.get_storage_metrics()
     logger.warning(
-        "Schema recreated for dim=%d by token %s... at %s",
+        "Schema recreated for dim=%d at %s",
         target_dim,
-        request.confirmation_token[:8],
         datetime.now(),
     )
     return {
@@ -657,10 +654,7 @@ def radar_search(request: RadarSearchRequest):
     )
 
     try:
-        try:
-            radar_result = radar_pipeline.execute(**execute_kwargs, cancel_check=cancel_check)
-        except TypeError:
-            radar_result = radar_pipeline.execute(**execute_kwargs)
+        radar_result = radar_pipeline.execute(**execute_kwargs, cancel_check=cancel_check)
     except SearchPreemptedError:
         logger.debug("Radar search [%s] preempted by newer request.", request.context_id)
         return RadarSearchResponse(
@@ -782,10 +776,7 @@ def note_scan_search(request: NoteScanRequest):
         suppressed_display_terms=request.suppressed_display_terms,
     )
     try:
-        try:
-            scan_result = radar_pipeline.execute_note_scan(**scan_kwargs, cancel_check=cancel_check)
-        except TypeError:
-            scan_result = radar_pipeline.execute_note_scan(**scan_kwargs)
+        scan_result = radar_pipeline.execute_note_scan(**scan_kwargs, cancel_check=cancel_check)
     except SearchPreemptedError:
         logger.debug("Note scan [%s] preempted by newer request.", request.context_id)
         return RadarSearchResponse(

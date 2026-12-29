@@ -1,13 +1,9 @@
 import pytest
-import os
-import sys
-
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fastapi.testclient import TestClient
 from main import app
 from services.ranking.normalizer import ScoreNormalizer
-from services.ranking.mmr import select_by_mmr, cosine_similarity
+from services.ranking.mmr import select_by_mmr
 from services.ranking.features import CandidateFeatures
 from services.retrieval_service import RetrievalCandidate
 from services.ranking.related import RelatedRanker
@@ -406,7 +402,7 @@ def test_bm25_floor_focus_rerank_floor_fast_cross_lingual_and_stream_single_reca
     alt = RetrievalCandidate("a.md", "A", "alt lexical match", [1.0, 0.0], 0.30, 20.0, 1, [], [], "a.md")
     main_c = RetrievalCandidate("a.md", "A", "main semantic match", [1.0, 0.0], 0.82, 2.0, 0, [], [], "a.md", alt_lexical_passage=alt)
     pipe = RadarPipeline(MagicMock())
-    monkeypatch.setattr(radar_mod.reranker_service, "predict_scores", lambda q, texts, cancel_check=None: [0.1, 2.5])
+    monkeypatch.setattr(radar_mod.reranker_service, "predict_scores", lambda q, texts, **kwargs: [0.1, 2.5])
     scores, winning = pipe._run_rerank_with_dual_passage("query", [main_c], dual_passage_limit=4)
     assert scores == [2.5]
     assert winning[0].matched_chunk_index == 1
@@ -418,14 +414,8 @@ def test_bm25_floor_focus_rerank_floor_fast_cross_lingual_and_stream_single_reca
         RetrievalCandidate("hit.md", "Hit", "relevant text", [1.0, 0.0], 0.80, 10.0, 0, [], [], "hit.md")
     ]
     monkeypatch.setattr(radar_mod.embedding_service, "encode_query", lambda q: [1.0, 0.0])
-    monkeypatch.setattr(radar_mod.reranker_service, "predict_scores", lambda q, texts, cancel_check=None: [1.5])
+    monkeypatch.setattr(radar_mod.reranker_service, "predict_scores", lambda q, texts, **kwargs: [1.5])
     stream_pipe = RadarPipeline(mock_rsvc)
     events = list(stream_pipe.execute_stream(vault_id="v1", query_text="relevant", ranking_mode="balanced", query_mode="search"))
     assert [e["stage"] for e in events] == ["recall", "final"]
     assert mock_rsvc.retrieve_candidates.call_count == 1
-
-
-if __name__ == "__main__":
-    pytest.main([__file__])
-
-

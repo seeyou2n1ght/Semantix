@@ -1,9 +1,5 @@
 """Token contract tests: technical symbols, single ASCII tokens, and Vault IDF stats."""
-import os
-import sys
 from unittest.mock import MagicMock
-
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from services.index_service import IndexService
 from services.lexical import (

@@ -1,13 +1,17 @@
 """Model selection and truthful availability without model downloads."""
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from types import SimpleNamespace
+
 import pytest
-from config.model_config import DEFAULT_RERANKER_MODEL, LEGACY_RERANKER_MODEL, RERANKER_MAX_LENGTH, DEFAULT_RERANKER_REVISION, get_reranker_model
+
+from config.model_config import (
+    DEFAULT_RERANKER_MODEL,
+    DEFAULT_RERANKER_REVISION,
+    LEGACY_RERANKER_MODEL,
+    RERANKER_MAX_LENGTH,
+    get_reranker_model,
+)
+from services import reranker_service as reranking
 from services.reranker_service import RerankerService
-import importlib
-reranking = importlib.import_module("services.reranker_service")
 
 
 def test_explicit_model_selection(monkeypatch):
@@ -106,19 +110,29 @@ def test_auto_profile_and_default_reranker_never_leak_v2_m3_on_cpu_or_mps(monkey
     monkeypatch.delenv("SEMANTIX_EMBEDDING_MODEL", raising=False)
     monkeypatch.delenv("SEMANTIX_RERANKER_MODEL", raising=False)
 
+    monkeypatch.delenv("SEMANTIX_USE_FP16", raising=False)
     for non_cuda in ("cpu", "mps", ""):
         prof = resolve_model_profile(non_cuda)
         assert prof.name == "cpu_light"
         assert prof.embedding_model == CPU_LIGHT_EMBEDDING_MODEL
         assert prof.reranker_model == LEGACY_RERANKER_MODEL
+        assert prof.embedding_dim == 512
+        assert prof.use_fp16_on_gpu is False
 
     cuda_prof = resolve_model_profile("cuda")
     assert cuda_prof.name == "gpu_m3"
     assert cuda_prof.embedding_model == GPU_M3_EMBEDDING_MODEL
     assert cuda_prof.reranker_model == DEFAULT_RERANKER_MODEL
+    assert cuda_prof.embedding_dim == 1024
+    assert cuda_prof.use_fp16_on_gpu is True
 
     # Default (no device argument) stays conservative on CPU light reranker
     assert get_reranker_model() == LEGACY_RERANKER_MODEL
+
+    monkeypatch.setenv("SEMANTIX_MODEL_PROFILE", "cpu_light")
+    forced_cpu = resolve_model_profile("cuda")
+    assert forced_cpu.name == "cpu_light"
+    assert forced_cpu.embedding_dim == 512
 
 
 def test_start_loading_if_cached_defers_missing_model_and_refreshes_profile(monkeypatch):

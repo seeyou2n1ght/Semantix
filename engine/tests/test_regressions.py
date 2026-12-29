@@ -1,13 +1,10 @@
 """Regression tests for storage maintenance, schema recovery, lexical IDF, indexing isolation, and note-scan."""
 import os
-import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
 from fastapi.testclient import TestClient
-
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from services.embedding_service import EmbeddingService
 from services.index_service import IndexService
@@ -134,6 +131,24 @@ def test_embedding_service_query_cache_and_batch_queries():
     assert len(batch) == 3
     assert len(encode_calls) == 2
     assert encode_calls[1] == ["second query", "third query"]
+
+
+def test_gpu_embedding_cache_keeps_whole_batch_context(monkeypatch):
+    svc = EmbeddingService()
+    svc.active_device = "cuda"
+    svc.query_prefix = ""
+    infer = MagicMock(side_effect=lambda texts, **kw: [[len(texts), i] for i in range(len(texts))])
+    monkeypatch.setattr(svc, "_encode_locked", infer)
+    assert svc.encode_query("q") == [1, 0]
+    expected = [[3, 0], [3, 1], [3, 2]]
+    assert svc.encode_queries(["q", "r", "q"]) == expected
+    assert svc.encode_query("r") == [1, 0]
+    assert svc.encode_queries(["q", "r", "q"]) == expected
+    assert infer.call_count == 3
+    svc._query_cache.popitem()
+    assert svc.encode_queries(["q", "r", "q"]) == expected
+    assert infer.call_count == 4
+    assert infer.call_args.args[0] == ["q", "r", "q"]
 
 
 def test_optimize_database_does_not_bloat_on_repeated_runs(tmp_path):
@@ -329,11 +344,11 @@ def test_note_scan_runs_single_unified_rerank_across_many_parts(monkeypatch):
         return cands
 
     retrieval.retrieve_candidates.side_effect = fake_retrieve
-    monkeypatch.setattr(radar.embedding_service, "encode", lambda texts: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setattr(radar.embedding_service, "_encode_locked", lambda texts, **kwargs: [[1.0, 0.0] for _ in texts])
 
     rerank_calls = {"count": 0, "pairs": 0}
 
-    def fake_predict_pairs(pairs):
+    def fake_predict_pairs(pairs, **kwargs):
         rerank_calls["count"] += 1
         rerank_calls["pairs"] = len(pairs)
         return [2.0 if "shared" in p[1] or "local" in p[1] else 0.4 for p in pairs]

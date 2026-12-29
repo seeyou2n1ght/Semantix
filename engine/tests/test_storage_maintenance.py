@@ -1,8 +1,4 @@
-import os
-import sys
 from types import SimpleNamespace
-
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from services.index_service import IndexService
 from storage.lancedb_storage import LanceDBStorage

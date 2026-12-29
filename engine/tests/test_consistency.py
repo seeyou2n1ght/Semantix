@@ -1,18 +1,11 @@
 import pytest
-import os
-import sys
-from typing import List, Dict, Any
 from datetime import timedelta
 from unittest.mock import MagicMock
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 from services.retrieval_service import RetrievalService, RetrievalCandidate
-from services.ranking.features import FeatureBuilder, CandidateFeatures
+from services.ranking.features import FeatureBuilder
 from services.ranking.discover import DiscoverRanker
-from services.ranking.labels import LabelResolver
 from services.index_service import IndexService
-from config import ranking_config
 
 
 def test_empty_batch_document_removes_only_its_vault(tmp_path, monkeypatch):

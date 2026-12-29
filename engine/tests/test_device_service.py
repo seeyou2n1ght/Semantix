@@ -1,12 +1,6 @@
-import os
-import sys
-import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-import torch
 from services.device_service import DeviceManager
 from main import app
 
