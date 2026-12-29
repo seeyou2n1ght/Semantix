@@ -922,6 +922,12 @@
     font-weight: 600;
 }
 
+.semantix-engine-update summary {
+    cursor: pointer;
+    color: var(--text-accent);
+}
+
+.semantix-engine-update,
 .semantix-rebuild-warning {
     margin-top: 6px;
     padding: 8px 10px;

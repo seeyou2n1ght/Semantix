@@ -71,3 +71,7 @@ Explicit searches and writing suggestions have different relevance thresholds. A
 - Reusing individual scores can change dynamic INT8 batch composition and reorder results. Cache complete ordered batches per vault. Separate CUDA single-query vectors from batched vectors because padding can change rounding. This reduces cache reuse across different requests.
 - CUDA graph replay is limited to frequent padded single-query lengths on compatible FP16 BGE-M3 models. Cap the number of shapes to bound memory use. For the oneDNN INT8 base reranker, trace the padded encoder at load time. Both paths check equality before use and fall back to ordinary inference on failure. Initial capture and tracing take extra time.
 - Keep model precision, candidate limits and score thresholds unchanged. Check response digests per query because mean quality scores can hide rank changes.
+
+## ADR-0020  Share a release number and recommend engine updates separately
+
+The plugin and engine are installed independently. Comparing their release numbers directly would prompt an engine update after every UI change. Instead, mark releases with relevant engine changes in the [release script](RELEASE.md). Compare the running engine's numeric version from `/health` with that recommendation locally. The reminder is advisory. Engine readiness, feature support and index compatibility still follow health, capabilities and schema checks.

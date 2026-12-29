@@ -2,13 +2,23 @@
 
 ## Prepare a version
 
-Start from a clean working tree. The [version script](../version-bump.mjs) reads `package.json` and updates the plugin, lockfiles, engine version, smoke test and version markers in both readmes. Choose `patch`, `minor`, `major` or an explicit numeric version.
+The plugin and Python engine share one release number. Users install them separately. The plugin recommends an update only when the running engine is older than [`RECOMMENDED_ENGINE_VERSION`](../src/core/engine-version.ts). The reminder does not block use.
 
-```powershell
-npm run version -- patch
-```
+### Choose the engine recommendation
 
-Review the changes, including installation instructions and [project status](PROGRESS.md). The script updates version markers only. Check the descriptions of any new defaults, limitations and migration steps separately.
+Start from a clean working tree. Review the changes since the previous release and run **one** command from the repository root. Replace `patch` with `minor`, `major` or an explicit `x.y.z` as needed.
+
+| Changes in this release | Command | Recommended engine |
+| --- | --- | --- |
+| Plugin UI or behavior only, docs, tests or version metadata | `npm run version -- patch` | Keep the previous recommendation |
+| Engine improvements or fixes users should install, including releases that also change the plugin | `npm run version -- patch --engine` | Advance to the new product version |
+
+For example, if `0.19.3` improved retrieval and `0.19.4` only changed the sidebar, the `0.19.4` plugin still recommends updating engines older than `0.19.3`. An engine running `0.19.3` gets no reminder.
+
+### Review the version changes
+
+- Check the `Recommended engine` value printed by the [version script](../version-bump.mjs) against the table above. The script relies on the maintainer to choose `--engine`. Both commands update the plugin and engine version markers, lockfiles, smoke test and both readmes.
+- Review installation instructions, defaults, migration steps and [project status](PROGRESS.md) separately. For an engine update, explain what users gain and how to update and restart the engine in the release notes.
 
 ## Verify locally
 
@@ -17,6 +27,8 @@ npm run check
 npm run engine:sync
 npm run engine:test
 ```
+
+`npm run check` includes `check:release`. It verifies that the recommended engine version appears in `versions.json` and does not exceed the product version. It cannot detect a missed `--engine` flag.
 
 Resolve failures and warnings before release. For model, chunking or ranking changes, run the [retrieval benchmarks](../benchmarks/README.md) with cached models. Record which devices were tested.
 

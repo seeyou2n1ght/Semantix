@@ -49,6 +49,11 @@ export default {
 
     // 顶部状态看板
     STATUS_BANNER_READY: "已就绪",
+    ENGINE_UPDATE_AVAILABLE: "引擎有可用更新，当前运行 v{{current}}。",
+    ENGINE_UPDATE_HOW: "查看更新方法",
+    ENGINE_UPDATE_LOCAL: "停止引擎，将 engine/ 源码更新到与插件相同的版本，保留索引和模型。在 engine/ 目录运行 uv sync --locked（CUDA 用户加 --extra gpu），再启动引擎并点击「检查连接」。",
+    ENGINE_UPDATE_REMOTE: "请联系管理员更新并重启远程引擎，然后点击「检查连接」。",
+    ENGINE_UPDATE_RELEASE: "在 GitHub 查看此版本的源码",
     STATUS_RERANKER_DEGRADED: "检索可用，重排质量已降级",
     CONNECTION_CHECK_FAILED: "连接检查失败，请查看引擎状态后重试",
     STATUS_BANNER_INDEXING: "正在构建索引",
@@ -151,6 +156,7 @@ export default {
     PROGRESS_LABEL_SYNC: "正在增量同步",
     NOTICE_RECOVERED: "后端连接已恢复",
     NOTICE_HEALTHY: "后端连接正常",
+    NOTICE_ENGINE_UPDATE: "建议将 Semantix 引擎从 v{{current}} 更新至 v{{target}}。更新方法见设置 → Semantix。",
     NOTICE_DISCONNECTED: "后端连接中断",
     NOTICE_NO_FULL_INDEX: "Semantix: 当前没有正在进行的全量索引。",
     NOTICE_CANCEL_INDEX_REQUESTED: "Semantix: 已请求取消全量索引，当前批次完成后停止。",

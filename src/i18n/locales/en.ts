@@ -49,6 +49,11 @@ export default {
 
     // Status Banner
     STATUS_BANNER_READY: "Ready",
+    ENGINE_UPDATE_AVAILABLE: "Engine update available. You’re running v{{current}}.",
+    ENGINE_UPDATE_HOW: "How to update",
+    ENGINE_UPDATE_LOCAL: "Stop the engine and update the engine/ source to match the plugin release. Keep your index and models. Run uv sync --locked in engine/ (add --extra gpu for CUDA), restart the engine, then select Check connection.",
+    ENGINE_UPDATE_REMOTE: "Ask the administrator to update and restart the remote engine, then select Check connection.",
+    ENGINE_UPDATE_RELEASE: "View release source on GitHub",
     STATUS_RERANKER_DEGRADED: "Search is available with reduced reranking quality",
     CONNECTION_CHECK_FAILED: "Connection check failed. Check the engine status and retry.",
     STATUS_BANNER_INDEXING: "Indexing in progress",
@@ -151,6 +156,7 @@ export default {
     PROGRESS_LABEL_SYNC: "Syncing index",
     NOTICE_RECOVERED: "Backend connection recovered",
     NOTICE_HEALTHY: "Backend connection is healthy",
+    NOTICE_ENGINE_UPDATE: "We recommend updating the Semantix engine from v{{current}} to v{{target}}. See Settings → Semantix for instructions.",
     NOTICE_DISCONNECTED: "Backend connection lost",
     NOTICE_NO_FULL_INDEX: "Semantix: No full indexing is currently running.",
     NOTICE_CANCEL_INDEX_REQUESTED: "Semantix: Cancellation requested; will stop after the current batch.",

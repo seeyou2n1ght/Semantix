@@ -46,6 +46,12 @@ Plugin packages contain only the Obsidian files. If you use a private remote eng
 
 Open **Settings → Semantix**. For a plugin-managed engine, enter the full path to `engine/` and enable automatic startup. For a remote engine, enter the address and token. Once the engine is ready, the plugin checks the existing index and updates it in the background.
 
+### Update the engine
+
+The plugin and engine share a release number and are installed separately. The plugin reads the running engine version on connection. If it falls below the recommended release, you get one reminder per plugin session. Plugin-only releases keep the previous recommendation. The reminder does not block use or install anything.
+
+Open **Settings → Semantix → How to update**. For a remote engine, ask the administrator to update and restart it. For a local engine, stop it, preserve your index, models and local configuration, and update the `engine/` source to the plugin's release. Sync dependencies as above and start the engine again. Select **Check connection** or wait for the next automatic check. The reminder clears once the engine meets the recommendation.
+
 ## Models and storage
 
 | Automatic selection | Profile | Embedding model | Reranker |

@@ -11,7 +11,9 @@ const paths = {
 	versions: join(rootDir, "versions.json"),
 	readme: join(rootDir, "README.md"),
 	readmeZh: join(rootDir, "README.zh-CN.md"),
+	engineRecommendation: join(rootDir, "src/core/engine-version.ts"),
 };
+const recommendationPattern = /^(export const RECOMMENDED_ENGINE_VERSION = ')(\d+\.\d+\.\d+)(';)$/m;
 const engineVersionFiles = [
 	[join(rootDir, "engine/pyproject.toml"), /^(version = ")([^"]+)(")/m],
 	[join(rootDir, "engine/uv.lock"), /^(name = "semantix-engine"\r?\nversion = ")([^"]+)(")/m],
@@ -29,6 +31,10 @@ function checkRelease() {
 	const readme = readFileSync(paths.readme, "utf8");
 	const readmeZh = readFileSync(paths.readmeZh, "utf8");
 	const errors = [];
+	const recommended = readFileSync(paths.engineRecommendation, "utf8").match(recommendationPattern)?.[2];
+	if (!recommended || !Object.hasOwn(versions, recommended) || recommended.localeCompare(pkg.version, "en", { numeric: true }) > 0) {
+		errors.push("Recommended engine version must be a known release at or below the product version");
+	}
 
 	for (const field of ["id", "name", "version", "minAppVersion", "description", "author"]) {
 		if (typeof manifest[field] !== "string" || !manifest[field]) errors.push(`manifest.json has invalid ${field}`);
@@ -74,11 +80,15 @@ if (action === "--self-test") {
 }
 
 const pkg = readJson(paths.package);
-if (!/^(patch|minor|major|\d+\.\d+\.\d+)$/.test(action ?? "")) {
-	throw new Error("Usage: npm run version -- patch|minor|major|x.y.z");
+const updateEngine = process.argv[3] === "--engine";
+if (!/^(patch|minor|major|\d+\.\d+\.\d+)$/.test(action ?? "") || process.argv.length !== (updateEngine ? 4 : 3)) {
+	throw new Error("Usage: npm run version -- patch|minor|major|x.y.z [--engine]");
 }
 
 const targetVersion = nextVersion(pkg.version, action);
+const recommendation = readFileSync(paths.engineRecommendation, "utf8");
+const previous = recommendation.match(recommendationPattern)?.[2];
+if (!previous) throw new Error("Recommended engine version marker not found");
 
 const lock = readJson(paths.lock);
 const manifest = readJson(paths.manifest);
@@ -110,4 +120,8 @@ writeFileSync(paths.readmeZh, readmeZh.replace(readmeZhPattern, (_match, prefix,
 for (const [path, pattern, content] of engineContents) {
 	writeFileSync(path, content.replace(pattern, (_match, prefix, _old, suffix) => `${prefix}${targetVersion}${suffix}`));
 }
-console.log(`Updated release version to ${targetVersion}.`);
+if (updateEngine) {
+	writeFileSync(paths.engineRecommendation, recommendation.replace(recommendationPattern,
+		(_match, prefix, _old, suffix) => prefix + targetVersion + suffix));
+}
+console.log(`Updated release version to ${targetVersion}. Recommended engine: ${updateEngine ? targetVersion : previous}.`);

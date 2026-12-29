@@ -1,5 +1,6 @@
 import { App, PluginSettingTab, Setting, Platform, ButtonComponent } from "obsidian";
 import SemantixPlugin from "./main";
+import { isEngineOutdated } from "./core/engine-version";
 import { t } from "./i18n/helpers";
 import { getElectronNodeModule } from "./utils/node-adapter";
 
@@ -99,6 +100,7 @@ export class SemantixSettingTab extends PluginSettingTab {
     private metricsRequest = 0;
     private indexSnapshotRevision = 0;
     private storageSetting: Setting | null = null;
+    private diagnosticsSetting: Setting | null = null;
 
     // DB Metrics 缓存
     private dbMetrics: {
@@ -158,9 +160,11 @@ export class SemantixSettingTab extends PluginSettingTab {
 
     public refreshStatusDisplay(): void {
         if (this.statusBannerSlotEl) {
+            const showInstructions = this.statusBannerSlotEl.querySelector('details')?.open;
             this.statusBannerSlotEl.empty();
-            this.renderStatusHeader(this.statusBannerSlotEl);
+            this.renderStatusHeader(this.statusBannerSlotEl, showInstructions);
         }
+        this.diagnosticsSetting?.setDesc(this.getDiagnosticsDescription());
         // Update process buttons in-place without rebuilding text inputs.
         if (this.engineProcessSlotEl && this.plugin.settings.backendMode === 'local' && Platform.isDesktop) {
             const isRunning = this.plugin.serviceManager.isRunning();
@@ -359,7 +363,7 @@ export class SemantixSettingTab extends PluginSettingTab {
     /**
      * 第 1 层：顶部统一概览卡（连接状态 + 索引新鲜度 + 快捷动作）
      */
-    private renderStatusHeader(containerEl: HTMLElement): void {
+    private renderStatusHeader(containerEl: HTMLElement, showInstructions = false): void {
         const bannerEl = containerEl.createDiv({ cls: 'semantix-status-banner' });
         const infoEl = bannerEl.createDiv({ cls: 'semantix-status-info' });
 
@@ -373,6 +377,7 @@ export class SemantixSettingTab extends PluginSettingTab {
         const requiresRebuild = phase === 'rebuild_required';
 
         const titleRow = infoEl.createDiv({ cls: 'semantix-status-title-row' });
+        titleRow.createSpan({ text: `Semantix v${this.plugin.manifest.version}` });
         const dotEl = titleRow.createSpan({ cls: 'semantix-status-dot' });
         const titleTextEl = titleRow.createSpan({ cls: 'semantix-status-badge' });
 
@@ -393,10 +398,10 @@ export class SemantixSettingTab extends PluginSettingTab {
         } else if (isEngineUsable) {
             if (requiresRebuild) {
                 dotEl.addClass('dot-indexing');
-                titleTextEl.setText(`Semantix · ${t('STATUS_REBUILD_NEEDED')}`);
+                titleTextEl.setText(t('STATUS_REBUILD_NEEDED'));
             } else {
                 dotEl.addClass('dot-ready');
-                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_READY')}`);
+                titleTextEl.setText(t('STATUS_BANNER_READY'));
             }
             const docsCount = this.dbMetrics?.total_indexed_docs;
             const sizeStr = this.dbMetrics?.db_size_bytes === undefined
@@ -439,25 +444,25 @@ export class SemantixSettingTab extends PluginSettingTab {
         } else {
             if (phase === 'starting' || phase === 'loading_models') {
                 dotEl.addClass('dot-indexing');
-                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_LOADING')}`);
+                titleTextEl.setText(t('STATUS_BANNER_LOADING'));
                 descEl.setText(health?.status === 'loading' && health.message
                     ? health.message
                     : (this.plugin.serviceManager.getLastStatus() || t('SERVICE_LOADING_MODELS')));
             } else if (phase === 'disabled') {
                 dotEl.addClass('dot-disconnected');
-                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_DISABLED')}`);
+                titleTextEl.setText(t('STATUS_BANNER_DISABLED'));
                 descEl.setText(t('STATUS_BANNER_DISABLED_DESC'));
             } else if (phase === 'conflict') {
                 dotEl.addClass('dot-disconnected');
-                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_CONFLICT')}`);
+                titleTextEl.setText(t('STATUS_BANNER_CONFLICT'));
                 descEl.setText(t('STATUS_BANNER_CONFLICT_DESC'));
             } else if (phase === 'auth_error') {
                 dotEl.addClass('dot-disconnected');
-                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_AUTH_ERROR')}`);
+                titleTextEl.setText(t('STATUS_BANNER_AUTH_ERROR'));
                 descEl.setText(t('STATUS_BANNER_AUTH_ERROR_DESC'));
             } else {
                 dotEl.addClass('dot-disconnected');
-                titleTextEl.setText(`Semantix · ${t('STATUS_BANNER_DISCONNECTED')}`);
+                titleTextEl.setText(t('STATUS_BANNER_DISCONNECTED'));
                 descEl.setText(health?.status === 'error' && health.message
                     ? health.message
                     : (this.plugin.serviceManager.getLastStatus() || t('STATUS_BANNER_DISCONNECTED_DESC')));
@@ -469,6 +474,22 @@ export class SemantixSettingTab extends PluginSettingTab {
                 cls: 'semantix-rebuild-warning',
                 text: `${t('REBUILD_REQUIRED_WARNING', { reason: health?.schema_error || 'vector dimension changed' })} ${t('REBUILD_SCHEMA_WARNING')}`
             });
+        }
+
+        const current = health?.engine_version;
+        if (isEngineUsable && health?.status === 'ok' && current && isEngineOutdated(current)) {
+            const warning = infoEl.createDiv({ cls: 'semantix-engine-update' });
+            warning.createEl('strong', { text: t('ENGINE_UPDATE_AVAILABLE', { current }) });
+            const details = warning.createEl('details');
+            details.open = showInstructions;
+            details.createEl('summary', { text: t('ENGINE_UPDATE_HOW') });
+            details.createDiv({ text: isLocal ? t('ENGINE_UPDATE_LOCAL') : t('ENGINE_UPDATE_REMOTE') });
+            if (isLocal) {
+                details.createEl('a', {
+                    text: t('ENGINE_UPDATE_RELEASE'),
+                    href: `https://github.com/seeyou2n1ght/Semantix/releases/tag/${this.plugin.manifest.version}`
+                });
+            }
         }
 
         const actionsEl = bannerEl.createDiv({ cls: 'semantix-status-actions' });
@@ -864,6 +885,19 @@ export class SemantixSettingTab extends PluginSettingTab {
                 }));
     }
 
+    private getDiagnosticsDescription(): string {
+        const health = this.plugin.apiClient.lastHealthResponse;
+        const dimStr = health?.embedding_dim ? `${health.embedding_dim}d` : '';
+        const precStr = health?.embedding_precision ? ` ${health.embedding_precision}` : '';
+        return [
+            `Vault: ${this.plugin.vaultId || 'N/A'}`,
+            health ? `Engine: v${health.engine_version || '?'}` : '',
+            health ? `API: v${health.api_version || '?'}` : '',
+            health ? `Profile: ${health.model_profile || '?'}` : '',
+            health ? `Model: ${health.embedding_model || '?'} (${dimStr}${precStr})`.trim() : '',
+        ].filter(Boolean).join(' · ');
+    }
+
     private getStorageDescription(): string {
         const size = this.dbMetrics?.db_size_bytes === undefined
             ? t('STATUS_UNKNOWN') : this.formatBytes(this.dbMetrics.db_size_bytes);
@@ -936,21 +970,9 @@ export class SemantixSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings('local');
                 }));
 
-        const health = this.plugin.apiClient.lastHealthResponse;
-        const dimStr = health?.embedding_dim ? `${health.embedding_dim}d` : '';
-        const precStr = health?.embedding_precision ? ` ${health.embedding_precision}` : '';
-        const diagParts = [
-            `Vault: ${this.plugin.vaultId || 'N/A'}`,
-            health ? `Engine: v${health.engine_version || '?'}` : '',
-            health ? `API: v${health.api_version || '?'}` : '',
-            health ? `Profile: ${health.model_profile || '?'}` : '',
-            health ? `Model: ${health.embedding_model || '?'} (${dimStr}${precStr})`.trim() : '',
-        ].filter(Boolean);
-        const diagText = diagParts.join(' · ');
-
-        new Setting(card)
+        this.diagnosticsSetting = new Setting(card)
             .setName(t('DIAGNOSTICS_NAME'))
-            .setDesc(diagText)
+            .setDesc(this.getDiagnosticsDescription())
             .addButton(btn => btn
                 .setButtonText(t('BTN_COPY_DIAGNOSTIC_REPORT'))
                 .onClick(async () => {
@@ -963,10 +985,10 @@ export class SemantixSettingTab extends PluginSettingTab {
                             enginePhase: this.plugin.getEnginePhase?.(),
                             lastServiceStatus: this.plugin.serviceManager?.getLastStatus?.(),
                             debugLogging: this.plugin.settings.debugLogging,
-                            health: health as Record<string, unknown> | null,
+                            health: this.plugin.apiClient.lastHealthResponse as Record<string, unknown> | null,
                             apiToken: this.plugin.settings.apiToken,
                         })
-                        : diagText;
+                        : this.getDiagnosticsDescription();
                     try {
                         await navigator.clipboard.writeText(report);
                         this.plugin.notify('action', t('DIAGNOSTIC_REPORT_COPIED'), { timeoutMs: 2500 });

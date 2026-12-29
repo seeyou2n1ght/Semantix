@@ -28,9 +28,9 @@ class MockEl {
         this.listeners = {};
         this.style = { setProperty() {} };
     }
-    createDiv(options) { return this.add(new MockEl(options)); }
+    createDiv(options) { return this.createEl('div', options); }
     createSpan(options) { return this.add(new MockEl(options)); }
-    createEl(_tag, options) { return this.add(new MockEl(options)); }
+    createEl(tag, options) { return this.add(Object.assign(new MockEl(options), { tag })); }
     add(child) { this.children.push(child); return child; }
     setAttribute(k, v) { this.attributes[k] = v; }
     setText(v) { this.text = v; }
@@ -39,6 +39,13 @@ class MockEl {
     addClass(cls) { if (!this.cls.includes(cls)) this.cls = `${this.cls} ${cls}`.trim(); }
     removeClass(cls) { this.cls = this.cls.split(/\s+/).filter(c => c !== cls).join(' '); }
     hasClass(cls) { return this.cls.split(/\s+/).includes(cls); }
+    querySelector(tag) {
+        for (const child of this.children) {
+            const hit = child.tag === tag ? child : child.querySelector(tag);
+            if (hit) return hit;
+        }
+        return null;
+    }
     find(cls) {
         if (this.cls === cls || this.cls.split(/\s+/).includes(cls)) return this;
         for (const c of this.children) {
@@ -357,6 +364,76 @@ class MockEl {
         assert.ok(!cleaned.includes('单行注释') && !cleaned.includes('多行注释'), 'Obsidian %% comments outside code blocks must be stripped');
         assert.ok(cleaned.includes('WHERE price < 100 AND note != "%% keep %%"'), 'fenced code block content must stay intact');
         assert.ok(cleaned.includes('末尾段落必须保留。'), 'tail paragraph must survive');
+    }
+
+    // 6. The running engine can lag a plugin-only release without needing an update.
+    {
+        const versions = loadTs('src/core/engine-version.ts');
+        const recommended = versions.RECOMMENDED_ENGINE_VERSION;
+        const old = '0.9.9';
+        for (const version of [undefined, '', 'dev', '0.1', '0.1.x', '0.1.0-beta', recommended, '999.0.0']) {
+            assert.equal(versions.isEngineOutdated(version), false, String(version));
+        }
+        assert.equal(versions.isEngineOutdated(old), true);
+
+        const { HealthStatus } = loadTs('src/api/client.ts');
+        const i18n = loadTs('src/i18n/helpers.ts', {
+            obsidian: { moment: { locale: () => 'zh-cn' } },
+            './locales/en': loadTs('src/i18n/locales/en.ts'),
+            './locales/zh-cn': loadTs('src/i18n/locales/zh-cn.ts')
+        });
+        const modules = {
+            obsidian: { Plugin: class {}, PluginSettingTab: class {}, Platform: { isDesktop: true },
+                ButtonComponent: class { setButtonText() { return this; } setDisabled() { return this; } setCta() {} onClick() {} } },
+            './api/client': { HealthStatus }, './core/engine-version': versions,
+            './i18n/helpers': i18n
+        };
+        const Plugin = loadTs('src/main.ts', modules).default;
+        const { SemantixSettingTab } = loadTs('src/settings.ts', modules);
+        const plugin = new Plugin();
+        const notices = [];
+        plugin.manifest = { version: '999.0.0' };
+        plugin.settings = { backendMode: 'remote' };
+        plugin.app = { workspace: { getLeavesOfType: () => [] } };
+        plugin.serviceManager = { onHealthyStable() {}, getLastStatus() { return ''; }, isActivating: () => false, isUserStopped: () => false };
+        plugin.syncManager = { setConnectionReady(ready) { this.ready = ready; }, getPendingCount: () => 0 };
+        plugin.reconcileVaultIndex = async () => {};
+        plugin.notify = (_category, message) => notices.push(message);
+        const tab = plugin.settingTab = new SemantixSettingTab(plugin.app, plugin);
+        const header = tab.statusBannerSlotEl = new MockEl();
+        const warning = () => header.find('semantix-engine-update');
+        async function probe(status, version, extra = {}) {
+            plugin.apiClient = { checkFullHealth: async () => status, getIndexStatus: async () => null,
+                lastHealthResponse: { status: status === HealthStatus.READY ? 'ok' : 'loading', engine_version: version, ...extra } };
+            await plugin.checkConnection({ silent: true });
+        }
+        await probe(HealthStatus.LOADING, old);
+        assert.equal(warning(), null);
+        await probe(HealthStatus.READY, recommended);
+        assert.equal(warning(), null);
+        assert.deepEqual(notices, []);
+        await probe(HealthStatus.READY, old);
+        assert.equal(plugin.syncManager.ready, true);
+        assert.equal(plugin.getEnginePhase(), 'ready');
+        assert.ok(warning().querySelector('strong').text.includes(old));
+        assert.equal(notices.length, 1);
+        assert.ok(notices[0].includes(old) && notices[0].includes(plugin.manifest.version));
+        assert.equal(warning().querySelector('div').text, i18n.t('ENGINE_UPDATE_REMOTE'));
+        warning().querySelector('details').open = true;
+        await probe(HealthStatus.READY, old);
+        assert.equal(warning().querySelector('details').open, true);
+        await probe(HealthStatus.NONE, old);
+        assert.equal(warning(), null);
+        plugin.settings.backendMode = 'local';
+        await probe(HealthStatus.READY, old, { requires_rebuild: true });
+        assert.equal(plugin.syncManager.ready, false);
+        assert.ok(header.find('semantix-rebuild-warning'));
+        assert.equal(warning().querySelector('div').text, i18n.t('ENGINE_UPDATE_LOCAL'));
+        assert.ok(warning().querySelector('a'));
+        assert.deepEqual(notices, [notices[0], i18n.t('NOTICE_RECOVERED')]);
+        await probe(HealthStatus.READY, recommended);
+        assert.equal(warning(), null);
+        assert.ok(tab.getDiagnosticsDescription().includes('Engine: v' + recommended));
     }
 
     console.log('engineering regressions passed');

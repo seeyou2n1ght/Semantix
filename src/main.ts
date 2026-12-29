@@ -14,6 +14,7 @@ import { SyncManager } from './core/sync';
 import { RadarEngine } from './core/radar';
 import { extractTagsFromMetadata } from './core/context';
 import { ServiceManager } from './core/service-manager';
+import { isEngineOutdated } from './core/engine-version';
 import { readIndexDocument, indexBatchWouldOverflow } from './core/index-batch';
 import { ExclusionMatcher } from './core/exclusion';
 import {
@@ -73,6 +74,7 @@ export default class SemantixPlugin extends Plugin {
     private indexingState: IndexingState = { active: false, current: 0, total: 0 };
     private lastConnectionStatus: 'connected' | 'disconnected' | 'syncing' | 'disabled' = 'disabled';
     private lastHealthStatus: HealthStatus | null = null;
+    private engineUpdateNotified = false;
     private isFullIndexing: boolean = false;
     private fullIndexCancelRequested: boolean = false;
     private isStartupNoticeCompleted: boolean = false;
@@ -406,14 +408,17 @@ export default class SemantixPlugin extends Plugin {
         
         // 3. 处理通知逻辑
         if (isConnected) {
-            // 情况 A: 连接恢复 (从断连状态转为连接成功)
-            if (this.lastConnectionStatus === 'disconnected') {
+            const recovered = this.lastConnectionStatus === 'disconnected';
+            if (recovered || manual) this.reconciliationPending = true;
+
+            // Startup and regular probes are silent. Show the advisory once per plugin load.
+            const current = this.apiClient.lastHealthResponse?.engine_version;
+            if (!this.engineUpdateNotified && current && isEngineOutdated(current)) {
+                this.notify('connection', t('NOTICE_ENGINE_UPDATE', { current, target: this.manifest.version }), { timeoutMs: 7000 });
+                this.engineUpdateNotified = true;
+            } else if (recovered) {
                 this.notify('connection', t('NOTICE_RECOVERED'), { timeoutMs: 3500 });
-                this.reconciliationPending = true;
-            }
-            // 情况 B: 手动测试成功 (排除本身已经在连接状态的情形，除非是手动点击)
-            else if (manual) {
-                this.reconciliationPending = true;
+            } else if (manual) {
                 this.notify('action', t('NOTICE_HEALTHY'), { timeoutMs: 2500 });
             }
             
