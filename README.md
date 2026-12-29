@@ -2,7 +2,7 @@
 
 Semantix finds notes related to the text you are writing in Obsidian. The Python engine processes your notes and queries locally by default. If you configure a private remote engine, the plugin sends text to that server for indexing and search.
 
-> Version: `v0.19.0` · Obsidian desktop 1.8.7 or later · [中文使用指南](README.zh-CN.md)
+> Version: `v0.19.1` · Obsidian desktop 1.8.7 or later · [中文使用指南](README.zh-CN.md)
 
 ## Find notes
 
