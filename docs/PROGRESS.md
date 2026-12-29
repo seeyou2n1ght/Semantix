@@ -1,6 +1,6 @@
 # Semantix project status
 
-The plugin and engine both declare version `0.19.1`. For published changes, see the [release history](https://github.com/seeyou2n1ght/Semantix/releases).
+The plugin and engine both declare version `0.19.2`. The plugin now recommends an engine update when the running version is older than `0.19.1`. Users already on engine `0.19.1` can update just the plugin. For published changes, see the [release history](https://github.com/seeyou2n1ght/Semantix/releases).
 
 ## Retrieval and indexing
 

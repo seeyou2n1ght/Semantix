@@ -2,7 +2,7 @@
 
 Semantix 在 Obsidian 侧边栏查找与你正在写的内容相关的笔记。默认由本机的 Python 引擎处理笔记和查询。也可以连接自己部署的远程引擎，笔记正文和查询会发送到该服务。
 
-> 当前版本：`v0.19.1` · 仅支持桌面端 Obsidian 1.8.7 及以上版本 · [English README](README.md)
+> 当前版本：`v0.19.2` · 仅支持桌面端 Obsidian 1.8.7 及以上版本 · [English README](README.md)
 
 ## 查找笔记
 
